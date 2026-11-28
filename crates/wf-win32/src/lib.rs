@@ -375,7 +375,7 @@ mod tests {
         let filtered = reconcile_monitors_with_adapters(
             vec![
                 (r"\\.\display1".to_string(), Rect::new(0, 0, 1920, 1080)),
-                (r"\\.\display2".to_string(), Rect::new(0, 0, 1920, 1080)),
+                (r"\\.\display2".to_string(), Rect::new(1920, 0, 3200, 720)),
             ],
             &adapters,
         )

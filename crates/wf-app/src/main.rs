@@ -181,6 +181,31 @@ fn handle_display_change<S: SceneSource, O: OverlaySurface>(
     Ok(())
 }
 
+fn apply_display_event<S: SceneSource, O: OverlaySurface>(
+    tracker: &mut S,
+    sim: &mut Simulation,
+    surface: &mut O,
+    last_monitors: &mut Vec<Rect>,
+    mode: RunMode,
+    pending_display_dirty: &mut bool,
+    consecutive_errors: &mut u32,
+) -> Result<(), String> {
+    if mode == RunMode::Resuming {
+        // try_complete_resume owns the single fresh snapshot for this tick.
+        *pending_display_dirty = true;
+        return Ok(());
+    }
+    handle_display_change(
+        tracker,
+        sim,
+        surface,
+        last_monitors,
+        mode,
+        pending_display_dirty,
+        consecutive_errors,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_scheduled_snapshot<S: SceneSource, O: OverlaySurface>(
     tracker: &mut S,
@@ -285,22 +310,30 @@ fn try_complete_resume<S: SceneSource, O: OverlaySurface>(
     sim: &mut Simulation,
     surface: &mut O,
     last_monitors: &mut Vec<Rect>,
+    pending_display_dirty: &mut bool,
     consecutive_errors: &mut u32,
 ) -> Result<bool, String> {
     let Ok(fresh) = tracker.snapshot() else {
         return Ok(false);
     };
+    let layout_changed = fresh.monitors != *last_monitors;
     let monitors = fresh.monitors.clone();
     sim.apply_scene(fresh);
+
+    if *pending_display_dirty || layout_changed {
+        surface.invalidate_all();
+    }
 
     let uploaded =
         sync_and_present_with_recovery(surface, &monitors, sim.frame(), consecutive_errors)?;
     if !uploaded {
+        *pending_display_dirty = true;
         sim.set_paused(true);
         surface.set_visible(false);
         return Ok(false);
     }
 
+    *pending_display_dirty = false;
     *last_monitors = monitors;
     sim.set_paused(false);
     surface.set_visible(true);
@@ -398,7 +431,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 presenter: &mut presenter,
                 rasterizer: &mut rasterizer,
             };
-            handle_display_change(
+            apply_display_event(
                 &mut tracker,
                 &mut sim,
                 &mut surface,
@@ -420,9 +453,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             RunMode::Resuming => {
                 let completed = {
-                    if pending_display_dirty {
-                        presenter.invalidate_all();
-                    }
                     let mut surface = Win32Surface {
                         presenter: &mut presenter,
                         rasterizer: &mut rasterizer,
@@ -432,12 +462,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         &mut sim,
                         &mut surface,
                         &mut last_monitors,
+                        &mut pending_display_dirty,
                         &mut consecutive_present_errors,
                     )
                     .map_err(std::io::Error::other)?
                 };
                 if completed {
-                    pending_display_dirty = false;
                     tray.set_paused(false);
                     pacer.reset_after_pause_or_menu(Instant::now());
                     mode = RunMode::Running;
@@ -662,6 +692,7 @@ mod tests {
         surface.present_results.push_back(Ok(()));
 
         let mut last_monitors = vec![monitor];
+        let mut pending_dirty = false;
         let mut errors = 0u32;
 
         // 1) Failed snapshot keeps simulation paused and overlay hidden.
@@ -670,6 +701,7 @@ mod tests {
             &mut sim,
             &mut surface,
             &mut last_monitors,
+            &mut pending_dirty,
             &mut errors,
         )
         .expect("transient snapshot error should retry");
@@ -685,12 +717,14 @@ mod tests {
             &mut sim,
             &mut surface,
             &mut last_monitors,
+            &mut pending_dirty,
             &mut errors,
         )
         .expect("transient upload error should keep Resuming");
         assert!(!r2);
         assert!(sim.is_paused());
         assert!(!surface.visible);
+        assert!(pending_dirty);
         assert_eq!(errors, 1);
         assert_eq!(surface.invalidations, 1);
 
@@ -700,14 +734,67 @@ mod tests {
             &mut sim,
             &mut surface,
             &mut last_monitors,
+            &mut pending_dirty,
             &mut errors,
         )
         .expect("reconciled resume should succeed");
         assert!(r3);
         assert!(!sim.is_paused());
         assert!(surface.visible);
+        assert!(!pending_dirty);
         assert_eq!(errors, 0);
         assert_eq!(surface.presented_drifts, vec![0]);
+    }
+
+    #[test]
+    fn resume_with_display_dirty_takes_single_snapshot_and_invalidates_once() {
+        let m1 = Rect::new(0, 0, 1920, 1080);
+        let m2 = Rect::new(0, 0, 2560, 1440);
+        let mut sim = Simulation::new(42);
+        sim.set_paused(true);
+        let mut tracker = CountingSceneSource {
+            responses: VecDeque::from([Ok(Scene {
+                monitors: vec![m2],
+                surfaces: vec![],
+            })]),
+            calls: 0,
+        };
+        let mut surface = MockSurface::new();
+        let mut last_monitors = vec![m1];
+        let mut pending_dirty = true;
+        let mut errors = 0u32;
+
+        apply_display_event(
+            &mut tracker,
+            &mut sim,
+            &mut surface,
+            &mut last_monitors,
+            RunMode::Resuming,
+            &mut pending_dirty,
+            &mut errors,
+        )
+        .expect("display event in Resuming mode should defer to resume");
+        assert_eq!(tracker.calls, 0);
+
+        let completed = try_complete_resume(
+            &mut tracker,
+            &mut sim,
+            &mut surface,
+            &mut last_monitors,
+            &mut pending_dirty,
+            &mut errors,
+        )
+        .expect("resume should succeed with single snapshot");
+
+        assert!(completed);
+        assert_eq!(tracker.calls, 1);
+        assert!(!pending_dirty);
+        assert_eq!(last_monitors, vec![m2]);
+        assert_eq!(surface.invalidations, 1);
+        assert_eq!(surface.synced, vec![vec![m2]]);
+        assert_eq!(surface.presented_drifts.len(), 1);
+        assert!(surface.visible);
+        assert!(!sim.is_paused());
     }
 
     #[test]
