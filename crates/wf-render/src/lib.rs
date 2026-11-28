@@ -89,7 +89,7 @@ impl SoftwareRasterizer {
 
         let local_cx = f64::from(flake.x) - f64::from(target.screen.left);
         let local_cy = f64::from(flake.y) - f64::from(target.screen.top);
-        let r = f64::from(flake.radius).clamp(0.5, 128.0);
+        let r = f64::from(flake.radius).max(0.5);
 
         let cx0 = (local_cx - r).floor().clamp(0.0, f64::from(target_w)) as i32;
         let cy0 = (local_cy - r).floor().clamp(0.0, f64::from(target_h)) as i32;
@@ -740,5 +740,40 @@ mod tests {
             },
         );
         assert!(bytes.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn large_finite_flake_radius_renders_visible_pixels() {
+        let mut raster = SoftwareRasterizer::new();
+        let screen = Rect::new(0, 0, 64, 64);
+        let stride = 64 * 4;
+        let mut bytes = vec![0u8; 64 * stride];
+
+        // Flake centered outside [0, 64) at x=180 with radius=256 only overlaps [0, 64)
+        // when the 256px radius is preserved rather than clamped to 128px.
+        let flake = Flake {
+            x: 180.0,
+            y: 32.0,
+            radius: 256.0,
+            sprite: 0,
+            alpha: 255,
+        };
+        raster.draw(
+            Frame {
+                flakes: &[flake],
+                drifts: &[],
+            },
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut bytes,
+            },
+        );
+
+        assert_premul_invariant(&bytes);
+        assert!(
+            bytes.as_chunks::<4>().0.iter().any(|px| px[3] > 0),
+            "expected radius-256 flake overlapping target edge to render non-zero alpha"
+        );
     }
 }
