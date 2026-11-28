@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use wf_core::{Frame, Rect, SceneSource};
+use wf_core::{Command, Frame, Rect, SceneSource};
 use wf_render::SoftwareRasterizer;
 use wf_sim::Simulation;
 use wf_win32::{DesktopTracker, OverlayPresenter, SingleInstanceGuard, TrayCommand, TrayHost};
@@ -400,8 +400,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
         for cmd in commands {
             match cmd {
-                TrayCommand::Quit => return Ok(()),
-                TrayCommand::TogglePause => match mode {
+                TrayCommand::App(Command::Quit) => return Ok(()),
+                TrayCommand::App(Command::TogglePause) => match mode {
                     RunMode::Running => {
                         sim.set_paused(true);
                         tray.set_paused(true);
@@ -420,6 +420,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         mode = RunMode::Paused;
                     }
                 },
+                TrayCommand::App(_) => {}
                 TrayCommand::DisplayChanged => {
                     display_change_requested = true;
                 }

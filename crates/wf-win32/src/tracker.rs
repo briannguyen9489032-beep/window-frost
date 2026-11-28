@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use wf_core::{Rect, WindowId};
+use wf_core::{Edge, Rect, WindowId};
 #[cfg(not(windows))]
 use wf_core::{Scene, SceneSource, WindowSurface};
 
@@ -219,13 +219,56 @@ pub(crate) fn filter_fullscreen_monitors(
         .collect()
 }
 
+/// Classifies a top-level taskbar window into its snow-settling edge and eligibility.
+pub(crate) fn classify_taskbar_surface(
+    class_name: &str,
+    rect: Rect,
+    monitors: &[Rect],
+) -> Option<(Edge, bool)> {
+    if !matches!(class_name, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") || rect.is_empty() {
+        return None;
+    }
+
+    let monitor = monitors
+        .iter()
+        .copied()
+        .filter(|m| !m.is_empty())
+        .filter_map(|m| {
+            let inter = rect.intersect(m)?;
+            let area = (inter.width() as i64) * (inter.height() as i64);
+            Some((m, area))
+        })
+        .max_by_key(|&(_, area)| area)
+        .map(|(m, _)| m)?;
+
+    if rect.width() >= rect.height() {
+        if rect.height() < 20 {
+            return Some((Edge::Top, false));
+        }
+        let mon_mid_y = monitor.top as i64 + (monitor.height() as i64) / 2;
+        if (rect.bottom as i64) >= (monitor.bottom as i64) - 8 && (rect.top as i64) > mon_mid_y {
+            Some((Edge::Top, true))
+        } else {
+            Some((Edge::Bottom, false))
+        }
+    } else {
+        let cx = rect.left as i64 + (rect.width() as i64) / 2;
+        let mon_mid_x = monitor.left as i64 + (monitor.width() as i64) / 2;
+        if cx < mon_mid_x {
+            Some((Edge::Right, false))
+        } else {
+            Some((Edge::Left, false))
+        }
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use std::collections::HashSet;
     use std::ffi::c_void;
     use std::sync::{Mutex, OnceLock};
 
-    use wf_core::{Rect, Scene, SceneSource, WindowSurface};
+    use wf_core::{Edge, Rect, Scene, SceneSource, WindowSurface};
     use windows::Win32::Foundation::{
         ERROR_INVALID_WINDOW_HANDLE, GetLastError, HWND, RECT, SetLastError,
     };
@@ -246,10 +289,17 @@ mod imp {
 
     use super::{
         HookDestroyedRouter, IdentityTable, LayeredVisibility, WindowIdentity,
-        classify_layered_window, filter_fullscreen_monitors, is_true_fullscreen_candidate,
+        classify_layered_window, classify_taskbar_surface, filter_fullscreen_monitors,
+        is_true_fullscreen_candidate,
     };
     use crate::error::Win32Error;
     use crate::monitors::enumerate_monitors;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum TrackedKind {
+        App,
+        Taskbar(Edge),
+    }
 
     const MAX_TRAVERSAL_STEPS: usize = 4096;
     const MAX_TRAVERSAL_RETRIES: usize = 3;
@@ -340,19 +390,23 @@ mod imp {
             &self,
             desktop: HWND,
             shell: HWND,
-        ) -> Result<Vec<(WindowIdentity, Rect, bool)>, Win32Error> {
+            monitors: &[Rect],
+        ) -> Result<Vec<(WindowIdentity, Rect, TrackedKind, bool)>, Win32Error> {
             use windows::Win32::Foundation::WIN32_ERROR;
 
             let mut visited: HashSet<isize> = HashSet::with_capacity(256);
-            let mut collected: Vec<(WindowIdentity, Rect, bool)> = Vec::with_capacity(64);
+            let mut collected: Vec<(WindowIdentity, Rect, TrackedKind, bool)> =
+                Vec::with_capacity(64);
 
             for attempt in 0..MAX_TRAVERSAL_RETRIES {
                 visited.clear();
                 collected.clear();
 
+                // SAFETY: `SetLastError` sets thread-local error state with no aliasing.
                 unsafe { SetLastError(WIN32_ERROR(0)) };
                 let mut completed = false;
                 let mut retry = false;
+                // SAFETY: `GetTopWindow(None)` queries the top-level desktop Z-order.
                 let mut current = match unsafe { GetTopWindow(None) } {
                     Ok(hwnd) if !hwnd.0.is_null() => Some(hwnd),
                     Ok(_) => {
@@ -360,6 +414,7 @@ mod imp {
                         None
                     }
                     Err(e) => {
+                        // SAFETY: `GetLastError` reads thread-local Win32 error state.
                         let last = unsafe { GetLastError() };
                         if e.code().0 == 0 || last == WIN32_ERROR(0) {
                             completed = true;
@@ -376,10 +431,13 @@ mod imp {
                         break;
                     }
 
+                    // SAFETY: `SetLastError` resets thread-local error state before query.
                     unsafe { SetLastError(WIN32_ERROR(0)) };
                     let mut pid = 0u32;
+                    // SAFETY: `pid` points to a valid stack `u32` for the call duration.
                     let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
                     if tid == 0 {
+                        // SAFETY: `GetLastError` reads thread-local Win32 error state.
                         let err = unsafe { GetLastError() };
                         if err == ERROR_INVALID_WINDOW_HANDLE && attempt + 1 < MAX_TRAVERSAL_RETRIES
                         {
@@ -387,8 +445,8 @@ mod imp {
                         }
                         completed = false;
                         break;
-                    } else if let Some((rect, can_settle)) =
-                        self.inspect_window(hwnd, pid, desktop, shell)
+                    } else if let Some((rect, kind, can_settle)) =
+                        self.inspect_window(hwnd, pid, desktop, shell, monitors)
                     {
                         collected.push((
                             WindowIdentity {
@@ -397,11 +455,14 @@ mod imp {
                                 tid,
                             },
                             rect,
+                            kind,
                             can_settle,
                         ));
                     }
 
+                    // SAFETY: `SetLastError` resets thread-local error state before `GetWindow`.
                     unsafe { SetLastError(WIN32_ERROR(0)) };
+                    // SAFETY: `hwnd` is a top-level handle from the current Z-order walk.
                     match unsafe { GetWindow(hwnd, GW_HWNDNEXT) } {
                         Ok(next) if !next.0.is_null() => current = Some(next),
                         Ok(_) => {
@@ -409,6 +470,7 @@ mod imp {
                             break;
                         }
                         Err(e) => {
+                            // SAFETY: `GetLastError` reads thread-local Win32 error state.
                             let last = unsafe { GetLastError() };
                             if e.code().0 == 0 || last == WIN32_ERROR(0) {
                                 completed = true;
@@ -440,26 +502,32 @@ mod imp {
             pid: u32,
             desktop: HWND,
             shell: HWND,
-        ) -> Option<(Rect, bool)> {
+            monitors: &[Rect],
+        ) -> Option<(Rect, TrackedKind, bool)> {
             if pid == self.self_pid || hwnd == desktop || hwnd == shell {
                 return None;
             }
+            // SAFETY: `GetAncestor` safely returns `HWND(null)` if `hwnd` became invalid.
             if unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd {
                 return None;
             }
 
+            // SAFETY: `GetWindowLongPtrW` reads window style bits for `hwnd`.
             let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
             if (style & WS_CHILD.0) != 0 {
                 return None;
             }
+            // SAFETY: `IsWindowVisible` inspects visibility flags of `hwnd`.
             if !unsafe { IsWindowVisible(hwnd).as_bool() } {
                 return None;
             }
+            // SAFETY: `IsIconic` inspects minimized state of `hwnd`.
             if unsafe { IsIconic(hwnd).as_bool() } {
                 return None;
             }
 
             let mut cloaked: u32 = 0;
+            // SAFETY: `cloaked` is a stack `u32` matching `size_of::<u32>()` bytes.
             let cloak_res = unsafe {
                 DwmGetWindowAttribute(
                     hwnd,
@@ -472,6 +540,7 @@ mod imp {
                 return None;
             }
 
+            // SAFETY: `GetWindowLongPtrW` reads extended style bits for `hwnd`.
             let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
             let layered_vis = classify_layered_window(ex_style, read_layered_attrs(hwnd, ex_style));
             if matches!(
@@ -491,6 +560,11 @@ mod imp {
                 return None;
             }
 
+            if let Some((edge, can_settle)) = classify_taskbar_surface(&class_name, rect, monitors)
+            {
+                return Some((rect, TrackedKind::Taskbar(edge), can_settle));
+            }
+
             let is_shell_or_tool_class = matches!(
                 class_name.as_str(),
                 "Shell_TrayWnd"
@@ -503,7 +577,7 @@ mod imp {
             let is_noactivate = (ex_style & WS_EX_NOACTIVATE.0) != 0;
 
             let can_settle = !(is_shell_or_tool_class || is_tool_only || is_noactivate);
-            Some((rect, can_settle))
+            Some((rect, TrackedKind::App, can_settle))
         }
         fn foreground_fullscreen_rect(
             &self,
@@ -578,18 +652,24 @@ mod imp {
         fn snapshot(&mut self) -> Result<Scene, Self::Error> {
             self.drain_destroyed();
             let raw_monitors = enumerate_monitors()?;
-            let desktop = unsafe { GetDesktopWindow() };
-            let shell = unsafe { GetShellWindow() };
-            let entries = self.traverse_top_level(desktop, shell)?;
+            // SAFETY: `GetDesktopWindow` and `GetShellWindow` query process-global handles.
+            let (desktop, shell) = unsafe { (GetDesktopWindow(), GetShellWindow()) };
+            let entries = self.traverse_top_level(desktop, shell, &raw_monitors)?;
             let fullscreen_fg = self.foreground_fullscreen_rect(&raw_monitors, desktop, shell);
             let monitors = filter_fullscreen_monitors(raw_monitors, fullscreen_fg);
 
             let mut present = HashSet::with_capacity(entries.len());
             let mut surfaces = Vec::with_capacity(entries.len());
-            for (identity, rect, can_settle) in entries {
+            for (identity, rect, kind, can_settle) in entries {
                 present.insert(identity);
                 let id = self.identities.id_for(identity);
-                surfaces.push(WindowSurface::app(id, rect, can_settle));
+                let surface = match kind {
+                    TrackedKind::App => WindowSurface::app(id, rect, can_settle),
+                    TrackedKind::Taskbar(edge) => {
+                        WindowSurface::taskbar(id, rect, edge, can_settle)
+                    }
+                };
+                surfaces.push(surface);
             }
             self.identities.retain_present(&present);
 
@@ -655,5 +735,69 @@ impl SceneSource for DesktopTracker {
             "DesktopTracker::snapshot",
             "unsupported on non-Windows hosts",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wf_core::{Edge, Rect};
+
+    use super::classify_taskbar_surface;
+
+    #[test]
+    fn classify_taskbar_surface_handles_primary_edges_autohide_and_secondary() {
+        let primary = Rect::new(0, 0, 1920, 1080);
+        let left_mon = Rect::new(-1920, 0, 0, 1080);
+        let monitors = [left_mon, primary];
+
+        // Bottom primary taskbar settles snow along its top edge.
+        assert_eq!(
+            classify_taskbar_surface("Shell_TrayWnd", Rect::new(0, 1032, 1920, 1080), &monitors),
+            Some((Edge::Top, true))
+        );
+
+        // Auto-hide 2px bottom sliver does not settle snow.
+        assert_eq!(
+            classify_taskbar_surface("Shell_TrayWnd", Rect::new(0, 1078, 1920, 1080), &monitors),
+            Some((Edge::Top, false))
+        );
+
+        // Top-docked taskbar returns Bottom edge and does not settle.
+        assert_eq!(
+            classify_taskbar_surface("Shell_TrayWnd", Rect::new(0, 0, 1920, 48), &monitors),
+            Some((Edge::Bottom, false))
+        );
+
+        // Left-docked vertical taskbar returns Right edge and does not settle.
+        assert_eq!(
+            classify_taskbar_surface("Shell_TrayWnd", Rect::new(0, 0, 60, 1080), &monitors),
+            Some((Edge::Right, false))
+        );
+
+        // Right-docked vertical taskbar returns Left edge and does not settle.
+        assert_eq!(
+            classify_taskbar_surface("Shell_TrayWnd", Rect::new(1860, 0, 1920, 1080), &monitors),
+            Some((Edge::Left, false))
+        );
+
+        // Secondary taskbar on negative-origin monitor settles along its top edge.
+        assert_eq!(
+            classify_taskbar_surface(
+                "Shell_SecondaryTrayWnd",
+                Rect::new(-1920, 1032, 0, 1080),
+                &monitors
+            ),
+            Some((Edge::Top, true))
+        );
+
+        // Non-taskbar window classes are ignored.
+        assert_eq!(
+            classify_taskbar_surface("Progman", Rect::new(0, 1032, 1920, 1080), &monitors),
+            None
+        );
+        assert_eq!(
+            classify_taskbar_surface("Notepad", Rect::new(0, 1032, 1920, 1080), &monitors),
+            None
+        );
     }
 }

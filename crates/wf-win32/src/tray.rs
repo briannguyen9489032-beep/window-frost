@@ -1,13 +1,36 @@
-//! Hidden top-level tray icon host (NotifyIcon v4, Pause/Resume + Quit menu).
+//! Hidden top-level tray icon host (NotifyIcon v4, weather preset, settings, pause, quit).
 
-use wf_core::Rect;
+use wf_core::{Command, Rect, WeatherPreset};
 
 /// User or desktop event delivered by [`TrayHost`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TrayCommand {
-    TogglePause,
-    Quit,
+    App(Command),
     DisplayChanged,
+}
+
+const MENU_TOGGLE_PAUSE: u32 = 1001;
+const MENU_QUIT: u32 = 1002;
+const MENU_CLEAR_SNOW: u32 = 1003;
+const MENU_OPEN_SETTINGS: u32 = 1004;
+const MENU_PRESET_LIGHT_FLURRY: u32 = 1101;
+const MENU_PRESET_GENTLE_SNOW: u32 = 1102;
+const MENU_PRESET_WINTER_STORM: u32 = 1103;
+const MENU_PRESET_BLIZZARD: u32 = 1104;
+
+/// Decodes a tray context menu item ID into a canonical [`Command`].
+pub const fn decode_menu_command(menu_id: u32) -> Option<Command> {
+    match menu_id {
+        MENU_TOGGLE_PAUSE => Some(Command::TogglePause),
+        MENU_QUIT => Some(Command::Quit),
+        MENU_CLEAR_SNOW => Some(Command::ClearSnow),
+        MENU_OPEN_SETTINGS => Some(Command::OpenSettings),
+        MENU_PRESET_LIGHT_FLURRY => Some(Command::SetPreset(WeatherPreset::LightFlurry)),
+        MENU_PRESET_GENTLE_SNOW => Some(Command::SetPreset(WeatherPreset::GentleSnow)),
+        MENU_PRESET_WINTER_STORM => Some(Command::SetPreset(WeatherPreset::WinterStorm)),
+        MENU_PRESET_BLIZZARD => Some(Command::SetPreset(WeatherPreset::Blizzard)),
+        _ => None,
+    }
 }
 
 /// Decodes a `NOTIFYICON_VERSION_4` `lParam` callback event (`LOWORD(lParam)`).
@@ -55,7 +78,7 @@ mod imp {
     use std::sync::Once;
     use std::time::{Duration, Instant};
 
-    use wf_core::Rect;
+    use wf_core::{AppConfig, Command, Rect, WeatherPreset};
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateCompatibleDC, CreateDIBSection,
@@ -70,22 +93,26 @@ mod imp {
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CREATESTRUCTW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
         DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, EndMenu, GWLP_USERDATA,
-        GetCursorPos, GetWindowLongPtrW, HICON, ICONINFO, MF_SEPARATOR, MF_STRING, PostMessageW,
-        PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
-        SetWindowLongPtrW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP,
-        WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_NCCREATE, WM_NULL,
-        WM_QUERYENDSESSION, WNDCLASSEXW, WS_POPUP,
+        GetCursorPos, GetWindowLongPtrW, HICON, ICONINFO, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
+        MF_STRING, MF_UNCHECKED, PostMessageW, PostQuitMessage, RegisterClassExW,
+        RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, TPM_NONOTIFY,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP, WM_CLOSE, WM_DISPLAYCHANGE,
+        WM_DPICHANGED, WM_ENDSESSION, WM_NCCREATE, WM_NULL, WM_QUERYENDSESSION, WNDCLASSEXW,
+        WS_POPUP,
     };
     use windows::core::{PCWSTR, w};
 
-    use super::{TrayCommand, choose_menu_anchor, decode_tray_event, is_menu_trigger_event};
+    use super::{
+        MENU_CLEAR_SNOW, MENU_OPEN_SETTINGS, MENU_PRESET_BLIZZARD, MENU_PRESET_GENTLE_SNOW,
+        MENU_PRESET_LIGHT_FLURRY, MENU_PRESET_WINTER_STORM, MENU_QUIT, MENU_TOGGLE_PAUSE,
+        TrayCommand, choose_menu_anchor, decode_menu_command, decode_tray_event,
+        is_menu_trigger_event,
+    };
     use crate::error::Win32Error;
 
     const TRAY_CLASS_NAME: PCWSTR = w!("WindowFrostTrayOwnerClass");
     const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
     const TRAY_ICON_ID: u32 = 1;
-    const MENU_TOGGLE_PAUSE: u32 = 1001;
-    const MENU_QUIT: u32 = 1002;
     const REREGISTER_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 
     static REGISTER_TRAY_CLASS: Once = Once::new();
@@ -93,12 +120,26 @@ mod imp {
     struct TrayState {
         commands: Vec<TrayCommand>,
         paused: bool,
+        active_preset: WeatherPreset,
         menu_open: bool,
         menu_completed: bool,
         needs_reregister: bool,
         last_reregister_attempt: Option<Instant>,
         taskbar_created_msg: u32,
         icon: HICON,
+    }
+
+    const fn preset_menu_id(preset: WeatherPreset) -> u32 {
+        match preset {
+            WeatherPreset::LightFlurry => MENU_PRESET_LIGHT_FLURRY,
+            WeatherPreset::GentleSnow => MENU_PRESET_GENTLE_SNOW,
+            WeatherPreset::WinterStorm => MENU_PRESET_WINTER_STORM,
+            WeatherPreset::Blizzard => MENU_PRESET_BLIZZARD,
+        }
+    }
+
+    fn to_wide_null(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
     struct MenuOpenGuard<'a>(&'a RefCell<TrayState>);
@@ -188,30 +229,73 @@ mod imp {
     }
 
     fn show_menu(hwnd: HWND, cell: &RefCell<TrayState>) {
-        let paused = {
+        let (paused, active_preset) = {
             let mut st = cell.borrow_mut();
             if st.menu_open {
                 return;
             }
             st.menu_open = true;
-            st.paused
+            (st.paused, st.active_preset)
         };
         let _guard = MenuOpenGuard(cell);
 
         let anchor = resolve_menu_anchor(hwnd);
+        // SAFETY: `CreatePopupMenu` allocates an `HMENU` owned by the current thread.
         if let Ok(menu) = unsafe { CreatePopupMenu() } {
+            // SAFETY: `CreatePopupMenu` creates the Weather Preset submenu.
+            if let Ok(preset_menu) = unsafe { CreatePopupMenu() } {
+                for preset in WeatherPreset::ALL {
+                    let flags = MF_STRING
+                        | if preset == active_preset {
+                            MF_CHECKED
+                        } else {
+                            MF_UNCHECKED
+                        };
+                    let label_w = to_wide_null(preset.label());
+                    // SAFETY: `preset_menu` is valid and `label_w` is null-terminated UTF-16.
+                    unsafe {
+                        let _ = AppendMenuW(
+                            preset_menu,
+                            flags,
+                            preset_menu_id(preset) as usize,
+                            PCWSTR(label_w.as_ptr()),
+                        );
+                    }
+                }
+                // SAFETY: `menu` and `preset_menu` are valid popup menus on this thread.
+                let attached = unsafe {
+                    AppendMenuW(menu, MF_POPUP, preset_menu.0 as usize, w!("Weather Preset"))
+                };
+                if attached.is_err() {
+                    // SAFETY: `preset_menu` was not attached to `menu`, so destroy it to avoid leaking.
+                    unsafe {
+                        let _ = DestroyMenu(preset_menu);
+                    }
+                }
+            }
+
             let toggle_label = if paused {
                 w!("Resume Snowfall")
             } else {
                 w!("Pause Snowfall")
             };
+            // SAFETY: `menu` is a valid popup menu and `hwnd` is our tray owner window.
             unsafe {
+                let _ = AppendMenuW(menu, MF_STRING, MENU_CLEAR_SNOW as usize, w!("Clear Snow"));
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    MENU_OPEN_SETTINGS as usize,
+                    w!("Settings..."),
+                );
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                 let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE_PAUSE as usize, toggle_label);
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                 let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT as usize, w!("Quit Window Frost"));
                 let _ = SetForegroundWindow(hwnd);
             }
 
+            // SAFETY: `menu` and `hwnd` are valid; `TPM_RETURNCMD` returns the chosen ID synchronously.
             let selected = unsafe {
                 TrackPopupMenuEx(
                     menu,
@@ -223,6 +307,7 @@ mod imp {
                 )
             };
 
+            // SAFETY: `DestroyMenu` frees `menu` and any attached submenus; `WM_NULL` clears menu focus.
             unsafe {
                 let _ = DestroyMenu(menu);
                 let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
@@ -234,14 +319,17 @@ mod imp {
                 uID: TRAY_ICON_ID,
                 ..Default::default()
             };
+            // SAFETY: `nid_focus` identifies our registered tray icon.
             unsafe {
                 let _ = Shell_NotifyIconW(NIM_SETFOCUS, &nid_focus);
             }
 
-            if selected.0 as u32 == MENU_TOGGLE_PAUSE {
-                cell.borrow_mut().commands.push(TrayCommand::TogglePause);
-            } else if selected.0 as u32 == MENU_QUIT {
-                cell.borrow_mut().commands.push(TrayCommand::Quit);
+            if let Some(cmd) = decode_menu_command(selected.0 as u32) {
+                let mut st = cell.borrow_mut();
+                if let Command::SetPreset(preset) = cmd {
+                    st.active_preset = preset;
+                }
+                st.commands.push(TrayCommand::App(cmd));
             }
         }
     }
@@ -288,14 +376,16 @@ mod imp {
             WM_CLOSE => {
                 let menu_open = {
                     let mut st = cell.borrow_mut();
-                    st.commands.push(TrayCommand::Quit);
+                    st.commands.push(TrayCommand::App(Command::Quit));
                     st.menu_open
                 };
                 if menu_open {
+                    // SAFETY: `EndMenu` cancels any active modal menu on this thread.
                     unsafe {
                         let _ = EndMenu();
                     }
                 }
+                // SAFETY: `PostQuitMessage` posts `WM_QUIT` to the thread message queue.
                 unsafe { PostQuitMessage(0) };
                 LRESULT(0)
             }
@@ -304,11 +394,12 @@ mod imp {
                 if wparam.0 != 0 {
                     let menu_open = {
                         let mut st = cell.borrow_mut();
-                        st.commands.push(TrayCommand::Quit);
+                        st.commands.push(TrayCommand::App(Command::Quit));
                         st.needs_reregister = false;
                         st.menu_open
                     };
                     if menu_open {
+                        // SAFETY: `EndMenu` cancels any active modal menu on this thread.
                         unsafe {
                             let _ = EndMenu();
                         }
@@ -319,6 +410,7 @@ mod imp {
                         uID: TRAY_ICON_ID,
                         ..Default::default()
                     };
+                    // SAFETY: `nid` identifies our registered tray icon and posts `WM_QUIT`.
                     unsafe {
                         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
                         PostQuitMessage(0);
@@ -458,6 +550,7 @@ mod imp {
                 Box::into_raw(Box::new(RefCell::new(TrayState {
                     commands: Vec::new(),
                     paused: false,
+                    active_preset: WeatherPreset::default(),
                     menu_open: false,
                     menu_completed: false,
                     needs_reregister: false,
@@ -561,10 +654,21 @@ mod imp {
                 return;
             }
             {
+                // SAFETY: `self.state` remains valid until `TrayHost::drop`.
                 let cell = unsafe { &*self.state };
                 cell.borrow_mut().paused = paused;
             }
             update_tray_tip(self.hwnd, paused);
+        }
+
+        /// Synchronizes tray menu state with the active application configuration.
+        pub fn sync_config(&mut self, cfg: AppConfig) {
+            if self.state.is_null() {
+                return;
+            }
+            // SAFETY: `self.state` remains valid until `TrayHost::drop`.
+            let cell = unsafe { &*self.state };
+            cell.borrow_mut().active_preset = cfg.preset;
         }
     }
 
@@ -634,13 +738,17 @@ impl TrayHost {
     pub fn maintain(&mut self) {}
 
     pub fn set_paused(&mut self, _paused: bool) {}
+
+    pub fn sync_config(&mut self, _cfg: wf_core::AppConfig) {}
 }
 
 #[cfg(test)]
 mod tests {
-    use wf_core::Rect;
+    use wf_core::{Command, Rect, WeatherPreset};
 
-    use super::{choose_menu_anchor, decode_tray_event, is_menu_trigger_event};
+    use super::{
+        choose_menu_anchor, decode_menu_command, decode_tray_event, is_menu_trigger_event,
+    };
 
     #[test]
     fn decodes_loword_tray_event_and_chooses_icon_rect_or_cursor_anchor() {
@@ -672,5 +780,36 @@ mod tests {
         assert!(is_menu_trigger_event(0x0401)); // NIN_KEYSELECT
         assert!(!is_menu_trigger_event(0x0205)); // WM_RBUTTONUP
         assert!(!is_menu_trigger_event(0x0202)); // WM_LBUTTONUP
+    }
+
+    #[test]
+    fn decode_menu_command_maps_all_known_ids_and_rejects_unknown() {
+        assert_eq!(decode_menu_command(1001), Some(Command::TogglePause));
+        assert_eq!(decode_menu_command(1002), Some(Command::Quit));
+        assert_eq!(decode_menu_command(1003), Some(Command::ClearSnow));
+        assert_eq!(decode_menu_command(1004), Some(Command::OpenSettings));
+        assert_eq!(
+            decode_menu_command(1101),
+            Some(Command::SetPreset(WeatherPreset::LightFlurry))
+        );
+        assert_eq!(
+            decode_menu_command(1102),
+            Some(Command::SetPreset(WeatherPreset::GentleSnow))
+        );
+        assert_eq!(
+            decode_menu_command(1103),
+            Some(Command::SetPreset(WeatherPreset::WinterStorm))
+        );
+        assert_eq!(
+            decode_menu_command(1104),
+            Some(Command::SetPreset(WeatherPreset::Blizzard))
+        );
+
+        assert_eq!(decode_menu_command(0), None);
+        assert_eq!(decode_menu_command(1000), None);
+        assert_eq!(decode_menu_command(1005), None);
+        assert_eq!(decode_menu_command(1100), None);
+        assert_eq!(decode_menu_command(1105), None);
+        assert_eq!(decode_menu_command(u32::MAX), None);
     }
 }
