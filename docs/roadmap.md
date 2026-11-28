@@ -55,7 +55,7 @@ Tasks are scoped for atomic commits (typically 100–350 LOC) with explicit crat
 - [x] **M3-06** (`wf-sim`): Implement falling-flake cursor wake turbulence (nearby ambient flakes deflect smoothly around fast cursor sweeps). Verify: deflection relation test.
 - [x] **M3-07** (`wf-sim`): Implement settled-drift cursor snow-brushing/shoveling: sweeping cursor through window/taskbar drifts carves a smooth crater and launches brushed snow particles upward/outward in the sweep direction. Verify: sweep reduces local drift mass and increases active brushed particles.
 - [x] **M3-08** (`wf-sim`): Ensure cursor brushing works across negative-coordinate monitors, ignores occluded/non-active regions, and leaves underlying click-through untouched. Verify: multi-monitor cursor sweep tests.
-- [ ] **M3-09** (`wf-app`): Pass high-frequency cursor samples (`Win32CursorSource`) cleanly into `Simulation` at 60 Hz sim ticks even between 50 ms window snapshots (pending `wf-app` host integration). Verify: `wf-app` loop tests.
+- [x] **M3-09** (`wf-app`): Pass high-frequency cursor samples (`Win32CursorSource`) cleanly into `Simulation` at 60 Hz sim ticks even between 50 ms window snapshots (`sample_and_apply_cursor`). Verify: `wf-app` loop tests.
 - [x] **M3-10** (`wf-render`): Add subtle translucent wind/powder puff rendering for cursor-brushed snow spray. Verify: premul invariant + PNG visual check.
 
 ### Wave 3C — Taskbar Edge Polish & QA
@@ -128,12 +128,12 @@ Tasks are scoped for atomic commits (typically 100–350 LOC) with explicit crat
 - [x] **M6-06** (`wf-win32`): Implement Windows Startup toggle (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` `WindowFrost`) with explicit query/enable/disable functions (`StartupEntry`). Verify: unit-tested command-line quoting & path formatting.
 - [x] **M6-07** (`wf-win32`): Upgrade `TrayHost` menu with Weather Preset submenu (`Light Flurry`, `Gentle Snow`, `Winter Storm`, `Blizzard`), `Clear Snow`, `Settings...`, `Pause / Resume`, and `Quit`, syncing checked states. Verify: menu command ID mapping tests.
 - [x] **M6-08** (`wf-win32`): Build original non-blocking native Win32 Settings window (`SettingsWindow`) with preset dropdown, Intensity & Wind sliders, Battery Mode selector, feature checkboxes (Accumulation, Taskbar Snow, Cursor Brush, Icicles, Winter Toys, Launch at Startup), Clear Snow, and Pause/Resume, dispatching `Command`s live. Verify: DPI-aware layout + keyboard tab/Escape handling + clean destroy without quitting tray host.
-- [ ] **M6-09** (`wf-app`): Wire `Command` bus in `wf-app`: tray actions, live settings window edits, immediate simulation update, and debounced config persistence on disk (pending `wf-app` integration). Verify: mock command-dispatch integration tests.
+- [x] **M6-09** (`wf-app`): Wire `Command` bus in `wf-app`: tray actions, live settings window edits, immediate simulation update, and debounced config persistence on disk (`dispatch_user_command` + `ConfigSaver`). Verify: mock command-dispatch integration tests.
 - [x] **M6-10** (`wf-cli`): Add `wf-cli commands` and `--preset` support so automated headless runs test every `WeatherPreset` and inspect `COMMAND_CATALOG` (`--config` file loading deferred). Verify: CLI smoke test across all presets.
 
 ### Wave 6C — Accessibility, Polish & Verification
 - [x] **M6-11** (`wf-win32`): Ensure `SettingsWindow` controls use proper labels, tab order, keyboard navigation (`IsDialogMessageW`), and Per-Monitor DPI scaling (`WM_DPICHANGED`). Verify: unit tests for DPI scaling math.
-- [ ] **M6-12** (`wf-app`): Add panic-free graceful error recovery in `wf-app` if config directory is read-only (warn in-app/log, keep running with defaults; `ConfigStore` helpers exist, `wf-app` wiring pending). Verify: test with read-only/unwritable path.
+- [x] **M6-12** (`wf-app`): Add panic-free graceful error recovery in `wf-app` if config directory is read-only or startup registry update fails (retains dirty state with retry backoff; preserves config and reverts startup UI checkbox on error). Verify: injected-error regression tests.
 - [x] **M6-13** (`wf-cli`): Support headless rendering across all 4 `WeatherPreset` levels and inspect PNGs.
 - [x] **M6-14** (`wf-core` / `wf-sim`): Command sweep tests exercising `COMMAND_CATALOG` and `apply_command` (`wf-core` + `wf-sim`).
 - [x] **M6-15** (`ATTRIBUTION.md` + `README.md`): Update documentation for all settings, presets, and CLI flags.
@@ -145,12 +145,12 @@ Tasks are scoped for atomic commits (typically 100–350 LOC) with explicit crat
 
 ### Wave 7A — Rendering Performance & Dirty Regions
 - [x] **M7-01** (`wf-render`): Add `DirtyTracker` / `draw_dirty` dirty-bounds optimization to `SoftwareRasterizer` (clear & blend only active regions when prior frame bounds are tracked, falling back cleanly on resize). Verify: pixel-exact equivalence test against full-frame `draw()`.
-- [ ] **M7-02** (`wf-win32`): Support skip-present / dirty-band `UpdateLayeredWindow` optimization when frame content is empty or unchanged (e.g. fullscreen-suppressed or freshly cleared pause). Verify: presenter state tests.
+- [x] **M7-02** (`wf-win32`): Support skip-present / dirty-band `UpdateLayeredWindow` optimization when frame content is empty or unchanged (`DirtyRegionState` + `Rasterizer::draw_tracked` + `MonitorOverlay::render_and_present`). Verify: presenter state tests.
 - [ ] **M7-03** (`wf-render` / `wf-sim`): Zero-allocation steady-state frame loop (reuse internal scratch `Vec`s in `step`, `apply_scene`, and `draw`) with allocation-free steady-state benchmark test.
 
 ### Wave 7B — Power Awareness & Multi-Monitor Resilience
 - [x] **M7-04** (`wf-win32`): Add `PowerState` / `PowerThrottle` sampler (`GetSystemPowerStatus`: AC vs battery, Battery Saver flag). Verify: power-policy decision unit tests.
-- [ ] **M7-05** (`wf-core` + `wf-app`): `BatteryMode` (`AutoThrottle`, `PauseOnBattery`, `Full`) implemented in `AppConfig` & `SettingsWindow`; dynamic target FPS / flake density scaling in `wf-app` pending integration. Verify: power-state throttling unit tests.
+- [x] **M7-05** (`wf-core` + `wf-app`): `BatteryMode` (`AutoThrottle`, `PauseOnBattery`, `Full`) wired across `AppConfig`, `SettingsWindow`, `apply_power_policy`, and `Simulation::set_runtime_density_scale` for dynamic FPS + flake density throttling without mutating saved intensity. Verify: power-state throttling unit tests.
 - [ ] **M7-06** (`wf-app`): Reduce background wakeups (`MsgWaitForMultipleObjectsEx`) when idle/paused/fullscreen-suppressed/battery-throttled to keep idle CPU near 0% (paused wait exists; battery/idle scaling pending). Verify: `FramePacer` idle deadline tests.
 - [ ] **M7-07** (`wf-win32`): Harden mixed-DPI multi-monitor & monitor hot-plug recovery with settings window open. Verify: simulated monitor hot-plug tests.
 
