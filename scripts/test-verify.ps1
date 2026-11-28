@@ -62,16 +62,33 @@ function New-PeFixture {
         [Parameter(Mandatory = $true)]
         [string]$Path,
         [string[]]$StandardDlls = @(),
-        [string[]]$DelayDlls = @()
+        [string[]]$DelayDlls = @(),
+        [switch]$OmitManifest,
+        [uint32]$ResourceTypeId = 24,
+        [string]$ManifestText = @'
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
+  <dependency><dependentAssembly><assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/></dependentAssembly></dependency>
+  <asmv3:application><asmv3:windowsSettings><dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2,PerMonitor</dpiAwareness></asmv3:windowsSettings></asmv3:application>
+</assembly>
+'@
     )
 
-    # 0x000..0x1FF: DOS + PE32+ + 1 section header (.rdata)
+    # 0x000..0x1FF: DOS + PE32+ + section headers (.rdata, optional .rsrc)
     # 0x200..0x2FF (RVA 0x1000): Standard Import Descriptors
     # 0x300..0x3FF (RVA 0x1100): Delay Import Descriptors
     # 0x400..0x5FF (RVA 0x1200): ASCIIZ DLL names
-    $bytes = New-Object byte[] 0x600
-    Initialize-PeHeader $bytes 1
+    # 0x600..      (RVA 0x2000): Optional .rsrc resource tree + RT_MANIFEST payload
+    $manifestBytes = if ($OmitManifest) { [byte[]]@() } else { [System.Text.Encoding]::UTF8.GetBytes($ManifestText) }
+    $rsrcUsed = 0x58 + $manifestBytes.Length
+    $rsrcAligned = if ($OmitManifest) { 0 } else { [int]([Math]::Ceiling($rsrcUsed / 512.0) * 512) }
+    $bytes = New-Object byte[] (0x600 + $rsrcAligned)
+    $numSections = if ($OmitManifest) { [uint16]1 } else { [uint16]2 }
+    Initialize-PeHeader $bytes $numSections
     Write-SectionHeader $bytes 0 '.rdata' 0x400 0x1000 0x400 0x200
+    if (-not $OmitManifest) {
+        Write-SectionHeader $bytes 1 '.rsrc' ([uint32]$rsrcUsed) 0x2000 ([uint32]$rsrcAligned) 0x600
+    }
 
     $dataDir = 0x98 + 112
     $script:strFileOff = 0x400
@@ -80,7 +97,7 @@ function New-PeFixture {
     function Add-DllString([string]$name) {
         $ascii = [System.Text.Encoding]::ASCII.GetBytes($name)
         $rva = [uint32]($script:strRvaBase + ($script:strFileOff - 0x400))
-        if (($script:strFileOff + $ascii.Length + 1) -gt $bytes.Length) {
+        if (($script:strFileOff + $ascii.Length + 1) -gt 0x600) {
             throw "Fixture string buffer overflow"
         }
         [Array]::Copy($ascii, 0, $bytes, $script:strFileOff, $ascii.Length)
@@ -110,6 +127,34 @@ function New-PeFixture {
             Write-U32 $bytes ($desc + 8) 0x1390
             Write-U32 $bytes ($desc + 12) 0x13A0
         }
+    }
+
+    if (-not $OmitManifest) {
+        $rsrcOff = 0x600
+        $rsrcRva = 0x2000
+        Write-U32 $bytes ($dataDir + (2 * 8)) ([uint32]$rsrcRva)
+        Write-U32 $bytes ($dataDir + (2 * 8) + 4) ([uint32]$rsrcUsed)
+
+        # Level 1 (Type): 1 ID entry ($ResourceTypeId -> subdir at +0x18)
+        Write-U16 $bytes ($rsrcOff + 0x00 + 14) 1
+        Write-U32 $bytes ($rsrcOff + 0x10 + 0) $ResourceTypeId
+        Write-U32 $bytes ($rsrcOff + 0x10 + 4) ([uint32](0x80000000L -bor 0x18L))
+
+        # Level 2 (Name/ID): 1 ID entry (1 -> subdir at +0x30)
+        Write-U16 $bytes ($rsrcOff + 0x18 + 14) 1
+        Write-U32 $bytes ($rsrcOff + 0x28 + 0) 1
+        Write-U32 $bytes ($rsrcOff + 0x28 + 4) ([uint32](0x80000000L -bor 0x30L))
+
+        # Level 3 (Language): 1 ID entry (1033 -> data entry at +0x48)
+        Write-U16 $bytes ($rsrcOff + 0x30 + 14) 1
+        Write-U32 $bytes ($rsrcOff + 0x40 + 0) 1033
+        Write-U32 $bytes ($rsrcOff + 0x40 + 4) 0x48
+
+        # IMAGE_RESOURCE_DATA_ENTRY at +0x48 pointing to payload RVA ($rsrcRva + 0x58)
+        Write-U32 $bytes ($rsrcOff + 0x48 + 0) ([uint32]($rsrcRva + 0x58))
+        Write-U32 $bytes ($rsrcOff + 0x48 + 4) ([uint32]$manifestBytes.Length)
+        Write-U32 $bytes ($rsrcOff + 0x48 + 8) 65001
+        [Array]::Copy($manifestBytes, 0, $bytes, $rsrcOff + 0x58, $manifestBytes.Length)
     }
 
     [System.IO.File]::WriteAllBytes($Path, $bytes)
@@ -250,7 +295,22 @@ try {
         throw "Hash unexpectedly matched sibling valid1.exe ($plainHash)"
     }
 
-    Write-Host "==> test-verify.ps1 passed (8/8 PE fixture assertions)"
+    # 9. PE missing resource directory / RT_MANIFEST rejected
+    $noManifestExe = Join-Path $tempDir 'no_manifest.exe'
+    New-PeFixture -Path $noManifestExe -StandardDlls @('KERNEL32.dll') -OmitManifest
+    Assert-VerifyFailure $noManifestExe 'Missing PE RT_MANIFEST' 'PE missing RT_MANIFEST resource directory'
+
+    # 10. PE with non-manifest resource type only rejected
+    $wrongResTypeExe = Join-Path $tempDir 'wrong_res_type.exe'
+    New-PeFixture -Path $wrongResTypeExe -StandardDlls @('KERNEL32.dll') -ResourceTypeId 16
+    Assert-VerifyFailure $wrongResTypeExe 'Missing PE RT_MANIFEST \(type 24\)' 'PE missing RT_MANIFEST type 24 entry'
+
+    # 11. PE with RT_MANIFEST missing PerMonitorV2 rejected
+    $incompleteManifestExe = Join-Path $tempDir 'incomplete_manifest.exe'
+    New-PeFixture -Path $incompleteManifestExe -StandardDlls @('KERNEL32.dll') -ManifestText '<assembly><assemblyIdentity name="Microsoft.Windows.Common-Controls"/></assembly>'
+    Assert-VerifyFailure $incompleteManifestExe 'missing required Microsoft\.Windows\.Common-Controls or PerMonitorV2' 'PE RT_MANIFEST missing PerMonitorV2'
+
+    Write-Host "==> test-verify.ps1 passed (11/11 PE fixture assertions)"
 }
 finally {
     if (Test-Path -LiteralPath $tempDir) {

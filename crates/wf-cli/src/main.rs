@@ -49,6 +49,11 @@ struct RenderOptions {
     preset: WeatherPreset,
     scale: f32,
     frost: f32,
+    flake_size: Option<f32>,
+    snow_depth: Option<f32>,
+    melt_speed: Option<f32>,
+    intensity: Option<f32>,
+    wind: Option<f32>,
     frames: usize,
 }
 
@@ -61,6 +66,11 @@ impl Default for RenderOptions {
             preset: WeatherPreset::WinterStorm,
             scale: 1.0,
             frost: DEFAULT_FROST_VIGNETTE,
+            flake_size: None,
+            snow_depth: None,
+            melt_speed: None,
+            intensity: None,
+            wind: None,
             frames: 600,
         }
     }
@@ -119,14 +129,33 @@ fn translate_rect_clamped(rect: Rect, dx: i32, dy: i32, bounds: Rect) -> Rect {
     Rect::new(left, top, left + w, top + h)
 }
 
-fn render_scenario_png(options: RenderOptions) -> Result<Vec<u8>, String> {
-    let screen = Rect::new(0, 0, 1280, 720);
-    let mut sim = Simulation::new(0x0057_4631);
-    sim.set_monitor_bottom_fallback(true);
+fn apply_cli_commands(sim: &mut Simulation, options: RenderOptions) {
     sim.set_display_scale(options.scale);
     let _ = sim.apply_command(Command::SetPreset(options.preset));
     let _ = sim.apply_command(Command::SetTheme(options.winter_theme));
     let _ = sim.apply_command(Command::SetFrostVignette(options.frost));
+    if let Some(flake_size) = options.flake_size {
+        let _ = sim.apply_command(Command::SetFlakeSize(flake_size));
+    }
+    if let Some(snow_depth) = options.snow_depth {
+        let _ = sim.apply_command(Command::SetSnowDepth(snow_depth));
+    }
+    if let Some(melt_speed) = options.melt_speed {
+        let _ = sim.apply_command(Command::SetMeltSpeed(melt_speed));
+    }
+    if let Some(intensity) = options.intensity {
+        let _ = sim.apply_command(Command::SetIntensity(intensity));
+    }
+    if let Some(wind) = options.wind {
+        let _ = sim.apply_command(Command::SetWind(wind));
+    }
+}
+
+fn render_scenario_png(options: RenderOptions) -> Result<Vec<u8>, String> {
+    let screen = Rect::new(0, 0, 1280, 720);
+    let mut sim = Simulation::new(0x0057_4631);
+    sim.set_monitor_bottom_fallback(true);
+    apply_cli_commands(&mut sim, options);
     let mut scene = build_scenario_scene(options.scenario, screen);
     sim.apply_scene(scene.clone());
 
@@ -315,6 +344,20 @@ fn run_benchmark(
     })
 }
 
+fn parse_finite_f32_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<f32, String> {
+    *idx += 1;
+    let val = args
+        .get(*idx)
+        .ok_or_else(|| format!("{flag} requires a value"))?;
+    let parsed = val
+        .parse::<f32>()
+        .map_err(|e| format!("invalid {flag} value '{val}': {e}"))?;
+    if !parsed.is_finite() {
+        return Err(format!("{flag} must be finite, got '{val}'"));
+    }
+    Ok(parsed)
+}
+
 fn parse_render_args(args: &[String]) -> Result<(RenderOptions, PathBuf), String> {
     let mut options = RenderOptions::default();
     let mut out: Option<PathBuf> = None;
@@ -353,30 +396,29 @@ fn parse_render_args(args: &[String]) -> Result<(RenderOptions, PathBuf), String
                     WeatherPreset::from_id(val).ok_or_else(|| format!("unknown preset '{val}'"))?;
             }
             "--scale" => {
-                idx += 1;
-                let val = args
-                    .get(idx)
-                    .ok_or_else(|| "--scale requires a value".to_string())?;
-                let parsed = val
-                    .parse::<f32>()
-                    .map_err(|e| format!("invalid --scale value '{val}': {e}"))?;
-                if !parsed.is_finite() || parsed <= 0.0 {
-                    return Err(format!("--scale must be finite and > 0, got '{val}'"));
+                let parsed = parse_finite_f32_arg(args, &mut idx, "--scale")?;
+                if parsed <= 0.0 {
+                    return Err(format!("--scale must be finite and > 0, got '{parsed}'"));
                 }
                 options.scale = parsed;
             }
             "--frost" => {
-                idx += 1;
-                let val = args
-                    .get(idx)
-                    .ok_or_else(|| "--frost requires a value".to_string())?;
-                let parsed = val
-                    .parse::<f32>()
-                    .map_err(|e| format!("invalid --frost value '{val}': {e}"))?;
-                if !parsed.is_finite() {
-                    return Err(format!("--frost must be finite, got '{val}'"));
-                }
-                options.frost = parsed;
+                options.frost = parse_finite_f32_arg(args, &mut idx, "--frost")?;
+            }
+            "--flake-size" => {
+                options.flake_size = Some(parse_finite_f32_arg(args, &mut idx, "--flake-size")?);
+            }
+            "--snow-depth" => {
+                options.snow_depth = Some(parse_finite_f32_arg(args, &mut idx, "--snow-depth")?);
+            }
+            "--melt-speed" => {
+                options.melt_speed = Some(parse_finite_f32_arg(args, &mut idx, "--melt-speed")?);
+            }
+            "--intensity" => {
+                options.intensity = Some(parse_finite_f32_arg(args, &mut idx, "--intensity")?);
+            }
+            "--wind" => {
+                options.wind = Some(parse_finite_f32_arg(args, &mut idx, "--wind")?);
             }
             "--frames" => {
                 idx += 1;
@@ -514,10 +556,12 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        RenderOptions, Scenario, Theme, parse_render_args, render_scenario_png, run_benchmark,
+        RenderOptions, Scenario, Theme, apply_cli_commands, parse_render_args, render_scenario_png,
+        run_benchmark,
     };
     use std::path::PathBuf;
     use wf_core::{WeatherPreset, WinterTheme};
+    use wf_sim::Simulation;
 
     #[test]
     fn renders_all_scenarios_to_valid_png_with_snow_pixels() {
@@ -551,7 +595,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_render_args_supports_winter_theme_scale_frost_and_drag_inertia() {
+    fn parse_render_args_supports_winter_theme_scale_frost_tuning_flags_and_drag_inertia() {
         let args: Vec<String> = [
             "--scenario",
             "drag-inertia",
@@ -565,6 +609,16 @@ mod tests {
             "1.75",
             "--frost",
             "0.85",
+            "--flake-size",
+            "1.6",
+            "--snow-depth",
+            "1.8",
+            "--melt-speed",
+            "0.4",
+            "--intensity",
+            "0.9",
+            "--wind",
+            "-0.6",
             "--frames",
             "600",
             "--out",
@@ -581,6 +635,11 @@ mod tests {
         assert_eq!(opts.preset, WeatherPreset::Blizzard);
         assert!((opts.scale - 1.75).abs() <= f32::EPSILON);
         assert!((opts.frost - 0.85).abs() <= f32::EPSILON);
+        assert_eq!(opts.flake_size, Some(1.6));
+        assert_eq!(opts.snow_depth, Some(1.8));
+        assert_eq!(opts.melt_speed, Some(0.4));
+        assert_eq!(opts.intensity, Some(0.9));
+        assert_eq!(opts.wind, Some(-0.6));
         assert_eq!(opts.frames, 600);
         assert_eq!(out_path, PathBuf::from("plan/drag.png"));
 
@@ -596,11 +655,73 @@ mod tests {
             .collect();
         assert!(parse_render_args(&bad_scale).is_err());
 
-        let bad_frost: Vec<String> = ["--frost", "NaN", "--out", "a.png"]
-            .into_iter()
-            .map(str::to_string)
-            .collect();
-        assert!(parse_render_args(&bad_frost).is_err());
+        for flag in [
+            "--frost",
+            "--flake-size",
+            "--snow-depth",
+            "--melt-speed",
+            "--intensity",
+            "--wind",
+        ] {
+            let nan_args: Vec<String> = [flag, "NaN", "--out", "a.png"]
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            assert!(
+                parse_render_args(&nan_args).is_err(),
+                "{flag} should reject NaN"
+            );
+
+            let missing_args: Vec<String> = ["--out", "a.png", flag]
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            assert!(
+                parse_render_args(&missing_args).is_err(),
+                "{flag} without value should error"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_cli_commands_routes_tuning_flags_and_preserves_preset_defaults_when_omitted() {
+        let mut preset_only = Simulation::new(1);
+        apply_cli_commands(
+            &mut preset_only,
+            RenderOptions {
+                preset: WeatherPreset::Blizzard,
+                ..RenderOptions::default()
+            },
+        );
+        let base_cfg = preset_only.config();
+        assert!((base_cfg.intensity - WeatherPreset::Blizzard.default_intensity()).abs() <= 1e-6);
+        assert!((base_cfg.wind - WeatherPreset::Blizzard.default_wind()).abs() <= 1e-6);
+
+        let mut tuned = Simulation::new(1);
+        apply_cli_commands(
+            &mut tuned,
+            RenderOptions {
+                preset: WeatherPreset::Blizzard,
+                winter_theme: WinterTheme::MoonlitSilver,
+                scale: 1.5,
+                frost: 0.7,
+                flake_size: Some(1.65),
+                snow_depth: Some(1.75),
+                melt_speed: Some(0.25),
+                intensity: Some(0.45),
+                wind: Some(-0.8),
+                ..RenderOptions::default()
+            },
+        );
+        let cfg = tuned.config();
+        assert_eq!(cfg.theme, WinterTheme::MoonlitSilver);
+        assert!((tuned.display_scale() - 1.5).abs() <= 1e-6);
+        assert!((cfg.frost_vignette - 0.7).abs() <= 1e-6);
+        assert!((cfg.flake_size - 1.65).abs() <= 1e-6);
+        assert!((cfg.snow_depth - 1.75).abs() <= 1e-6);
+        assert!((cfg.melt_speed - 0.25).abs() <= 1e-6);
+        assert!((cfg.intensity - 0.45).abs() <= 1e-6);
+        assert!((cfg.wind - (-0.8)).abs() <= 1e-6);
     }
 
     #[test]
@@ -614,6 +735,7 @@ mod tests {
                 scale: 1.5,
                 frost: 0.85,
                 frames: 90,
+                ..RenderOptions::default()
             })
             .expect("winter theme render should succeed");
             assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
@@ -627,6 +749,7 @@ mod tests {
             scale: 1.0,
             frost: 0.4,
             frames: 600,
+            ..RenderOptions::default()
         })
         .expect("static two-windows render should succeed");
         let drag_png = render_scenario_png(RenderOptions {
@@ -637,6 +760,7 @@ mod tests {
             scale: 1.0,
             frost: 0.4,
             frames: 600,
+            ..RenderOptions::default()
         })
         .expect("drag-inertia render should succeed");
 

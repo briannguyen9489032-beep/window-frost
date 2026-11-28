@@ -75,7 +75,8 @@ jobs:
           1. Run `window-frost.exe` directly with no extra runtime installation.
           2. Open two overlapping desktop windows; verify mouse clicks and keyboard typing pass through the overlay to the window underneath.
           3. Wait for snow to settle on visible window top edges; drag, minimize, and close a window to verify detachment and zero stale drifts.
-          4. Right-click or activate the system tray icon to test Pause/Resume and Quit.
+          4. Open the Settings window from the system tray (verifying Dark/Light Chrome styling), switch Winter Themes and weather presets, and trigger the interactive Snowplow and Snowman toys.
+          5. Right-click or activate the system tray icon to verify Pause/Resume, preset switching, and Quit.
           '@
 
           $notes = $template.Replace('__TAG__', $tag).Replace('__SIZE__', [string]$size).Replace('__HASH__', $hash)
