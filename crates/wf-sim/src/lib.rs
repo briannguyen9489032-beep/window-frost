@@ -1,6 +1,8 @@
 //! Pure-Rust deterministic snowfall, accumulation, and detachment simulation.
 
 pub mod cascade;
+pub mod cursor;
+pub mod icicles;
 pub mod occlusion;
 pub mod rng;
 pub mod wind;

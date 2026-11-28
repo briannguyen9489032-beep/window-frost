@@ -1,0 +1,960 @@
+//! Bottom-edge occlusion solver, crystalline icicle growth, melting, and shard snapping.
+
+use std::collections::HashMap;
+
+use wf_core::{FallingShard, Icicle, Rect, Scene, SurfaceKind, WindowId};
+
+use crate::rng::SplitMix64;
+
+/// Maximum number of active icicles tracked globally across all windows.
+pub const MAX_ICICLES: usize = 240;
+
+/// Default maximum downward icicle length in physical pixels.
+pub const DEFAULT_MAX_ICICLE_LENGTH: u16 = 38;
+
+const MAX_SHARDS: usize = 240;
+const EDGE_INSET_PX: i32 = 6;
+const MIN_SPAN_WIDTH_PX: i32 = 14;
+const MIN_CLEARANCE_PX: u16 = 6;
+const MIN_ICICLE_SPACING_PX: f32 = 16.0;
+const SPAWN_RATE_PER_SEC: f32 = 16.0;
+const MELT_RATE_PX_PER_SEC: f32 = 10.0;
+const SHARD_GRAVITY_PX_PER_SEC2: f32 = 340.0;
+const SHARD_TTL_SECS: f32 = 1.4;
+const MOVE_SETTLE_COOLDOWN_SECS: f32 = 0.25;
+
+/// Exposed horizontal span `[x0, x1)` along an application window's bottom edge `y`,
+/// bounded downward by `max_length` drawable rows `[y, y + max_length)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExposedBottomEdge {
+    pub owner: WindowId,
+    pub z_index: usize,
+    pub x0: i32,
+    pub x1: i32,
+    pub y: i32,
+    pub max_length: u16,
+}
+
+/// Computes all unoccluded stationary `AppWindow` bottom-edge spans bounded by `max_length`,
+/// clipped to physical monitors and higher-z foreground surfaces.
+pub fn compute_exposed_bottom_edges(scene: &Scene, max_length: u16) -> Vec<ExposedBottomEdge> {
+    if max_length == 0 {
+        return Vec::new();
+    }
+
+    let mut edges: Vec<ExposedBottomEdge> = Vec::new();
+    let mut x_cuts: Vec<i32> = Vec::new();
+    let mut events: Vec<(i32, i8, u16)> = Vec::new();
+    let mut y_spans: Vec<(i32, i32)> = Vec::new();
+    let mut active_caps: Vec<u16> = Vec::new();
+
+    for (z_index, surface) in scene.surfaces.iter().enumerate() {
+        if surface.kind != SurfaceKind::AppWindow || !surface.can_settle || surface.rect.is_empty()
+        {
+            continue;
+        }
+
+        let y = surface.rect.bottom;
+        if y == i32::MAX {
+            continue;
+        }
+        let left = surface.rect.left;
+        let right = surface.rect.right;
+        let max_y = i64::from(y) + i64::from(max_length);
+
+        x_cuts.clear();
+        x_cuts.push(left);
+        x_cuts.push(right);
+
+        for monitor in &scene.monitors {
+            if monitor.is_empty()
+                || i64::from(monitor.top) >= max_y
+                || i64::from(monitor.bottom) <= i64::from(y)
+            {
+                continue;
+            }
+            x_cuts.push(monitor.left.clamp(left, right));
+            x_cuts.push(monitor.right.clamp(left, right));
+        }
+
+        events.clear();
+        for front in &scene.surfaces[..z_index] {
+            if front.rect.is_empty()
+                || front.rect.bottom <= y
+                || i64::from(front.rect.top) >= max_y
+                || front.rect.right <= left
+                || front.rect.left >= right
+            {
+                continue;
+            }
+            let fx0 = front.rect.left.max(left);
+            let fx1 = front.rect.right.min(right);
+            if fx0 >= fx1 {
+                continue;
+            }
+            let cap = if front.rect.top <= y {
+                0u16
+            } else {
+                (i64::from(front.rect.top) - i64::from(y)).clamp(0, i64::from(max_length)) as u16
+            };
+            x_cuts.push(fx0);
+            x_cuts.push(fx1);
+            events.push((fx0, 1, cap));
+            events.push((fx1, -1, cap));
+        }
+
+        x_cuts.sort_unstable();
+        x_cuts.dedup();
+        events.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+
+        let mut zero_count = 0u32;
+        active_caps.clear();
+        let mut event_idx = 0usize;
+
+        for pair in x_cuts.windows(2) {
+            let ax = pair[0];
+            let bx = pair[1];
+
+            while event_idx < events.len() && events[event_idx].0 <= ax {
+                let (_, delta, cap) = events[event_idx];
+                if cap == 0 {
+                    if delta > 0 {
+                        zero_count += 1;
+                    } else {
+                        zero_count = zero_count.saturating_sub(1);
+                    }
+                } else if delta > 0 {
+                    active_caps.push(cap);
+                } else if let Some(pos) = active_caps.iter().position(|&c| c == cap) {
+                    active_caps.swap_remove(pos);
+                }
+                event_idx += 1;
+            }
+
+            if ax >= bx || zero_count > 0 {
+                continue;
+            }
+
+            let mut clearance =
+                monitor_downward_clearance(&scene.monitors, ax, y, max_length, &mut y_spans);
+            if clearance == 0 {
+                continue;
+            }
+
+            for &cap in &active_caps {
+                clearance = clearance.min(cap);
+            }
+            if clearance == 0 {
+                continue;
+            }
+
+            if let Some(prev) = edges.last_mut()
+                && prev.owner == surface.id
+                && prev.z_index == z_index
+                && prev.y == y
+                && prev.x1 == ax
+                && prev.max_length == clearance
+            {
+                prev.x1 = bx;
+            } else {
+                edges.push(ExposedBottomEdge {
+                    owner: surface.id,
+                    z_index,
+                    x0: ax,
+                    x1: bx,
+                    y,
+                    max_length: clearance,
+                });
+            }
+        }
+    }
+
+    edges
+}
+
+fn monitor_downward_clearance(
+    monitors: &[Rect],
+    x: i32,
+    y: i32,
+    max_length: u16,
+    y_spans: &mut Vec<(i32, i32)>,
+) -> u16 {
+    y_spans.clear();
+    for monitor in monitors {
+        if !monitor.is_empty() && x >= monitor.left && x < monitor.right {
+            y_spans.push((monitor.top, monitor.bottom));
+        }
+    }
+    if y_spans.is_empty() {
+        return 0;
+    }
+
+    y_spans.sort_unstable_by_key(|&(top, bottom)| (top, bottom));
+    let mut write = 0usize;
+    for read in 1..y_spans.len() {
+        let (top, bottom) = y_spans[read];
+        // Merge overlapping or touching vertical monitor spans so stacked seams stay intact.
+        if top <= y_spans[write].1 {
+            y_spans[write].1 = y_spans[write].1.max(bottom);
+        } else {
+            write += 1;
+            y_spans[write] = (top, bottom);
+        }
+    }
+    y_spans.truncate(write + 1);
+
+    for &(top, bottom) in y_spans.iter() {
+        if y > top && y < bottom {
+            return (i64::from(bottom) - i64::from(y)).clamp(0, i64::from(max_length)) as u16;
+        }
+    }
+    0
+}
+
+#[derive(Debug, Clone)]
+struct HostWindowState {
+    rect: Rect,
+    anchor_left: i32,
+    anchor_top: i32,
+    anchor_bottom: i32,
+    moving: bool,
+    settle_cooldown: f32,
+}
+
+#[derive(Debug, Clone)]
+struct IcicleSlot {
+    owner: WindowId,
+    x: f32,
+    root_y: i32,
+    length: f32,
+    target_length: f32,
+    max_length: f32,
+    root_width: f32,
+    alpha: u8,
+    glint_phase_rad: f32,
+    growth_rate: f32,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveShard {
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    length: f32,
+    width: f32,
+    angle_rad: f32,
+    angular_vel: f32,
+    ttl: f32,
+    max_ttl: f32,
+    initial_alpha: u8,
+    alpha: u8,
+}
+
+/// Manages crystalline icicles along stationary exposed window bottom edges and
+/// snaps affected icicles into falling shards on window motion, occlusion, or close.
+#[derive(Debug, Clone, Default)]
+pub struct IcicleEngine {
+    paused: bool,
+    enabled: bool,
+    hosts: HashMap<WindowId, HostWindowState>,
+    exposed_edges: Vec<ExposedBottomEdge>,
+    slots: Vec<IcicleSlot>,
+    shards: Vec<ActiveShard>,
+    spawn_accum: f32,
+}
+
+impl IcicleEngine {
+    /// Creates an empty icicle simulation engine.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clears all tracked window hosts, icicles, exposed edges, and falling shards.
+    pub fn clear(&mut self) {
+        self.hosts.clear();
+        self.exposed_edges.clear();
+        self.slots.clear();
+        self.shards.clear();
+        self.spawn_accum = 0.0;
+    }
+
+    /// Returns the number of active attached icicles.
+    pub fn icicle_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Returns the number of active falling ice shards.
+    pub fn shard_count(&self) -> usize {
+        self.shards.len()
+    }
+
+    /// Returns the latest computed exposed bottom edges.
+    pub fn exposed_edges(&self) -> &[ExposedBottomEdge] {
+        &self.exposed_edges
+    }
+
+    /// Clears and populates `out_icicles` and `out_shards` with the current render primitives.
+    pub fn fill_frame(&self, out_icicles: &mut Vec<Icicle>, out_shards: &mut Vec<FallingShard>) {
+        out_icicles.clear();
+        out_icicles.reserve(self.slots.len());
+        for slot in &self.slots {
+            if slot.length >= 0.5 && slot.alpha > 0 {
+                out_icicles.push(Icicle {
+                    owner: slot.owner,
+                    x: slot.x,
+                    root_y: slot.root_y,
+                    length: slot.length,
+                    root_width: slot.root_width,
+                    alpha: slot.alpha,
+                    glint_phase_rad: slot.glint_phase_rad,
+                });
+            }
+        }
+
+        out_shards.clear();
+        out_shards.reserve(self.shards.len());
+        for shard in &self.shards {
+            if shard.alpha > 0 {
+                out_shards.push(FallingShard {
+                    x: shard.x,
+                    y: shard.y,
+                    length: shard.length,
+                    width: shard.width,
+                    angle_rad: shard.angle_rad,
+                    alpha: shard.alpha,
+                });
+            }
+        }
+    }
+
+    /// Reconciles icicle hosts and attached slots against a new desktop `scene`.
+    ///
+    /// Moving (>1px), bottom-edge resizing (>1px), occluded, or closed host windows
+    /// snap their affected icicles into falling [`FallingShard`] particles when `!paused`.
+    pub fn apply_scene(&mut self, scene: &Scene, enabled: bool, paused: bool) {
+        self.enabled = enabled;
+        self.paused = paused;
+        self.exposed_edges = compute_exposed_bottom_edges(scene, DEFAULT_MAX_ICICLE_LENGTH);
+
+        let mut active_windows: HashMap<WindowId, Rect> = HashMap::new();
+        let mut ordered_windows: Vec<(WindowId, Rect)> = Vec::new();
+        for surface in &scene.surfaces {
+            if surface.kind == SurfaceKind::AppWindow
+                && surface.can_settle
+                && !surface.rect.is_empty()
+            {
+                active_windows.insert(surface.id, surface.rect);
+                ordered_windows.push((surface.id, surface.rect));
+            }
+        }
+
+        // Purge closed/vanished/non-settling hosts and snap their icicles.
+        let mut closed_ids: Vec<WindowId> = self
+            .hosts
+            .keys()
+            .copied()
+            .filter(|id| !active_windows.contains_key(id))
+            .collect();
+        closed_ids.sort_unstable();
+        for id in closed_ids {
+            self.hosts.remove(&id);
+            self.snap_slots_where(|slot| slot.owner == id, paused);
+        }
+
+        // Reconcile existing and newly opened windows in deterministic scene order.
+        for (id, new_rect) in ordered_windows {
+            if let Some(host) = self.hosts.get_mut(&id) {
+                if new_rect != host.rect {
+                    let dx = (i64::from(new_rect.left) - i64::from(host.anchor_left)).abs();
+                    let dy_top = (i64::from(new_rect.top) - i64::from(host.anchor_top)).abs();
+                    let dy_bottom =
+                        (i64::from(new_rect.bottom) - i64::from(host.anchor_bottom)).abs();
+
+                    if dx > 1 || dy_top > 1 || dy_bottom > 1 {
+                        host.rect = new_rect;
+                        host.anchor_left = new_rect.left;
+                        host.anchor_top = new_rect.top;
+                        host.anchor_bottom = new_rect.bottom;
+                        host.moving = true;
+                        host.settle_cooldown = MOVE_SETTLE_COOLDOWN_SECS;
+                        self.snap_slots_where(|slot| slot.owner == id, paused);
+                    } else {
+                        let shift_x = (new_rect.left - host.rect.left) as f32;
+                        host.rect = new_rect;
+                        host.moving = false;
+                        host.settle_cooldown = 0.0;
+                        self.reconcile_jitter_and_width(id, shift_x, new_rect, paused);
+                    }
+                } else {
+                    if host.moving || !self.slots.iter().any(|slot| slot.owner == id) {
+                        host.anchor_left = host.rect.left;
+                        host.anchor_top = host.rect.top;
+                        host.anchor_bottom = host.rect.bottom;
+                    }
+                    host.moving = false;
+                    host.settle_cooldown = 0.0;
+                }
+            } else {
+                self.hosts.insert(
+                    id,
+                    HostWindowState {
+                        rect: new_rect,
+                        anchor_left: new_rect.left,
+                        anchor_top: new_rect.top,
+                        anchor_bottom: new_rect.bottom,
+                        moving: false,
+                        settle_cooldown: 0.0,
+                    },
+                );
+            }
+        }
+
+        // Snap any icicles whose span became occluded or lost monitor clearance.
+        let exposed = &self.exposed_edges;
+        let mut snapped_indices: Vec<usize> = Vec::new();
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            let found = exposed.iter().find(|edge| {
+                edge.owner == slot.owner
+                    && edge.y == slot.root_y
+                    && slot.x >= edge.x0 as f32
+                    && slot.x < edge.x1 as f32
+            });
+            match found {
+                Some(edge) if edge.max_length >= MIN_CLEARANCE_PX => {
+                    let cap = f32::from(edge.max_length);
+                    slot.max_length = cap;
+                    slot.target_length = slot.target_length.min(cap);
+                    if slot.length > cap {
+                        slot.length = cap;
+                    }
+                }
+                _ => {
+                    snapped_indices.push(idx);
+                }
+            }
+        }
+
+        for idx in snapped_indices.into_iter().rev() {
+            let slot = self.slots.swap_remove(idx);
+            if !paused {
+                Self::push_shard(&mut self.shards, &slot);
+            }
+        }
+    }
+
+    /// Advances icicle growth, melting, and falling shard motion by `dt` seconds.
+    pub fn step(
+        &mut self,
+        dt: f32,
+        monitors: &[Rect],
+        snowfall_active: bool,
+        enabled: bool,
+        rng: &mut SplitMix64,
+    ) {
+        self.enabled = enabled;
+        if self.paused || !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+
+        let dt = dt.min(0.1);
+        for host in self.hosts.values_mut() {
+            if host.moving {
+                host.settle_cooldown -= dt;
+                if host.settle_cooldown <= 0.0 {
+                    host.moving = false;
+                    host.settle_cooldown = 0.0;
+                }
+            }
+        }
+        self.step_shards(dt, monitors);
+
+        if enabled {
+            if snowfall_active {
+                for slot in &mut self.slots {
+                    let cap = slot.target_length.min(slot.max_length);
+                    slot.length = (slot.length + slot.growth_rate * dt).min(cap);
+                    slot.glint_phase_rad =
+                        (slot.glint_phase_rad + dt * 1.1).rem_euclid(std::f32::consts::TAU);
+                    let frac = (slot.length / cap.max(1.0)).clamp(0.0, 1.0);
+                    slot.alpha = (165.0 + 75.0 * frac).round() as u8;
+                }
+                self.seed_new_icicles(dt, rng);
+            } else {
+                for slot in &mut self.slots {
+                    slot.glint_phase_rad =
+                        (slot.glint_phase_rad + dt * 0.6).rem_euclid(std::f32::consts::TAU);
+                }
+            }
+        } else {
+            self.slots.retain_mut(|slot| {
+                slot.length -= MELT_RATE_PX_PER_SEC * dt;
+                if slot.length <= 0.5 {
+                    return false;
+                }
+                if slot.length < 6.0 {
+                    let frac = (slot.length / 6.0).clamp(0.0, 1.0);
+                    slot.alpha = (220.0 * frac).round() as u8;
+                }
+                true
+            });
+        }
+    }
+
+    fn reconcile_jitter_and_width(
+        &mut self,
+        owner: WindowId,
+        shift_x: f32,
+        new_rect: Rect,
+        paused: bool,
+    ) {
+        let mut idx = 0usize;
+        while idx < self.slots.len() {
+            if self.slots[idx].owner == owner {
+                let slot = &mut self.slots[idx];
+                slot.x += shift_x;
+                slot.root_y = new_rect.bottom;
+                if slot.x < new_rect.left as f32 || slot.x >= new_rect.right as f32 {
+                    let removed = self.slots.swap_remove(idx);
+                    if !paused {
+                        Self::push_shard(&mut self.shards, &removed);
+                    }
+                    continue;
+                }
+            }
+            idx += 1;
+        }
+    }
+
+    fn snap_slots_where<F>(&mut self, mut predicate: F, paused: bool)
+    where
+        F: FnMut(&IcicleSlot) -> bool,
+    {
+        let mut idx = 0usize;
+        while idx < self.slots.len() {
+            if predicate(&self.slots[idx]) {
+                let slot = self.slots.swap_remove(idx);
+                if !paused {
+                    Self::push_shard(&mut self.shards, &slot);
+                }
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
+    fn push_shard(shards: &mut Vec<ActiveShard>, slot: &IcicleSlot) {
+        if shards.len() >= MAX_SHARDS || slot.length < 1.0 {
+            return;
+        }
+        // Deterministic minor scatter derived from slot coordinates without needing extra RNG here.
+        let hash = (slot.x.to_bits() ^ (slot.root_y as u32)).wrapping_mul(0x9E37_79B1);
+        let signed_unit = (((hash & 0xFFFF) as f32) / 32767.5) - 1.0;
+        let unit_b = (((hash >> 16) & 0xFFFF) as f32) / 65535.0;
+
+        shards.push(ActiveShard {
+            x: slot.x,
+            y: slot.root_y as f32,
+            vx: signed_unit * 22.0,
+            vy: 18.0 + unit_b * 36.0,
+            length: slot.length.max(3.0),
+            width: slot.root_width,
+            angle_rad: signed_unit * 0.14,
+            angular_vel: signed_unit * 2.4,
+            ttl: SHARD_TTL_SECS,
+            max_ttl: SHARD_TTL_SECS,
+            initial_alpha: slot.alpha.max(180),
+            alpha: slot.alpha.max(180),
+        });
+    }
+
+    fn step_shards(&mut self, dt: f32, monitors: &[Rect]) {
+        self.shards.retain_mut(|shard| {
+            shard.vy += SHARD_GRAVITY_PX_PER_SEC2 * dt;
+            shard.x += shard.vx * dt;
+            shard.y += shard.vy * dt;
+            shard.angle_rad += shard.angular_vel * dt;
+            shard.ttl -= dt;
+            if shard.ttl <= 0.0 || !is_shard_within_monitors(shard.x, shard.y, monitors) {
+                return false;
+            }
+            let frac = (shard.ttl / shard.max_ttl).clamp(0.0, 1.0);
+            shard.alpha = (f32::from(shard.initial_alpha) * frac).round() as u8;
+            true
+        });
+    }
+
+    fn seed_new_icicles(&mut self, dt: f32, rng: &mut SplitMix64) {
+        if self.slots.len() >= MAX_ICICLES || self.exposed_edges.is_empty() {
+            return;
+        }
+
+        self.spawn_accum = (self.spawn_accum + dt * SPAWN_RATE_PER_SEC).min(4.0);
+        let budget = self.spawn_accum.floor() as usize;
+        if budget == 0 {
+            return;
+        }
+
+        let candidates: Vec<ExposedBottomEdge> = self
+            .exposed_edges
+            .iter()
+            .copied()
+            .filter(|edge| {
+                edge.max_length >= MIN_CLEARANCE_PX
+                    && (edge.x1 - edge.x0) >= MIN_SPAN_WIDTH_PX
+                    && self.hosts.get(&edge.owner).is_some_and(|h| !h.moving)
+            })
+            .collect();
+
+        if candidates.is_empty() {
+            return;
+        }
+
+        let mut spawned = 0usize;
+        let attempts = budget * 4;
+        for _ in 0..attempts {
+            if spawned >= budget || self.slots.len() >= MAX_ICICLES {
+                break;
+            }
+            let edge = candidates[rng.range_usize(candidates.len())];
+            let lo = (edge.x0 + EDGE_INSET_PX) as f32;
+            let hi = (edge.x1 - EDGE_INSET_PX) as f32;
+            if hi <= lo {
+                continue;
+            }
+            let x = rng.range_f32(lo, hi);
+            let crowded = self.slots.iter().any(|slot| {
+                slot.owner == edge.owner
+                    && slot.root_y == edge.y
+                    && (slot.x - x).abs() < MIN_ICICLE_SPACING_PX
+            });
+            if crowded {
+                continue;
+            }
+
+            let max_len = f32::from(edge.max_length);
+            let min_target = 10.0f32.min(max_len);
+            let target_length = rng.range_f32(min_target, max_len).max(min_target);
+            let root_width = rng.range_f32(3.5, 7.5).min((max_len * 0.45).max(3.5));
+
+            self.slots.push(IcicleSlot {
+                owner: edge.owner,
+                x,
+                root_y: edge.y,
+                length: 1.5,
+                target_length,
+                max_length: max_len,
+                root_width,
+                alpha: 170,
+                glint_phase_rad: rng.range_f32(0.0, std::f32::consts::TAU),
+                growth_rate: rng.range_f32(4.0, 8.0),
+            });
+            spawned += 1;
+        }
+
+        self.spawn_accum = (self.spawn_accum - spawned as f32).max(0.0);
+    }
+}
+
+fn is_shard_within_monitors(x: f32, y: f32, monitors: &[Rect]) -> bool {
+    let mut has_non_empty = false;
+    let mut column_bottom: Option<i32> = None;
+    let mut near_edge_bottom: Option<i32> = None;
+
+    for m in monitors {
+        if m.is_empty() {
+            continue;
+        }
+        has_non_empty = true;
+        if x >= m.left as f32 && x < m.right as f32 {
+            column_bottom = Some(column_bottom.map_or(m.bottom, |b| b.max(m.bottom)));
+        } else if x >= m.left as f32 - 8.0 && x < m.right as f32 + 8.0 {
+            near_edge_bottom = Some(near_edge_bottom.map_or(m.bottom, |b| b.max(m.bottom)));
+        }
+    }
+
+    if !has_non_empty {
+        return true;
+    }
+    if let Some(bottom) = column_bottom.or(near_edge_bottom) {
+        y <= bottom as f32 + 24.0
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wf_core::{Edge, FallingShard, Icicle, Rect, Scene, WindowId, WindowSurface};
+
+    use super::{
+        DEFAULT_MAX_ICICLE_LENGTH, ExposedBottomEdge, IcicleEngine, MAX_ICICLES,
+        compute_exposed_bottom_edges,
+    };
+    use crate::rng::SplitMix64;
+
+    fn make_scene(surfaces: Vec<WindowSurface>) -> Scene {
+        Scene {
+            monitors: vec![Rect::new(0, 0, 1920, 1080)],
+            surfaces,
+            cursor: None,
+        }
+    }
+
+    #[test]
+    fn occluded_bottom_edge_spans_produce_zero_icicles_and_clip_partially_covered() {
+        let front = WindowSurface::app(WindowId(1), Rect::new(200, 380, 400, 600), true);
+        let back = WindowSurface::app(WindowId(2), Rect::new(100, 100, 500, 400), true);
+        let taskbar =
+            WindowSurface::taskbar(WindowId(3), Rect::new(0, 1030, 1920, 1080), Edge::Top, true);
+
+        let scene = make_scene(vec![front, back, taskbar]);
+        let edges = compute_exposed_bottom_edges(&scene, 40);
+
+        // Taskbar is not an AppWindow, so only front (1) and back (2) emit bottom edges.
+        // Back window bottom edge [100, 500) at y=400 is occluded in [200, 400) by front [380, 600).
+        let back_edges: Vec<ExposedBottomEdge> = edges
+            .iter()
+            .copied()
+            .filter(|e| e.owner == WindowId(2))
+            .collect();
+        assert_eq!(
+            back_edges,
+            vec![
+                ExposedBottomEdge {
+                    owner: WindowId(2),
+                    z_index: 1,
+                    x0: 100,
+                    x1: 200,
+                    y: 400,
+                    max_length: 40,
+                },
+                ExposedBottomEdge {
+                    owner: WindowId(2),
+                    z_index: 1,
+                    x0: 400,
+                    x1: 500,
+                    y: 400,
+                    max_length: 40,
+                },
+            ]
+        );
+
+        // Fully occluded window produces zero exposed bottom edges and zero icicles.
+        let full_cover = WindowSurface::app(WindowId(10), Rect::new(50, 350, 550, 500), true);
+        let hidden_back = WindowSurface::app(WindowId(11), Rect::new(100, 100, 500, 400), true);
+        let occluded_scene = make_scene(vec![full_cover, hidden_back]);
+
+        let hidden_edges: Vec<ExposedBottomEdge> =
+            compute_exposed_bottom_edges(&occluded_scene, 40)
+                .into_iter()
+                .filter(|e| e.owner == WindowId(11))
+                .collect();
+        assert!(hidden_edges.is_empty());
+
+        let mut engine = IcicleEngine::new();
+        let mut rng = SplitMix64::new(5);
+        engine.apply_scene(&occluded_scene, true, false);
+        for _ in 0..120 {
+            engine.step(1.0 / 30.0, &occluded_scene.monitors, true, true, &mut rng);
+        }
+        let mut icicles = Vec::new();
+        let mut shards = Vec::new();
+        engine.fill_frame(&mut icicles, &mut shards);
+        assert!(icicles.iter().all(|ic| ic.owner != WindowId(11)));
+    }
+
+    #[test]
+    fn higher_z_window_and_monitor_bottom_clamp_max_length() {
+        let lower_blocker = WindowSurface::app(WindowId(1), Rect::new(200, 420, 350, 600), true);
+        let upper_window = WindowSurface::app(WindowId(2), Rect::new(100, 100, 400, 400), true);
+        let near_bottom = WindowSurface::app(WindowId(3), Rect::new(600, 800, 900, 1068), true);
+
+        let scene = make_scene(vec![lower_blocker, upper_window, near_bottom]);
+        let edges = compute_exposed_bottom_edges(&scene, DEFAULT_MAX_ICICLE_LENGTH);
+
+        let upper_edges: Vec<ExposedBottomEdge> = edges
+            .iter()
+            .copied()
+            .filter(|e| e.owner == WindowId(2))
+            .collect();
+        assert_eq!(
+            upper_edges,
+            vec![
+                ExposedBottomEdge {
+                    owner: WindowId(2),
+                    z_index: 1,
+                    x0: 100,
+                    x1: 200,
+                    y: 400,
+                    max_length: DEFAULT_MAX_ICICLE_LENGTH,
+                },
+                ExposedBottomEdge {
+                    owner: WindowId(2),
+                    z_index: 1,
+                    x0: 200,
+                    x1: 350,
+                    y: 400,
+                    max_length: 20,
+                },
+                ExposedBottomEdge {
+                    owner: WindowId(2),
+                    z_index: 1,
+                    x0: 350,
+                    x1: 400,
+                    y: 400,
+                    max_length: DEFAULT_MAX_ICICLE_LENGTH,
+                },
+            ]
+        );
+
+        let near_bottom_edges: Vec<ExposedBottomEdge> = edges
+            .iter()
+            .copied()
+            .filter(|e| e.owner == WindowId(3))
+            .collect();
+        assert_eq!(
+            near_bottom_edges,
+            vec![ExposedBottomEdge {
+                owner: WindowId(3),
+                z_index: 2,
+                x0: 600,
+                x1: 900,
+                y: 1068,
+                max_length: 12,
+            }]
+        );
+    }
+
+    #[test]
+    fn unoccluded_stationary_window_grows_icicles_over_time_and_melts_when_disabled() {
+        let scene = make_scene(vec![WindowSurface::app(
+            WindowId(1),
+            Rect::new(100, 100, 600, 350),
+            true,
+        )]);
+        let mut engine = IcicleEngine::new();
+        let mut rng = SplitMix64::new(99);
+        let mut icicles: Vec<Icicle> = Vec::new();
+        let mut shards: Vec<FallingShard> = Vec::new();
+
+        engine.apply_scene(&scene, true, false);
+        assert_eq!(engine.icicle_count(), 0);
+
+        for _ in 0..30 {
+            engine.step(1.0 / 30.0, &scene.monitors, true, true, &mut rng);
+        }
+        let count_early = engine.icicle_count();
+        assert!(count_early > 0);
+        engine.fill_frame(&mut icicles, &mut shards);
+        let total_len_early: f32 = icicles.iter().map(|i| i.length).sum();
+
+        for _ in 0..90 {
+            engine.step(1.0 / 30.0, &scene.monitors, true, true, &mut rng);
+        }
+        engine.fill_frame(&mut icicles, &mut shards);
+        let total_len_later: f32 = icicles.iter().map(|i| i.length).sum();
+        assert!(total_len_later > total_len_early);
+        assert!(engine.icicle_count() <= MAX_ICICLES);
+
+        // Disabling melts icicles away gently.
+        for _ in 0..180 {
+            engine.step(1.0 / 30.0, &scene.monitors, true, false, &mut rng);
+        }
+        assert_eq!(engine.icicle_count(), 0);
+    }
+
+    #[test]
+    fn moving_or_closing_host_window_snaps_icicles_into_falling_shards() {
+        let win = WindowSurface::app(WindowId(7), Rect::new(200, 150, 700, 420), true);
+        let scene = make_scene(vec![win]);
+
+        let mut engine = IcicleEngine::new();
+        let mut rng = SplitMix64::new(123);
+        engine.apply_scene(&scene, true, false);
+        for _ in 0..90 {
+            engine.step(1.0 / 30.0, &scene.monitors, true, true, &mut rng);
+        }
+        let before_count = engine.icicle_count();
+        assert!(before_count > 0);
+        assert_eq!(engine.shard_count(), 0);
+
+        // Move host window by >1px: icicles must snap into shards and leave 0 stale icicles.
+        let moved_scene = make_scene(vec![WindowSurface::app(
+            WindowId(7),
+            Rect::new(240, 180, 740, 450),
+            true,
+        )]);
+        engine.apply_scene(&moved_scene, true, false);
+        assert_eq!(engine.icicle_count(), 0);
+        assert_eq!(engine.shard_count(), before_count);
+
+        let mut icicles = Vec::new();
+        let mut shards = Vec::new();
+        engine.fill_frame(&mut icicles, &mut shards);
+        assert!(icicles.is_empty());
+        assert_eq!(shards.len(), before_count);
+
+        // Re-grow on moved window, then close it completely.
+        for _ in 0..90 {
+            engine.step(1.0 / 30.0, &moved_scene.monitors, true, true, &mut rng);
+        }
+        let regrown = engine.icicle_count();
+        assert!(regrown > 0);
+
+        let empty_scene = make_scene(Vec::new());
+        engine.apply_scene(&empty_scene, true, false);
+        assert_eq!(engine.icicle_count(), 0);
+        assert!(engine.shard_count() >= regrown);
+    }
+
+    #[test]
+    fn bottom_resize_and_occlusion_snap_affected_icicles() {
+        let win = WindowSurface::app(WindowId(21), Rect::new(100, 100, 600, 400), true);
+        let scene = make_scene(vec![win]);
+        let mut engine = IcicleEngine::new();
+        let mut rng = SplitMix64::new(321);
+
+        engine.apply_scene(&scene, true, false);
+        for _ in 0..90 {
+            engine.step(1.0 / 30.0, &scene.monitors, true, true, &mut rng);
+        }
+        let initial = engine.icicle_count();
+        assert!(initial > 0);
+
+        // Cover the entire bottom edge with a foreground window: snaps all covered icicles.
+        let covered_scene = make_scene(vec![
+            WindowSurface::app(WindowId(22), Rect::new(80, 380, 620, 500), true),
+            win,
+        ]);
+        engine.apply_scene(&covered_scene, true, false);
+        let mut icicles = Vec::new();
+        let mut shards = Vec::new();
+        engine.fill_frame(&mut icicles, &mut shards);
+        assert!(icicles.iter().all(|i| i.owner != WindowId(21)));
+        assert_eq!(shards.len(), initial);
+
+        // Clear shards & re-grow on WindowId(22), then resize bottom edge of WindowId(22).
+        engine.clear();
+        let single = make_scene(vec![WindowSurface::app(
+            WindowId(22),
+            Rect::new(80, 380, 620, 500),
+            true,
+        )]);
+        engine.apply_scene(&single, true, false);
+        for _ in 0..90 {
+            engine.step(1.0 / 30.0, &single.monitors, true, true, &mut rng);
+        }
+        let before_resize = engine.icicle_count();
+        assert!(before_resize > 0);
+
+        let resized = make_scene(vec![WindowSurface::app(
+            WindowId(22),
+            Rect::new(80, 380, 620, 540),
+            true,
+        )]);
+        engine.apply_scene(&resized, true, false);
+        assert_eq!(engine.icicle_count(), 0);
+        assert_eq!(engine.shard_count(), before_resize);
+    }
+}
