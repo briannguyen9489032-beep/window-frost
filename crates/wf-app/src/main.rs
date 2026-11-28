@@ -273,6 +273,11 @@ fn display_scale_for_monitors(monitors: &[Rect]) -> f32 {
     }
 }
 
+/// Combines OS system DPI scaling with monitor resolution scaling.
+fn effective_display_scale(monitors: &[Rect]) -> f32 {
+    wf_win32::primary_display_scale().max(display_scale_for_monitors(monitors))
+}
+
 #[derive(Debug, Clone, Default)]
 struct DisplaySyncState {
     last_monitors: Vec<Rect>,
@@ -296,7 +301,7 @@ fn handle_display_change<S: SceneSource, O: OverlaySurface>(
     let needs_rebuild = layout_changed || display.pending_display_dirty;
     display.last_monitors = fresh.monitors.clone();
     if layout_changed {
-        let _display_scale = display_scale_for_monitors(&display.last_monitors);
+        sim.set_display_scale(effective_display_scale(&display.last_monitors));
     }
     sim.apply_scene(fresh);
 
@@ -672,7 +677,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         pending_display_dirty: false,
         consecutive_errors: 0,
     };
-    let _initial_display_scale = display_scale_for_monitors(&display_sync.last_monitors);
+    sim.set_display_scale(effective_display_scale(&display_sync.last_monitors));
     sim.apply_scene(initial_scene);
 
     let start_now = Instant::now();

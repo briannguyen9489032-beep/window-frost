@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use backdrop::{Theme, render_synthetic_backdrop};
 use png::{composite_premul_bgra_over_backdrop, encode_rgba_png};
-use wf_core::config::{DEFAULT_FLAKE_SIZE, DEFAULT_FROST_VIGNETTE, DEFAULT_SNOW_DEPTH};
+use wf_core::config::DEFAULT_FROST_VIGNETTE;
 use wf_core::{
     BgraTarget, COMMAND_CATALOG, Command, CursorSample, Edge, Rasterizer, Rect, Scene,
     WeatherPreset, WindowId, WindowSurface, WinterTheme,
@@ -123,15 +123,10 @@ fn render_scenario_png(options: RenderOptions) -> Result<Vec<u8>, String> {
     let screen = Rect::new(0, 0, 1280, 720);
     let mut sim = Simulation::new(0x0057_4631);
     sim.set_monitor_bottom_fallback(true);
+    sim.set_display_scale(options.scale);
     let _ = sim.apply_command(Command::SetPreset(options.preset));
     let _ = sim.apply_command(Command::SetTheme(options.winter_theme));
     let _ = sim.apply_command(Command::SetFrostVignette(options.frost));
-    let _ = sim.apply_command(Command::SetFlakeSize(
-        (DEFAULT_FLAKE_SIZE * options.scale).clamp(0.5, 2.0),
-    ));
-    let _ = sim.apply_command(Command::SetSnowDepth(
-        (DEFAULT_SNOW_DEPTH * options.scale).clamp(0.3, 2.0),
-    ));
     let mut scene = build_scenario_scene(options.scenario, screen);
     sim.apply_scene(scene.clone());
 
