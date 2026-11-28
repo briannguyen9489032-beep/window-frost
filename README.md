@@ -6,15 +6,12 @@ Window Frost is an original Rust desktop snowfall application for Windows 11. Sn
 
 - **Click-through transparent overlay:** Per-monitor layered topmost windows (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`) presented via `UpdateLayeredWindow` with premultiplied BGRA DIBs and Per-Monitor DPI Awareness v2.
 - **Physical DWM window & taskbar tracking:** Bounded z-order traversal using `DWMWA_EXTENDED_FRAME_BOUNDS` and `DWMWA_CLOAKED`, `LWA_ALPHA == 0` filtering, out-of-context `EVENT_OBJECT_DESTROY` handle retirement, fullscreen foreground suppression, and visible docked bottom taskbar detection (`Shell_TrayWnd` / `Shell_SecondaryTrayWnd`, with auto-hide fallback ledges).
-- **Multi-depth snowfall & gusty wind field:** Depth-sorted `Far`, `Mid`, and `Near` flake cohorts across eight original 32×32 procedural snowflake sprites, driven by a spatially and temporally coherent wind field with horizontal gusts and vertical flutter.
-- **Sculpted 3D drifts & skylight glints:** Smoothly relaxed organic snowdrifts featuring subpixel anti-aliased crests, cool icy vertical body shading, soft contact shadows, tapered span ends, and deterministic crystalline skylight glints along thick crests.
-- **Window motion shedding & cascade clumps:** Per-window velocity and acceleration tracking across snapshots with 1px jitter debouncing—slow drags shed trailing particles, vigorous shakes break off tumbling `CascadeClump` clusters, and closing or minimizing an upper window avalanches its snow onto exposed lower windows below.
-- **Pass-through cursor snow brush:** Global cursor sampling (`GetCursorPos`) without invasive mouse hooks imparts wake turbulence to falling flakes and carves brushed troughs with flying powder spray through settled window and taskbar drifts.
-- **Under-window crystalline icicles & ice shards:** Stationary exposed bottom window edges gradually nucleate and grow faceted translucent icicles with specular ridges and tip droplets; ambient melt trims them when snowfall slows, and moving, resizing, or closing a window snaps them into tumbling `FallingShard` slivers.
-- **Docked taskbar snow & autonomous winter toys:** Taskbar snow supports a miniature patrolling snowplow (clearing a lane ahead of its blade and tossing celebratory snow spray) and an interactive 3-tier snowman (rolling and stacking on the taskbar, swaying gently, and breaking apart tier-by-tier under brisk cursor sweeps).
-- **Unified commands, presets, native Settings UI & persistence:** All user actions route through `wf-core`'s `Command` registry, backing the system tray menu (`Light Flurry`, `Gentle Snow`, `Winter Storm`, `Blizzard`, `Clear Snow`, `Settings...`, `Pause / Resume`, `Quit`), a modeless Per-Monitor DPI-aware Win32 Settings window (`WM_DPICHANGED`, `IsDialogMessageW`), atomic JSON persistence at `%APPDATA%\WindowFrost\config.json`, optional Windows Startup registration (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`), and AC/battery power-aware throttling (`AutoThrottle`, `PauseOnBattery`, `Full`).
-- **Headless PNG visual QA & 4K benchmark CLI:** `wf-cli` renders deterministic dark/light desktop scenarios to pure-Rust PNGs, inspects registered commands, and benchmarks full-frame vs. dirty-bounds (`DirtyTracker` / `draw_dirty`) rasterization at up to 4K resolution.
-- **Standalone static-CRT executable:** Pure-Rust software rasterizer and zero-dependency JSON codec compiled as a portable Windows GUI binary (`+crt-static`).
+- **Multi-depth snowfall & seasonal themes:** Depth-sorted `Far`, `Mid`, and `Near` flake cohorts across eight original 32×32 procedural snowflake sprites, subtle light-mode micro-shadows, five `WinterTheme` palettes (`ClassicFrost`, `ArcticAurora`, `MoonlitSilver`, `CozyHearth`, `HolidaySparkle`), and a spatially/temporally coherent wind field with gusts and flutter.
+- **Sculpted 3D pillow drifts & organic corner frost:** Curvature-relaxed snowbanks with an 11-tap pillow smoother, subpixel anti-aliased crests, cool icy shading, crystal crest glints, and optional curved frosted-window corner rime rendered through an 8-entry intensity-free LRU cache (`CornerFrostCache`).
+- **Window motion inertia, cascade clumps & clustered icicles:** Per-window velocity/acceleration tracking across 40 Hz snapshots (`snapshot_dt`)—gentle drags carry owner-space drifts and clustered icicles smoothly with soft trailing powder puffs, vigorous shakes shed tumbling `CascadeClump` clusters, and closing or minimizing an upper window avalanches snow onto exposed lower ledges.
+- **Autonomous winter desktop toys:** Taskbar snow supports a miniature patrolling snowplow (reversing cleanly around snowmen while clearing lanes with spray) and an interactive 3-tier snowman (rolling/stacking, idle swaying, slow melt, and tier-by-tier cursor knock-down), both triggerable on demand.
+- **Unified commands, modern Windows 11 UI & adaptive power/DPI:** All actions route through `wf-core`'s `Command` registry across the 32×32 frosted system tray menu and a compact, Per-Monitor DPI-aware, dark/light-themed Win32 Settings window (`ComCtl32 v6` + `PerMonitorV2` manifest), with `%APPDATA%\WindowFrost\config.json` atomic persistence, Startup registry sync, real OS DPI scaling, and AC/battery wakeup throttling (`60 FPS` AC target).
+- **Standalone static-CRT executable:** Pure-Rust software rasterizer and zero-dependency JSON codec compiled as a portable Windows GUI binary (`+crt-static`, verified `RT_MANIFEST`).
 
 ## Workspace Architecture
 
@@ -35,7 +32,7 @@ Run formatting, Clippy (`-D warnings`), per-crate debug and release `--locked` t
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify.ps1
 ```
 
-Run the PE verifier self-test suite (8 fixture assertions):
+Run the PE & `RT_MANIFEST` verifier self-test suite (12 fixture assertions):
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-verify.ps1
@@ -52,13 +49,15 @@ target\x86_64-pc-windows-msvc\release\window-frost.exe
 Render deterministic desktop scenarios to PNG over synthetic dark or light backdrops:
 
 ```powershell
-cargo run -p wf-cli -- render --scenario full-showcase --theme dark --preset winter_storm --frames 600 --out out\full-showcase.png
-cargo run -p wf-cli -- render --scenario overlap-close --theme light --preset blizzard --frames 360 --out out\overlap-close.png
+cargo run -p wf-cli -- render --scenario full-showcase --theme dark --winter-theme arctic_aurora --preset winter_storm --frost 0.45 --frames 900 --out out\arctic-aurora.png
+cargo run -p wf-cli -- render --scenario drag-inertia --theme dark --winter-theme classic_frost --preset winter_storm --frames 720 --out out\drag-inertia.png
 ```
 
-Supported `--scenario` values: `two-windows`, `overlap-close`, `taskbar-basic`, `full-showcase`.  
+Supported `--scenario` values: `two-windows`, `overlap-close`, `taskbar-basic`, `full-showcase`, `drag-inertia`.  
 Supported `--theme` values: `dark`, `light`.  
-Supported `--preset` values: `light_flurry`, `gentle_snow`, `winter_storm`, `blizzard`.
+Supported `--winter-theme` values: `classic_frost`, `arctic_aurora`, `moonlit_silver`, `cozy_hearth`, `holiday_sparkle`.  
+Supported `--preset` values: `light_flurry`, `gentle_snow`, `winter_storm`, `blizzard`.  
+Additional tuning flags: `--scale <f32>`, `--frost <f32>`, `--flake-size <f32>`, `--snow-depth <f32>`, `--melt-speed <f32>`, `--intensity <f32>`, `--wind <f32>`.
 
 Inspect the registered `Command` catalog:
 

@@ -4,6 +4,22 @@ All notable changes to Window Frost are documented in this file.
 
 The format follows Keep a Changelog conventions, and Window Frost uses Semantic Versioning.
 
+## [0.3.0] - 2026-11-29
+
+> **Status:** Major visual, physics, Windows 11 UI, and adaptive performance release (`Cargo.toml` bumped to `0.3.0`; **203** unit tests across 6 crates + **12/12** PE/manifest verifier self-tests passing). CI builds portable `x86_64-pc-windows-msvc` (`+crt-static`, embedded `RT_MANIFEST`) binaries automatically; live interactive Windows 11 desktop verification remains tracked in [docs/verification-m1.md](docs/verification-m1.md).
+
+### Added
+- **Seasonal `WinterTheme` palettes & atmosphere customization (`wf-core`, `wf-sim`, `wf-render`, `wf-win32`):** Added five coordinated palettes (`ClassicFrost`, `ArcticAurora`, `MoonlitSilver`, `CozyHearth`, `HolidaySparkle`) across flakes, sculpted drifts, icicles, and corner frost, plus `flake_size`, `snow_depth`, `melt_speed` (wired to both drifts and icicles), and `frost_vignette` configuration with backward-compatible `v0.2.0` JSON deserialization.
+- **Organic curved corner frost & intensity-free 8-entry LRU cache (`wf-render`, `wf-core`):** Added procedurally warped frosted-window mist and curved ice-rime tendrils cached at base density in an 8-entry LRU `CornerFrostCache` (multi-monitor safe and stutter-free during slider drags), with `DirtyRegionState::last_frost_rects` keeping sparse dirty updates compact.
+- **Interactive toy & shake actions (`wf-core`, `wf-sim`, `wf-win32`):** Registered `Command::TriggerSnowplow`, `Command::TriggerSnowman`, and `Command::ShakeAllSnow` across the Settings window quick-action bar and system tray menu.
+- **ComCtl32 v6 + PerMonitorV2 application manifest & PE verifier hardening (`wf-app`, `scripts/`):** Embedded `window-frost.manifest` across both MSVC and GNU toolchains with fail-loud build checks and BOM-aware UTF-8/UTF-16 `RT_MANIFEST` validation in `scripts/verify.ps1` and `scripts/test-verify.ps1`.
+- **Expanded headless QA CLI (`wf-cli`):** Added `drag-inertia` scenario plus `--winter-theme`, `--scale`, `--frost`, `--flake-size`, `--snow-depth`, `--melt-speed`, `--intensity`, and `--wind` options.
+
+### Changed
+- **Visual contour & light-mode contrast (`wf-sim`, `wf-render`):** Upgraded live pillow snowbank deposition + bidirectional curvature relaxation, switched drift rendering to a smooth 11-tap pillow kernel, replaced hard diamond sprite #5 with a soft 6-petalled frost blossom crystal, spaced icicles organically in 2–3-icicle clusters, and added subtle cool slate-blue micro-shadows for crisp flake legibility on light desktops.
+- **60 FPS pacing, gentle-drag physics & power/DPI accuracy (`wf-sim`, `wf-win32`, `wf-app`):** Upgraded AC presentation target to 60 FPS (`16ms`) and snapshots to 40 Hz (`25ms`) with real elapsed `snapshot_dt` motion tracking (`apply_scene_with_dt`), translated window drifts and icicles cleanly in owner space across gentle drags (`<= 28px`) with bounded powder-puff shedding, prevented same-taskbar snowplow/snowman overlap, wired real OS DPI scale across all layout/resume transitions, and scaled sim/snapshot/present wakeup cadence under `BatteryMode::AutoThrottle`.
+- **Modern Windows 11 Settings & tray chrome (`wf-win32`):** Added light/dark theme detection (`AppsUseLightTheme`, `WM_SETTINGCHANGE`), DWM dark titlebar and rounded corners, `SetWindowTheme` + `WM_CTLCOLOR*` dark/light control styling, compact high-DPI work-area layout fitting, off-monitor restore clamping, owned 32×32 frost crystal window `HICON`, and a crisp 32×32 tray icon with `Winter Theme` and action shortcuts.
+
 ## [0.2.0] - 2026-11-28
 
 > **Status:** Complete M2–M7 engine, native UI, desktop host wiring, power throttling, dirty-region optimization, and headless QA tooling release (`Cargo.toml` bumped to `0.2.0`). CI builds portable `x86_64-pc-windows-msvc` (`+crt-static`) binaries automatically on tag `v0.2.0`; live interactive Windows 11 desktop sign-off remains tracked in [docs/roadmap.md](docs/roadmap.md) and [docs/verification-m1.md](docs/verification-m1.md).
