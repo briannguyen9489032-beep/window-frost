@@ -51,6 +51,7 @@ struct OwnerPile {
     moving: bool,
     cells: Vec<u8>,
     caps: Vec<u8>,
+    jitter_stash: Vec<(i32, u8)>,
 }
 
 #[derive(Debug, Clone)]
@@ -203,6 +204,9 @@ impl Simulation {
                             // Preserve existing top-edge snow across paused bottom/right-only resize.
                             owner.cells.resize(width, 0);
                             owner.caps.resize(width, 0);
+                            owner
+                                .jitter_stash
+                                .retain(|&(sx, _)| sx < surface.rect.right);
                             owner.rect = surface.rect;
                         } else {
                             // Do not spawn stale detached bursts for top/left moves while paused.
@@ -210,6 +214,7 @@ impl Simulation {
                             owner.cells.resize(width, 0);
                             owner.caps.clear();
                             owner.caps.resize(width, 0);
+                            owner.jitter_stash.clear();
                             owner.rect = surface.rect;
                             owner.anchor_left = surface.rect.left;
                             owner.anchor_top = surface.rect.top;
@@ -220,6 +225,7 @@ impl Simulation {
                         owner.cells.resize(width, 0);
                         owner.caps.clear();
                         owner.caps.resize(width, 0);
+                        owner.jitter_stash.clear();
                         owner.rect = surface.rect;
                         owner.anchor_left = surface.rect.left;
                         owner.anchor_top = surface.rect.top;
@@ -237,6 +243,9 @@ impl Simulation {
                                 self.paused,
                             );
                         }
+                        owner
+                            .jitter_stash
+                            .retain(|&(sx, _)| sx < surface.rect.right);
                         owner.cells.resize(width, 0);
                         owner.caps.resize(width, 0);
                         owner.rect = surface.rect;
@@ -244,13 +253,16 @@ impl Simulation {
                         let dx = i64::from(surface.rect.left) - i64::from(owner.anchor_left);
                         let dy = i64::from(surface.rect.top) - i64::from(owner.anchor_top);
                         if dx.abs() <= 1 && dy.abs() <= 1 {
-                            // Debounce 1px DWM jitter while keeping fixed anchor so multi-step drags still detach.
-                            owner.cells = shift_cells_for_jitter(
+                            // Debounce 1px DWM jitter while preserving edge columns across round trips.
+                            let (shifted, new_stash) = shift_cells_for_jitter(
                                 &owner.cells,
+                                &owner.jitter_stash,
                                 owner.rect.left,
                                 surface.rect.left,
                                 width,
                             );
+                            owner.cells = shifted;
+                            owner.jitter_stash = new_stash;
                             owner.caps.resize(width, 0);
                             owner.rect = surface.rect;
                         } else {
@@ -266,6 +278,7 @@ impl Simulation {
                             owner.cells.resize(width, 0);
                             owner.caps.clear();
                             owner.caps.resize(width, 0);
+                            owner.jitter_stash.clear();
                             owner.rect = surface.rect;
                             owner.anchor_left = surface.rect.left;
                             owner.anchor_top = surface.rect.top;
@@ -273,7 +286,9 @@ impl Simulation {
                         }
                     }
                 } else {
-                    if owner.moving || owner.cells.iter().all(|&h| h == 0) {
+                    if owner.moving
+                        || (owner.cells.iter().all(|&h| h == 0) && owner.jitter_stash.is_empty())
+                    {
                         owner.anchor_left = owner.rect.left;
                         owner.anchor_top = owner.rect.top;
                     }
@@ -289,6 +304,7 @@ impl Simulation {
                         moving: false,
                         cells: vec![0; width],
                         caps: vec![0; width],
+                        jitter_stash: Vec::new(),
                     },
                 );
             }
@@ -576,7 +592,8 @@ impl Simulation {
         if total_area == 0 {
             return None;
         }
-        let pick = u128::from(self.rng.next_u64()) % total_area;
+        let draw_u128 = (u128::from(self.rng.next_u64()) << 64) | u128::from(self.rng.next_u64());
+        let pick = draw_u128 % total_area;
         let monitor = weighted
             .iter()
             .find(|&&(_, prefix)| pick < prefix)
@@ -724,19 +741,45 @@ fn is_flake_within_monitors(x: f32, y: f32, monitors: &[Rect]) -> bool {
     }
 }
 
-fn shift_cells_for_jitter(cells: &[u8], old_left: i32, new_left: i32, new_width: usize) -> Vec<u8> {
+fn shift_cells_for_jitter(
+    cells: &[u8],
+    stash: &[(i32, u8)],
+    old_left: i32,
+    new_left: i32,
+    new_width: usize,
+) -> (Vec<u8>, Vec<(i32, u8)>) {
     let mut shifted = vec![0u8; new_width];
-    let offset = i64::from(old_left) - i64::from(new_left);
-    for (old_idx, &h) in cells.iter().enumerate() {
+    let mut new_stash: Vec<(i32, u8)> = Vec::new();
+    let new_left_64 = i64::from(new_left);
+    let new_right_64 = new_left_64 + new_width as i64;
+
+    let mut push_cell = |sx_64: i64, h: u8| {
         if h == 0 {
-            continue;
+            return;
         }
-        let new_idx = old_idx as i64 + offset;
-        if new_idx >= 0 && new_idx < new_width as i64 {
-            shifted[new_idx as usize] = h;
+        let rel = sx_64 - new_left_64;
+        if rel >= 0 && rel < new_width as i64 {
+            let idx = rel as usize;
+            shifted[idx] = shifted[idx].max(h);
+        } else if (sx_64 == new_left_64 - 1 || sx_64 == new_right_64)
+            && let Ok(sx) = i32::try_from(sx_64)
+        {
+            if let Some(existing) = new_stash.iter_mut().find(|(x, _)| *x == sx) {
+                existing.1 = existing.1.max(h);
+            } else {
+                new_stash.push((sx, h));
+            }
         }
+    };
+
+    for (old_idx, &h) in cells.iter().enumerate() {
+        push_cell(i64::from(old_left) + old_idx as i64, h);
     }
-    shifted
+    for &(sx, h) in stash {
+        push_cell(i64::from(sx), h);
+    }
+
+    (shifted, new_stash)
 }
 
 fn deposit_and_relax(owner: &mut OwnerPile, hit_x: i32) {
@@ -2055,5 +2098,73 @@ mod tests {
         });
         assert_eq!(sim.frame().flakes.len(), SimConfig::default().max_flakes);
         sim.step(1.0 / 60.0);
+    }
+
+    #[test]
+    fn edge_snow_survives_left_and_right_one_pixel_jitter_round_trips() {
+        let mut sim = Simulation::with_config(37, static_sim_config());
+        let id = WindowId(91);
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface {
+                id,
+                rect: Rect::new(100, 120, 200, 320),
+                can_settle: true,
+            }],
+        });
+
+        // Hit directly onto the extreme left (x=100) and right (x=199) edge columns.
+        sim.spawn_ambient_flake(test_flake(100.0, 115.0), 0.0, 120.0);
+        sim.spawn_ambient_flake(test_flake(199.0, 115.0), 0.0, 120.0);
+        sim.step(0.1);
+        let mass_before = sim.owner_drift_mass(id);
+        let drifts_before = sim.frame().drifts.to_vec();
+        assert!(mass_before > 0);
+
+        // Right-then-back 1px jitter preserves left edge column completely.
+        for rect in [Rect::new(101, 120, 201, 320), Rect::new(100, 120, 200, 320)] {
+            sim.apply_scene(Scene {
+                monitors: vec![monitor_1080p()],
+                surfaces: vec![WindowSurface {
+                    id,
+                    rect,
+                    can_settle: true,
+                }],
+            });
+        }
+        assert_eq!(sim.owner_drift_mass(id), mass_before);
+        assert_eq!(sim.frame().drifts, drifts_before.as_slice());
+
+        // Left-then-back 1px jitter preserves right edge column completely.
+        for rect in [Rect::new(99, 120, 199, 320), Rect::new(100, 120, 200, 320)] {
+            sim.apply_scene(Scene {
+                monitors: vec![monitor_1080p()],
+                surfaces: vec![WindowSurface {
+                    id,
+                    rect,
+                    can_settle: true,
+                }],
+            });
+        }
+        assert_eq!(sim.owner_drift_mass(id), mass_before);
+        assert_eq!(sim.frame().drifts, drifts_before.as_slice());
+    }
+
+    #[test]
+    fn wide_monitor_area_samples_all_six_huge_monitors() {
+        let mut sim = Simulation::new(45);
+        let m_pos = Rect::new(0, 0, i32::MAX, i32::MAX);
+        let m_neg = Rect::new(-i32::MAX, 0, 0, i32::MAX);
+        sim.apply_scene(Scene {
+            monitors: vec![m_pos, m_pos, m_pos, m_pos, m_pos, m_neg],
+            surfaces: vec![],
+        });
+        assert_eq!(sim.frame().flakes.len(), SimConfig::default().max_flakes);
+        let on_sixth = sim.frame().flakes.iter().filter(|f| f.x < 0.0).count();
+        // Sixth monitor owns 1/6 of total >u64::MAX scene area (~75 of 450 expected).
+        assert!(
+            on_sixth > 20,
+            "expected fair area-weighted sampling on 6th huge monitor, got {on_sixth}/450"
+        );
     }
 }
