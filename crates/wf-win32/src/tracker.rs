@@ -48,6 +48,45 @@ impl IdentityTable {
     }
 }
 
+/// Classifies whether a visible, uncloaked foreground window is true borderless fullscreen.
+pub(crate) fn is_true_fullscreen_candidate(
+    style: u32,
+    ex_style: u32,
+    is_zoomed: bool,
+    is_zero_alpha_layered: bool,
+    class_name: &str,
+    rect: Rect,
+    monitors: &[Rect],
+) -> bool {
+    const WS_CAPTION_BITS: u32 = 0x00C0_0000;
+    const WS_THICKFRAME_BIT: u32 = 0x0004_0000;
+    const WS_EX_LAYERED_BIT: u32 = 0x0008_0000;
+    const WS_EX_TRANSPARENT_BIT: u32 = 0x0000_0020;
+
+    if is_zoomed || is_zero_alpha_layered {
+        return false;
+    }
+    if (style & WS_CAPTION_BITS) == WS_CAPTION_BITS && (style & WS_THICKFRAME_BIT) != 0 {
+        return false;
+    }
+    if (ex_style & WS_EX_LAYERED_BIT) != 0 && (ex_style & WS_EX_TRANSPARENT_BIT) != 0 {
+        return false;
+    }
+    if matches!(
+        class_name,
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    ) {
+        return false;
+    }
+    monitors.iter().any(|m| {
+        !m.is_empty()
+            && rect.left <= m.left
+            && rect.top <= m.top
+            && rect.right >= m.right
+            && rect.bottom >= m.bottom
+    })
+}
+
 /// Filters out monitors completely covered by a fullscreen foreground window.
 pub(crate) fn filter_fullscreen_monitors(
     monitors: Vec<Rect>,
@@ -83,12 +122,15 @@ mod imp {
         EVENT_OBJECT_DESTROY, GA_ROOT, GW_HWNDNEXT, GWL_EXSTYLE, GWL_STYLE, GetAncestor,
         GetClassNameW, GetDesktopWindow, GetForegroundWindow, GetLayeredWindowAttributes,
         GetShellWindow, GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
-        GetWindowThreadProcessId, IsIconic, IsWindowVisible, LAYERED_WINDOW_ATTRIBUTES_FLAGS,
-        LWA_ALPHA, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_CHILD,
-        WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
+        LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT,
+        WINEVENT_SKIPOWNPROCESS, WS_CHILD, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     };
 
-    use super::{IdentityTable, WindowIdentity, filter_fullscreen_monitors};
+    use super::{
+        IdentityTable, WindowIdentity, filter_fullscreen_monitors, is_true_fullscreen_candidate,
+    };
     use crate::error::Win32Error;
     use crate::monitors::enumerate_monitors;
 
@@ -374,21 +416,30 @@ mod imp {
                 return None;
             }
             let cls = read_class_name(fg);
-            if matches!(
-                cls.as_str(),
-                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-            ) {
-                return None;
-            }
+            let style = unsafe { GetWindowLongPtrW(fg, GWL_STYLE) } as u32;
+            let ex_style = unsafe { GetWindowLongPtrW(fg, GWL_EXSTYLE) } as u32;
+            let is_zoomed = unsafe { IsZoomed(fg).as_bool() };
+            let is_zero_alpha_layered = if (ex_style & WS_EX_LAYERED.0) != 0 {
+                let mut alpha = 255u8;
+                let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+                unsafe { GetLayeredWindowAttributes(fg, None, Some(&mut alpha), Some(&mut flags)) }
+                    .is_ok()
+                    && (flags & LWA_ALPHA) != LAYERED_WINDOW_ATTRIBUTES_FLAGS(0)
+                    && alpha == 0
+            } else {
+                false
+            };
             let rect = read_physical_bounds(fg)?;
-            let covers_monitor = monitors.iter().any(|m| {
-                !m.is_empty()
-                    && rect.left <= m.left
-                    && rect.top <= m.top
-                    && rect.right >= m.right
-                    && rect.bottom >= m.bottom
-            });
-            covers_monitor.then_some(rect)
+            is_true_fullscreen_candidate(
+                style,
+                ex_style,
+                is_zoomed,
+                is_zero_alpha_layered,
+                &cls,
+                rect,
+                monitors,
+            )
+            .then_some(rect)
         }
     }
 

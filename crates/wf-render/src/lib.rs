@@ -547,6 +547,18 @@ mod tests {
 
     #[test]
     fn bilinear_flake_renders_smooth_subpixel_falloff_without_premul_violation() {
+        let mut step_mask = [0u8; super::SPRITE_SIZE * super::SPRITE_SIZE];
+        for y in 0..super::SPRITE_SIZE {
+            for x in (super::SPRITE_SIZE / 2)..super::SPRITE_SIZE {
+                step_mask[y * super::SPRITE_SIZE + x] = 255;
+            }
+        }
+        let mid = super::sample_sprite_bilinear(&step_mask, 0.5, 0.5);
+        assert!(
+            (120..=136).contains(&mid),
+            "expected bilinear midpoint ~128 across sharp step edge, got {mid}"
+        );
+
         let mut raster = SoftwareRasterizer::new();
         let screen = Rect::new(0, 0, 96, 96);
         let stride = 96 * 4;

@@ -24,6 +24,40 @@ enum RunMode {
     Resuming,
 }
 
+trait OverlaySurface {
+    fn sync_monitors(&mut self, monitors: &[Rect]) -> Result<(), String>;
+    fn render_and_present(&mut self, frame: Frame<'_>) -> Result<(), String>;
+    fn invalidate_all(&mut self);
+    fn set_visible(&mut self, visible: bool);
+}
+
+struct Win32Surface<'a> {
+    presenter: &'a mut OverlayPresenter,
+    rasterizer: &'a mut SoftwareRasterizer,
+}
+
+impl OverlaySurface for Win32Surface<'_> {
+    fn sync_monitors(&mut self, monitors: &[Rect]) -> Result<(), String> {
+        self.presenter
+            .sync_monitors(monitors)
+            .map_err(|e| e.to_string())
+    }
+
+    fn render_and_present(&mut self, frame: Frame<'_>) -> Result<(), String> {
+        self.presenter
+            .render_and_present(self.rasterizer, frame)
+            .map_err(|e| e.to_string())
+    }
+
+    fn invalidate_all(&mut self) {
+        self.presenter.invalidate_all();
+    }
+
+    fn set_visible(&mut self, visible: bool) {
+        self.presenter.set_visible(visible);
+    }
+}
+
 #[derive(Debug, Clone)]
 struct FramePacer {
     last_tick: Instant,
@@ -100,46 +134,83 @@ impl FramePacer {
     }
 }
 
-fn try_complete_resume<S, F>(
-    tracker: &mut S,
-    sim: &mut Simulation,
-    on_ready: F,
-) -> Result<bool, Box<dyn std::error::Error>>
-where
-    S: SceneSource,
-    F: FnOnce(&[Rect], Frame<'_>) -> Result<(), Box<dyn std::error::Error>>,
-{
-    let Ok(fresh) = tracker.snapshot() else {
-        return Ok(false);
-    };
-    let monitors = fresh.monitors.clone();
-    sim.apply_scene(fresh);
-    sim.set_paused(false);
-    on_ready(&monitors, sim.frame())?;
-    Ok(true)
-}
-
-fn present_with_recovery(
-    presenter: &mut OverlayPresenter,
-    rasterizer: &mut SoftwareRasterizer,
+fn sync_and_present_with_recovery<O: OverlaySurface>(
+    surface: &mut O,
+    desired_monitors: &[Rect],
     frame: Frame<'_>,
     consecutive_errors: &mut u32,
-) -> Result<bool, Box<dyn std::error::Error>> {
-    match presenter.render_and_present(rasterizer, frame) {
+) -> Result<bool, String> {
+    if desired_monitors.is_empty() {
+        // Intentional fullscreen suppression: tear down overlays cleanly with no upload.
+        return match surface.sync_monitors(&[]) {
+            Ok(()) => {
+                *consecutive_errors = 0;
+                Ok(true)
+            }
+            Err(err) => {
+                *consecutive_errors += 1;
+                surface.invalidate_all();
+                if *consecutive_errors >= MAX_CONSECUTIVE_PRESENT_ERRORS {
+                    Err(err)
+                } else {
+                    Ok(false)
+                }
+            }
+        };
+    }
+
+    if let Err(err) = surface.sync_monitors(desired_monitors) {
+        *consecutive_errors += 1;
+        surface.invalidate_all();
+        return if *consecutive_errors >= MAX_CONSECUTIVE_PRESENT_ERRORS {
+            Err(err)
+        } else {
+            Ok(false)
+        };
+    }
+
+    match surface.render_and_present(frame) {
         Ok(()) => {
             *consecutive_errors = 0;
             Ok(true)
         }
         Err(err) => {
             *consecutive_errors += 1;
-            presenter.invalidate_all();
+            surface.invalidate_all();
             if *consecutive_errors >= MAX_CONSECUTIVE_PRESENT_ERRORS {
-                Err(Box::new(err))
+                Err(err)
             } else {
                 Ok(false)
             }
         }
     }
+}
+
+fn try_complete_resume<S: SceneSource, O: OverlaySurface>(
+    tracker: &mut S,
+    sim: &mut Simulation,
+    surface: &mut O,
+    last_monitors: &mut Vec<Rect>,
+    consecutive_errors: &mut u32,
+) -> Result<bool, String> {
+    let Ok(fresh) = tracker.snapshot() else {
+        return Ok(false);
+    };
+    let monitors = fresh.monitors.clone();
+    sim.apply_scene(fresh);
+
+    let uploaded =
+        sync_and_present_with_recovery(surface, &monitors, sim.frame(), consecutive_errors)?;
+    if !uploaded {
+        sim.set_paused(true);
+        surface.set_visible(false);
+        return Ok(false);
+    }
+
+    *last_monitors = monitors;
+    sim.set_paused(false);
+    surface.set_visible(true);
+    Ok(true)
 }
 
 fn initial_seed() -> u64 {
@@ -165,15 +236,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut rasterizer = SoftwareRasterizer::new();
 
     let initial_scene = tracker.snapshot()?;
-    presenter.sync_monitors(&initial_scene.monitors)?;
+    let mut last_monitors = initial_scene.monitors.clone();
     sim.apply_scene(initial_scene);
+
     let mut consecutive_present_errors = 0u32;
-    let _ = present_with_recovery(
-        &mut presenter,
-        &mut rasterizer,
-        sim.frame(),
-        &mut consecutive_present_errors,
-    )?;
+    {
+        let mut surface = Win32Surface {
+            presenter: &mut presenter,
+            rasterizer: &mut rasterizer,
+        };
+        let _ = sync_and_present_with_recovery(
+            &mut surface,
+            &last_monitors,
+            sim.frame(),
+            &mut consecutive_present_errors,
+        )
+        .map_err(std::io::Error::other)?;
+    }
 
     let mut mode = RunMode::Running;
     let mut pacer = FramePacer::new(Instant::now());
@@ -209,16 +288,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 TrayCommand::DisplayChanged => {
                     presenter.invalidate_all();
                     if let Ok(fresh) = tracker.snapshot() {
-                        presenter.sync_monitors(&fresh.monitors)?;
+                        last_monitors = fresh.monitors.clone();
                         sim.apply_scene(fresh);
                     }
                     if mode == RunMode::Running {
-                        let _ = present_with_recovery(
-                            &mut presenter,
-                            &mut rasterizer,
+                        let mut surface = Win32Surface {
+                            presenter: &mut presenter,
+                            rasterizer: &mut rasterizer,
+                        };
+                        let _ = sync_and_present_with_recovery(
+                            &mut surface,
+                            &last_monitors,
                             sim.frame(),
                             &mut consecutive_present_errors,
-                        )?;
+                        )
+                        .map_err(std::io::Error::other)?;
                     }
                     pacer.reset_after_pause_or_menu(Instant::now());
                 }
@@ -228,16 +312,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if display_dirty {
             presenter.invalidate_all();
             if let Ok(fresh) = tracker.snapshot() {
-                presenter.sync_monitors(&fresh.monitors)?;
+                last_monitors = fresh.monitors.clone();
                 sim.apply_scene(fresh);
             }
             if mode == RunMode::Running {
-                let _ = present_with_recovery(
-                    &mut presenter,
-                    &mut rasterizer,
+                let mut surface = Win32Surface {
+                    presenter: &mut presenter,
+                    rasterizer: &mut rasterizer,
+                };
+                let _ = sync_and_present_with_recovery(
+                    &mut surface,
+                    &last_monitors,
                     sim.frame(),
                     &mut consecutive_present_errors,
-                )?;
+                )
+                .map_err(std::io::Error::other)?;
             }
             pacer.reset_after_pause_or_menu(Instant::now());
         }
@@ -251,18 +340,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
             RunMode::Resuming => {
-                let completed = try_complete_resume(&mut tracker, &mut sim, |monitors, frame| {
-                    presenter.sync_monitors(monitors)?;
-                    if present_with_recovery(
-                        &mut presenter,
-                        &mut rasterizer,
-                        frame,
+                let completed = {
+                    let mut surface = Win32Surface {
+                        presenter: &mut presenter,
+                        rasterizer: &mut rasterizer,
+                    };
+                    try_complete_resume(
+                        &mut tracker,
+                        &mut sim,
+                        &mut surface,
+                        &mut last_monitors,
                         &mut consecutive_present_errors,
-                    )? {
-                        presenter.set_visible(true);
-                    }
-                    Ok(())
-                })?;
+                    )
+                    .map_err(std::io::Error::other)?
+                };
                 if completed {
                     tray.set_paused(false);
                     pacer.reset_after_pause_or_menu(Instant::now());
@@ -286,7 +377,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if pacer.due_snapshot(now) {
             match tracker.snapshot() {
                 Ok(scene) => {
-                    presenter.sync_monitors(&scene.monitors)?;
+                    last_monitors = scene.monitors.clone();
                     sim.apply_scene(scene);
                     pacer.mark_snapshot(now, true);
                 }
@@ -302,12 +393,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         if pacer.due_present(now) {
-            let _ = present_with_recovery(
-                &mut presenter,
-                &mut rasterizer,
+            let mut surface = Win32Surface {
+                presenter: &mut presenter,
+                rasterizer: &mut rasterizer,
+            };
+            let _ = sync_and_present_with_recovery(
+                &mut surface,
+                &last_monitors,
                 sim.frame(),
                 &mut consecutive_present_errors,
-            )?;
+            )
+            .map_err(std::io::Error::other)?;
             pacer.mark_presented(now);
         }
 
@@ -346,6 +442,56 @@ mod tests {
         }
     }
 
+    struct MockSurface {
+        sync_results: VecDeque<Result<(), &'static str>>,
+        present_results: VecDeque<Result<(), &'static str>>,
+        synced: Vec<Vec<Rect>>,
+        presented_drifts: Vec<usize>,
+        invalidations: usize,
+        visible: bool,
+    }
+
+    impl MockSurface {
+        fn new() -> Self {
+            Self {
+                sync_results: VecDeque::new(),
+                present_results: VecDeque::new(),
+                synced: Vec::new(),
+                presented_drifts: Vec::new(),
+                invalidations: 0,
+                visible: false,
+            }
+        }
+    }
+
+    impl OverlaySurface for MockSurface {
+        fn sync_monitors(&mut self, monitors: &[Rect]) -> Result<(), String> {
+            self.synced.push(monitors.to_vec());
+            match self.sync_results.pop_front().unwrap_or(Ok(())) {
+                Ok(()) => Ok(()),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+
+        fn render_and_present(&mut self, frame: Frame<'_>) -> Result<(), String> {
+            match self.present_results.pop_front().unwrap_or(Ok(())) {
+                Ok(()) => {
+                    self.presented_drifts.push(frame.drifts.len());
+                    Ok(())
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        }
+
+        fn invalidate_all(&mut self) {
+            self.invalidations += 1;
+        }
+
+        fn set_visible(&mut self, visible: bool) {
+            self.visible = visible;
+        }
+    }
+
     #[test]
     fn next_deadline_does_not_spin_when_present_expired_without_step() {
         let t0 = Instant::now();
@@ -380,7 +526,7 @@ mod tests {
     }
 
     #[test]
-    fn resume_keeps_overlay_hidden_until_fresh_snapshot_succeeds() {
+    fn resume_stays_hidden_across_failed_snapshot_and_failed_upload_then_recovers() {
         let monitor = Rect::new(0, 0, 1920, 1080);
         let mut sim = Simulation::with_config(
             123,
@@ -420,32 +566,106 @@ mod tests {
                     monitors: vec![monitor],
                     surfaces: vec![],
                 }),
+                Ok(Scene {
+                    monitors: vec![monitor],
+                    surfaces: vec![],
+                }),
             ]),
         };
+        let mut surface = MockSurface::new();
+        surface
+            .present_results
+            .push_back(Err("transient ULW error"));
+        surface.present_results.push_back(Ok(()));
 
-        // Failed resume snapshot keeps simulation paused and never presents stale scene.
-        let mut ready_calls = 0usize;
-        let first = try_complete_resume(&mut tracker, &mut sim, |_, _| {
-            ready_calls += 1;
-            Ok(())
-        })
-        .expect("transient Err should request retry rather than fatal error");
-        assert!(!first);
+        let mut last_monitors = vec![monitor];
+        let mut errors = 0u32;
+
+        // 1) Failed snapshot keeps simulation paused and overlay hidden.
+        let r1 = try_complete_resume(
+            &mut tracker,
+            &mut sim,
+            &mut surface,
+            &mut last_monitors,
+            &mut errors,
+        )
+        .expect("transient snapshot error should retry");
+        assert!(!r1);
         assert!(sim.is_paused());
-        assert_eq!(ready_calls, 0);
+        assert!(!surface.visible);
         assert_eq!(sim.rng_state(), rng_before);
-        assert!(!sim.frame().drifts.is_empty());
+        assert_eq!(errors, 0);
 
-        // Subsequent successful snapshot reconciles stale anchors before revealing overlay.
-        let second = try_complete_resume(&mut tracker, &mut sim, |monitors, frame| {
-            ready_calls += 1;
-            assert_eq!(monitors, &[monitor]);
-            assert!(frame.drifts.is_empty());
-            Ok(())
-        })
+        // 2) Snapshot succeeds, but upload fails -> must stay Resuming (paused + hidden)!
+        let r2 = try_complete_resume(
+            &mut tracker,
+            &mut sim,
+            &mut surface,
+            &mut last_monitors,
+            &mut errors,
+        )
+        .expect("transient upload error should keep Resuming");
+        assert!(!r2);
+        assert!(sim.is_paused());
+        assert!(!surface.visible);
+        assert_eq!(errors, 1);
+        assert_eq!(surface.invalidations, 1);
+
+        // 3) Next attempt succeeds -> rebuilds overlays, uploads reconciled frame, reveals overlay.
+        let r3 = try_complete_resume(
+            &mut tracker,
+            &mut sim,
+            &mut surface,
+            &mut last_monitors,
+            &mut errors,
+        )
         .expect("reconciled resume should succeed");
-        assert!(second);
+        assert!(r3);
         assert!(!sim.is_paused());
-        assert_eq!(ready_calls, 1);
+        assert!(surface.visible);
+        assert_eq!(errors, 0);
+        assert_eq!(surface.presented_drifts, vec![0]);
+    }
+
+    #[test]
+    fn recovery_counts_consecutive_rebuild_and_upload_failures_and_allows_fullscreen_empty() {
+        let monitor = Rect::new(0, 0, 1920, 1080);
+        let frame = Frame {
+            flakes: &[],
+            drifts: &[],
+        };
+        let mut surface = MockSurface::new();
+        let mut errors = 0u32;
+
+        // Alternate rebuild (sync_monitors) and upload (render_and_present) failures.
+        for i in 0..(MAX_CONSECUTIVE_PRESENT_ERRORS - 1) {
+            if i % 2 == 0 {
+                surface.sync_results.push_back(Err("rebuild failed"));
+            } else {
+                surface.sync_results.push_back(Ok(()));
+                surface.present_results.push_back(Err("upload failed"));
+            }
+            let res = sync_and_present_with_recovery(&mut surface, &[monitor], frame, &mut errors);
+            assert_eq!(res, Ok(false));
+            assert_eq!(errors, i + 1);
+        }
+
+        // Intentional fullscreen suppression (&[]) clears overlays and resets errors cleanly.
+        let suppressed = sync_and_present_with_recovery(&mut surface, &[], frame, &mut errors);
+        assert_eq!(suppressed, Ok(true));
+        assert_eq!(errors, 0);
+
+        // Hitting MAX_CONSECUTIVE_PRESENT_ERRORS returns Err.
+        for _ in 0..(MAX_CONSECUTIVE_PRESENT_ERRORS - 1) {
+            surface.sync_results.push_back(Err("rebuild failed"));
+            assert_eq!(
+                sync_and_present_with_recovery(&mut surface, &[monitor], frame, &mut errors),
+                Ok(false)
+            );
+        }
+        surface.sync_results.push_back(Err("fatal rebuild failed"));
+        let fatal = sync_and_present_with_recovery(&mut surface, &[monitor], frame, &mut errors);
+        assert!(fatal.is_err());
+        assert_eq!(errors, MAX_CONSECUTIVE_PRESENT_ERRORS);
     }
 }

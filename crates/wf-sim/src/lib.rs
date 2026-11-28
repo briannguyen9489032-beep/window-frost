@@ -369,18 +369,13 @@ impl Simulation {
 
     fn step_detached(&mut self, dt: f32) {
         let gravity = self.config.detach_gravity_px_per_sec;
-        let max_bottom = self.max_monitor_bottom();
+        let monitors = &self.monitors;
         self.detached.retain_mut(|flake| {
             flake.vy += gravity * dt;
             flake.x += flake.vx * dt;
             flake.y += flake.vy * dt;
             flake.ttl -= dt;
-            if flake.ttl <= 0.0 {
-                return false;
-            }
-            if let Some(bottom) = max_bottom
-                && flake.y > bottom as f32 + 16.0
-            {
+            if flake.ttl <= 0.0 || !is_flake_within_monitors(flake.x, flake.y, monitors) {
                 return false;
             }
             let frac = (flake.ttl / flake.max_ttl).clamp(0.0, 1.0);
@@ -392,7 +387,6 @@ impl Simulation {
     fn step_ambient(&mut self, dt: f32) {
         let auto_spawn = self.config.auto_spawn;
         let max_height = self.config.max_drift_height;
-        let max_bottom = self.max_monitor_bottom();
         let mut hits: Vec<(WindowId, usize, i32, i32)> = Vec::new();
         let mut respawns: Vec<usize> = Vec::new();
         let mut removals: Vec<usize> = Vec::new();
@@ -453,10 +447,7 @@ impl Simulation {
             flake.x = next_x;
             flake.y = next_y;
 
-            let col_bottom = bottom_for_x(flake.x, &self.monitors).or(max_bottom);
-            if let Some(bottom) = col_bottom
-                && flake.y > bottom as f32 + 12.0
-            {
+            if !is_flake_within_monitors(flake.x, flake.y, &self.monitors) {
                 if auto_spawn {
                     respawns.push(idx);
                 } else {
@@ -482,14 +473,6 @@ impl Simulation {
         for idx in removals.into_iter().rev() {
             self.ambient.swap_remove(idx);
         }
-    }
-
-    fn max_monitor_bottom(&self) -> Option<i32> {
-        self.monitors
-            .iter()
-            .filter(|m| !m.is_empty())
-            .map(|m| m.bottom)
-            .max()
     }
 
     fn sync_ambient_population(&mut self) {
@@ -657,12 +640,32 @@ impl Simulation {
     }
 }
 
-fn bottom_for_x(x: f32, monitors: &[Rect]) -> Option<i32> {
-    monitors
-        .iter()
-        .filter(|m| !m.is_empty() && x >= m.left as f32 && x < m.right as f32)
-        .map(|m| m.bottom)
-        .max()
+fn is_flake_within_monitors(x: f32, y: f32, monitors: &[Rect]) -> bool {
+    let mut has_non_empty = false;
+    let mut column_bottom: Option<i32> = None;
+    let mut near_edge_bottom: Option<i32> = None;
+
+    for m in monitors {
+        if m.is_empty() {
+            continue;
+        }
+        has_non_empty = true;
+        if x >= m.left as f32 && x < m.right as f32 {
+            column_bottom = Some(column_bottom.map_or(m.bottom, |b| b.max(m.bottom)));
+        } else if x >= m.left as f32 - 8.0 && x < m.right as f32 + 8.0 {
+            near_edge_bottom = Some(near_edge_bottom.map_or(m.bottom, |b| b.max(m.bottom)));
+        }
+    }
+
+    if !has_non_empty {
+        return true;
+    }
+    if let Some(bottom) = column_bottom.or(near_edge_bottom) {
+        y <= bottom as f32 + 12.0
+    } else {
+        // Outside all monitor columns and edge margins (e.g. horizontal monitor gap).
+        false
+    }
 }
 
 fn deposit_and_relax(owner: &mut OwnerPile, x0: i32, x1: i32, hit_x: i32, cap: u8) {
@@ -1496,6 +1499,32 @@ mod tests {
     }
 
     #[test]
+    fn horizontal_monitor_gap_recycles_drifted_flakes() {
+        let small = Rect::new(0, 0, 1280, 720);
+        let large_4k = Rect::new(1400, 0, 5240, 2160);
+        let mut sim = Simulation::new(0xBEEF);
+        sim.apply_scene(Scene {
+            monitors: vec![small, large_4k],
+            surfaces: vec![],
+        });
+
+        for _ in 0..1500 {
+            sim.step(1.0 / 60.0);
+        }
+        let gap_or_hidden = sim
+            .frame()
+            .flakes
+            .iter()
+            .filter(|f| {
+                let in_dead_gap = f.x >= 1288.0 && f.x < 1392.0;
+                let below_short = f.x >= 0.0 && f.x < 1280.0 && f.y > 740.0;
+                in_dead_gap || below_short
+            })
+            .count();
+        assert_eq!(gap_or_hidden, 0);
+    }
+
+    #[test]
     fn occlusion_and_step_scale_cleanly_at_10_and_100_windows() {
         for count in [10usize, 100usize] {
             let mut sim = Simulation::new(42);
@@ -1515,8 +1544,41 @@ mod tests {
                 monitors: vec![monitor_1080p()],
                 surfaces,
             });
-            assert!(sim.exposed_ledges().len() <= count * 4);
+            assert!(sim.exposed_ledges().len() <= count * (count + 1) / 2);
             sim.step(1.0 / 60.0);
         }
+
+        // Adversarial fragmented 100-window scene: 50 vertical occluders slicing 50 wide rear windows.
+        let mut fragmented = Simulation::new(99);
+        let mut surfaces = Vec::with_capacity(100);
+        for i in 0..50i32 {
+            surfaces.push(WindowSurface {
+                id: WindowId((i + 1) as u64),
+                rect: Rect::new(100 + i * 30, 50, 115 + i * 30, 900),
+                can_settle: false,
+            });
+        }
+        for i in 0..50i32 {
+            surfaces.push(WindowSurface {
+                id: WindowId((i + 51) as u64),
+                rect: Rect::new(80, 100 + i * 14, 1700, 950),
+                can_settle: true,
+            });
+        }
+        fragmented.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces,
+        });
+        let ledges = fragmented.exposed_ledges();
+        assert!(ledges.len() <= 100 * 101 / 2);
+        // No two ledges for the same owner overlap horizontally.
+        for (i, a) in ledges.iter().enumerate() {
+            for b in &ledges[(i + 1)..] {
+                if a.owner == b.owner {
+                    assert!(a.x1 <= b.x0 || b.x1 <= a.x0);
+                }
+            }
+        }
+        fragmented.step(1.0 / 60.0);
     }
 }

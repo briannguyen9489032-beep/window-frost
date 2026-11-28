@@ -144,6 +144,69 @@ mod tests {
         );
     }
 
+    #[test]
+    fn fullscreen_classifier_rejects_maximized_framed_and_zero_alpha_windows() {
+        use wf_core::Rect;
+
+        let primary = Rect::new(0, 0, 1920, 1080);
+        let monitors = [primary];
+
+        // Maximized window covering entire monitor (e.g. auto-hide taskbar) must NOT suppress.
+        assert!(!crate::tracker::is_true_fullscreen_candidate(
+            0x8000_0000,
+            0,
+            true,
+            false,
+            "Chrome_WidgetWin_1",
+            primary,
+            &monitors
+        ));
+
+        // Standard framed desktop window (WS_CAPTION | WS_THICKFRAME) must NOT suppress.
+        assert!(!crate::tracker::is_true_fullscreen_candidate(
+            0x00C4_0000,
+            0,
+            false,
+            false,
+            "MyAppWindow",
+            primary,
+            &monitors
+        ));
+
+        // Zero-alpha layered foreground window must NOT suppress.
+        assert!(!crate::tracker::is_true_fullscreen_candidate(
+            0x8000_0000,
+            0x0008_0000,
+            false,
+            true,
+            "GhostOverlay",
+            primary,
+            &monitors
+        ));
+
+        // Click-through layered overlay must NOT suppress.
+        assert!(!crate::tracker::is_true_fullscreen_candidate(
+            0x8000_0000,
+            0x0008_0020,
+            false,
+            false,
+            "OtherOverlay",
+            primary,
+            &monitors
+        ));
+
+        // True borderless fullscreen app (WS_POPUP, not zoomed, opaque) MUST suppress.
+        assert!(crate::tracker::is_true_fullscreen_candidate(
+            0x8000_0000,
+            0,
+            false,
+            false,
+            "FullscreenGame",
+            primary,
+            &monitors
+        ));
+    }
+
     #[cfg(windows)]
     #[test]
     fn desktop_tracker_snapshot_succeeds_with_monitors() {
