@@ -16,8 +16,8 @@ use wf_win32::{
 
 const SIM_DT_SECS: f32 = 1.0 / 60.0;
 const SIM_TICK_INTERVAL: Duration = Duration::from_nanos(16_666_667);
-const PRESENT_INTERVAL: Duration = Duration::from_millis(33);
-const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(50);
+const PRESENT_INTERVAL: Duration = Duration::from_millis(16);
+const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(25);
 const PAUSED_WAIT_INTERVAL: Duration = Duration::from_millis(250);
 const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 const CONFIG_RETRY_INTERVAL: Duration = Duration::from_secs(5);
@@ -153,7 +153,7 @@ impl ConfigSaver {
     }
 }
 
-/// Scales the base 30 FPS present interval by `1.0 / clamp(fps_scale, 0.25..=1.0)`.
+/// Scales the base 60 FPS present interval by `1.0 / clamp(fps_scale, 0.25..=1.0)`.
 fn effective_present_interval(fps_scale: f32) -> Duration {
     let scale = if fps_scale.is_finite() {
         fps_scale.clamp(0.25, 1.0)
@@ -261,6 +261,18 @@ fn pace_after_commands(pacer: &mut FramePacer, had_activity: bool, now: Instant)
     }
 }
 
+/// Infers a logical DPI scale factor from the tallest monitor height in `monitors`.
+fn display_scale_for_monitors(monitors: &[Rect]) -> f32 {
+    let max_height = monitors.iter().map(|m| m.height()).max().unwrap_or(0);
+    if max_height >= 2100 {
+        1.75
+    } else if max_height >= 1400 {
+        1.35
+    } else {
+        1.0
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct DisplaySyncState {
     last_monitors: Vec<Rect>,
@@ -283,6 +295,9 @@ fn handle_display_change<S: SceneSource, O: OverlaySurface>(
     let layout_changed = fresh.monitors != display.last_monitors;
     let needs_rebuild = layout_changed || display.pending_display_dirty;
     display.last_monitors = fresh.monitors.clone();
+    if layout_changed {
+        let _display_scale = display_scale_for_monitors(&display.last_monitors);
+    }
     sim.apply_scene(fresh);
 
     if !needs_rebuild {
@@ -657,6 +672,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         pending_display_dirty: false,
         consecutive_errors: 0,
     };
+    let _initial_display_scale = display_scale_for_monitors(&display_sync.last_monitors);
     sim.apply_scene(initial_scene);
 
     let start_now = Instant::now();
@@ -983,7 +999,7 @@ mod tests {
         let t0 = Instant::now();
         let mut pacer = FramePacer::new(t0);
         pacer.last_present = t0;
-        let now = t0 + Duration::from_millis(20);
+        let now = t0 + Duration::from_millis(8);
         pacer.last_tick = now;
         pacer.last_snapshot = now;
         pacer.accumulator = Duration::ZERO;
@@ -1989,6 +2005,106 @@ mod tests {
         assert!(
             sim.owner_drift_mass(WindowId(3)) < initial_mass,
             "expected cursor sweep to brush snow off window ledge"
+        );
+    }
+
+    #[test]
+    fn customization_commands_persist_while_interactive_toys_stay_transient() {
+        use wf_core::WinterTheme;
+
+        let t0 = Instant::now();
+        let mut sim = Simulation::new(2026);
+        let mut surface = MockSurface::new();
+        let mut pacer = FramePacer::new(t0);
+        let mut saver = ConfigSaver::new();
+        let mut host = MockCommandHost::new();
+        let mut state = LoopState {
+            mode: RunMode::Running,
+            user_paused: false,
+            power_paused: false,
+            last_power_poll: t0,
+        };
+        let mut ctx = DispatchContext {
+            sim: &mut sim,
+            surface: &mut surface,
+            pacer: &mut pacer,
+            config_saver: &mut saver,
+            host: &mut host,
+            state: &mut state,
+        };
+
+        let persistent_cmds = [
+            Command::SetTheme(WinterTheme::ArcticAurora),
+            Command::SetFlakeSize(1.65),
+            Command::SetSnowDepth(1.80),
+            Command::SetMeltSpeed(0.95),
+            Command::SetFrostVignette(0.75),
+        ];
+
+        for (idx, cmd) in persistent_cmds.into_iter().enumerate() {
+            let now = t0 + Duration::from_millis((idx as u64 + 1) * 10);
+            ctx.pacer.mark_presented(now);
+            assert!(!ctx.config_saver.is_dirty());
+            let flow = dispatch_user_command(cmd, now, &mut ctx);
+            assert!(matches!(flow, ControlFlow::Continue(())));
+            assert!(ctx.pacer.has_unpresented_update);
+            assert!(
+                ctx.config_saver.is_dirty(),
+                "persistent command {cmd:?} must mark ConfigSaver dirty"
+            );
+            assert!(ctx.config_saver.flush_now(|| Ok::<(), &str>(())));
+            assert!(!ctx.config_saver.is_dirty());
+        }
+
+        let cfg = ctx.sim.config();
+        assert_eq!(cfg.theme, WinterTheme::ArcticAurora);
+        assert!((cfg.flake_size - 1.65).abs() <= f32::EPSILON);
+        assert!((cfg.snow_depth - 1.80).abs() <= f32::EPSILON);
+        assert!((cfg.melt_speed - 0.95).abs() <= f32::EPSILON);
+        assert!((cfg.frost_vignette - 0.75).abs() <= f32::EPSILON);
+
+        for (idx, cmd) in [
+            Command::TriggerSnowplow,
+            Command::TriggerSnowman,
+            Command::ShakeAllSnow,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let now = t0 + Duration::from_millis(100 + (idx as u64 + 1) * 10);
+            ctx.pacer.mark_presented(now);
+            let flow = dispatch_user_command(cmd, now, &mut ctx);
+            assert!(matches!(flow, ControlFlow::Continue(())));
+            assert!(ctx.pacer.has_unpresented_update);
+            assert!(
+                !ctx.config_saver.is_dirty(),
+                "transient command {cmd:?} must not mark ConfigSaver dirty"
+            );
+        }
+    }
+
+    #[test]
+    fn display_scale_for_monitors_covers_empty_1080p_1440p_4k_and_mixed() {
+        assert!((display_scale_for_monitors(&[]) - 1.0).abs() <= f32::EPSILON);
+        assert!(
+            (display_scale_for_monitors(&[Rect::new(0, 0, 1920, 1080)]) - 1.0).abs()
+                <= f32::EPSILON
+        );
+        assert!(
+            (display_scale_for_monitors(&[Rect::new(0, 0, 2560, 1440)]) - 1.35).abs()
+                <= f32::EPSILON
+        );
+        assert!(
+            (display_scale_for_monitors(&[Rect::new(0, 0, 3840, 2160)]) - 1.75).abs()
+                <= f32::EPSILON
+        );
+        assert!(
+            (display_scale_for_monitors(&[
+                Rect::new(0, 0, 1920, 1080),
+                Rect::new(1920, 0, 5760, 2160),
+            ]) - 1.75)
+                .abs()
+                <= f32::EPSILON
         );
     }
 }
