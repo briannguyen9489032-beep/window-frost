@@ -7,7 +7,23 @@ mod sprites;
 pub mod toy;
 
 use sprites::{SPRITE_COUNT, SPRITE_SIZE, SpriteMask, build_sprites};
-use wf_core::{BgraTarget, DepthLayer, Flake, Frame, Rasterizer};
+use wf_core::{BgraTarget, DepthLayer, Flake, Frame, Rasterizer, Rect};
+
+/// Tracks the previous rendered bounding box in target pixel coordinates so redundant
+/// full-frame buffer clears can be skipped on sparse updates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DirtyTracker {
+    last_screen: Option<Rect>,
+    last_bounds: Option<Rect>,
+}
+
+impl DirtyTracker {
+    /// Clears cached screen and dirty-bounds state so the next `draw_dirty` performs a full clear.
+    pub fn invalidate(&mut self) {
+        self.last_screen = None;
+        self.last_bounds = None;
+    }
+}
 
 /// Software rasterizer producing premultiplied BGRA pixels for layered windows.
 #[derive(Debug, Clone)]
@@ -110,6 +126,347 @@ impl SoftwareRasterizer {
             }
         }
     }
+
+    fn draw_primitives(&self, frame: Frame<'_>, target: &mut BgraTarget<'_>) {
+        for ic in frame.icicles {
+            icicle::draw_icicle(ic, target);
+        }
+        for shard in frame.shards {
+            icicle::draw_falling_shard(shard, target);
+        }
+        for drift in frame.drifts {
+            if let Some(heights) = frame.drift_heights(drift) {
+                drift::draw_sculpted_drift(drift, heights, target);
+            }
+        }
+        for clump in frame.clumps {
+            clump::draw_cascade_clump(clump, target);
+        }
+        for plow in frame.snowplows {
+            toy::draw_snowplow(plow, target);
+        }
+        for snowman in frame.snowmen {
+            toy::draw_snowman(snowman, target);
+        }
+        for flake in frame.flakes {
+            self.draw_flake(flake, target);
+        }
+    }
+
+    /// Rasterizes `frame` into `target`, skipping full-frame clears on sparse updates.
+    ///
+    /// Returns the changed screen-space rectangle when pixels were cleared or drawn,
+    /// `Some(target.screen)` on the first draw or when `target.screen` changes, or `None`
+    /// when `target` is invalid or both the previous and current frames are empty on the same
+    /// target screen.
+    pub fn draw_dirty(
+        &mut self,
+        frame: Frame<'_>,
+        mut target: BgraTarget<'_>,
+        dirty: &mut DirtyTracker,
+    ) -> Option<Rect> {
+        let (_width, height, row_bytes) = validate_target(&target)?;
+        let current_bounds = frame_bounds(frame, target.screen);
+
+        if dirty.last_screen != Some(target.screen) {
+            for y in 0..height {
+                let start = y * target.stride;
+                target.bytes[start..start + row_bytes].fill(0);
+            }
+            if current_bounds.is_some() {
+                self.draw_primitives(frame, &mut target);
+            }
+            dirty.last_screen = Some(target.screen);
+            dirty.last_bounds = current_bounds;
+            return Some(target.screen);
+        }
+
+        if let Some(prev) = dirty.last_bounds.and_then(|r| r.intersect(target.screen)) {
+            let lx0 = (prev.left - target.screen.left) as usize;
+            let lx1 = (prev.right - target.screen.left) as usize;
+            let ly0 = (prev.top - target.screen.top) as usize;
+            let ly1 = (prev.bottom - target.screen.top) as usize;
+            let byte_x0 = lx0 * 4;
+            let byte_x1 = lx1 * 4;
+            for ly in ly0..ly1 {
+                let start = ly * target.stride;
+                target.bytes[start + byte_x0..start + byte_x1].fill(0);
+            }
+        }
+
+        if current_bounds.is_some() {
+            self.draw_primitives(frame, &mut target);
+        }
+
+        let changed = union_rects(dirty.last_bounds, current_bounds);
+        dirty.last_bounds = current_bounds;
+        changed
+    }
+}
+
+fn validate_target(target: &BgraTarget<'_>) -> Option<(usize, usize, usize)> {
+    if target.screen.is_empty() {
+        return None;
+    }
+    let width = usize::try_from(target.screen.width()).ok()?;
+    let height = usize::try_from(target.screen.height()).ok()?;
+    let row_bytes = width.checked_mul(4)?;
+    let required_bytes = height.checked_mul(target.stride)?;
+    if target.stride < row_bytes || target.bytes.len() < required_bytes {
+        return None;
+    }
+    Some((width, height, row_bytes))
+}
+
+#[inline]
+fn local_i32_to_screen_rect(screen: Rect, lx0: i32, ly0: i32, lx1: i32, ly1: i32) -> Option<Rect> {
+    if lx1 <= lx0 || ly1 <= ly0 {
+        return None;
+    }
+    let left = (i64::from(screen.left) + i64::from(lx0))
+        .clamp(i64::from(screen.left), i64::from(screen.right)) as i32;
+    let top = (i64::from(screen.top) + i64::from(ly0))
+        .clamp(i64::from(screen.top), i64::from(screen.bottom)) as i32;
+    let right = (i64::from(screen.left) + i64::from(lx1))
+        .clamp(i64::from(screen.left), i64::from(screen.right)) as i32;
+    let bottom = (i64::from(screen.top) + i64::from(ly1))
+        .clamp(i64::from(screen.top), i64::from(screen.bottom)) as i32;
+    let rect = Rect::new(left, top, right, bottom);
+    if rect.is_empty() { None } else { Some(rect) }
+}
+
+#[inline]
+fn clip_local_f64_rect(screen: Rect, lx0: f64, ly0: f64, lx1: f64, ly1: f64) -> Option<Rect> {
+    if !lx0.is_finite() || !ly0.is_finite() || !lx1.is_finite() || !ly1.is_finite() {
+        return None;
+    }
+    let target_w = f64::from(screen.width());
+    let target_h = f64::from(screen.height());
+    let cx0 = lx0.floor().clamp(0.0, target_w) as i32;
+    let cy0 = ly0.floor().clamp(0.0, target_h) as i32;
+    let cx1 = lx1.ceil().clamp(0.0, target_w) as i32;
+    let cy1 = ly1.ceil().clamp(0.0, target_h) as i32;
+    local_i32_to_screen_rect(screen, cx0, cy0, cx1, cy1)
+}
+
+#[inline]
+fn union_rects(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
+    match (a, b) {
+        (Some(r1), Some(r2)) => Some(Rect::new(
+            r1.left.min(r2.left),
+            r1.top.min(r2.top),
+            r1.right.max(r2.right),
+            r1.bottom.max(r2.bottom),
+        )),
+        (Some(r), None) | (None, Some(r)) => Some(r),
+        (None, None) => None,
+    }
+}
+
+#[inline]
+fn expand_bounds(acc: &mut Option<Rect>, candidate: Option<Rect>) {
+    *acc = union_rects(*acc, candidate);
+}
+
+fn frame_bounds(frame: Frame<'_>, screen: Rect) -> Option<Rect> {
+    if screen.is_empty() {
+        return None;
+    }
+    let screen_left = f64::from(screen.left);
+    let screen_top = f64::from(screen.top);
+    let target_w = i64::from(screen.width());
+    let target_h = i64::from(screen.height());
+    let mut bounds: Option<Rect> = None;
+
+    for ic in frame.icicles {
+        if ic.alpha == 0
+            || !ic.x.is_finite()
+            || !ic.length.is_finite()
+            || !ic.root_width.is_finite()
+            || !ic.glint_phase_rad.is_finite()
+            || ic.length <= 0.0
+            || ic.root_width <= 0.0
+        {
+            continue;
+        }
+        let local_cx = f64::from(ic.x) - screen_left;
+        let local_top = f64::from(ic.root_y) - screen_top;
+        let root_half = (f64::from(ic.root_width) * 0.5).max(0.5);
+        let max_half = root_half * 1.08 + 1.5;
+        expand_bounds(
+            &mut bounds,
+            clip_local_f64_rect(
+                screen,
+                local_cx - max_half,
+                local_top,
+                local_cx + max_half,
+                local_top + f64::from(ic.length),
+            ),
+        );
+    }
+
+    for shard in frame.shards {
+        if shard.alpha == 0
+            || !shard.x.is_finite()
+            || !shard.y.is_finite()
+            || !shard.length.is_finite()
+            || !shard.width.is_finite()
+            || !shard.angle_rad.is_finite()
+            || shard.length <= 0.0
+            || shard.width <= 0.0
+        {
+            continue;
+        }
+        let local_cx = f64::from(shard.x) - screen_left;
+        let local_cy = f64::from(shard.y) - screen_top;
+        let half_len = (f64::from(shard.length) * 0.5).max(0.5);
+        let half_wid = (f64::from(shard.width) * 0.5).max(0.5);
+        let bound_r = half_len.hypot(half_wid) + 1.5;
+        expand_bounds(
+            &mut bounds,
+            clip_local_f64_rect(
+                screen,
+                local_cx - bound_r,
+                local_cy - bound_r,
+                local_cx + bound_r,
+                local_cy + bound_r,
+            ),
+        );
+    }
+
+    for drift in frame.drifts {
+        let Some(heights) = frame.drift_heights(drift) else {
+            continue;
+        };
+        let Some(&max_h) = heights.iter().max() else {
+            continue;
+        };
+        if max_h == 0 {
+            continue;
+        }
+        let seg_x0 = i64::from(drift.x0);
+        let seg_x1 = seg_x0.saturating_add(heights.len() as i64);
+        let lx0 = (seg_x0 - i64::from(screen.left)).clamp(0, target_w) as i32;
+        let lx1 = (seg_x1 - i64::from(screen.left)).clamp(0, target_w) as i32;
+        let ly0 = (i64::from(drift.y) - i64::from(max_h) - i64::from(screen.top)).clamp(0, target_h)
+            as i32;
+        let ly1 = (i64::from(drift.y) - i64::from(screen.top)).clamp(0, target_h) as i32;
+        expand_bounds(
+            &mut bounds,
+            local_i32_to_screen_rect(screen, lx0, ly0, lx1, ly1),
+        );
+    }
+
+    for clump in frame.clumps {
+        if !clump.x.is_finite()
+            || !clump.y.is_finite()
+            || !clump.radius.is_finite()
+            || !clump.angle_rad.is_finite()
+            || !clump.stretch.is_finite()
+            || clump.alpha == 0
+            || clump.radius <= 0.0
+            || clump.stretch <= 0.0
+        {
+            continue;
+        }
+        let local_cx = f64::from(clump.x) - screen_left;
+        let local_cy = f64::from(clump.y) - screen_top;
+        let r = f64::from(clump.radius).max(0.5);
+        let st = f64::from(clump.stretch).clamp(0.1, 8.0);
+        let half = r * st.max(1.0) + 1.0;
+        expand_bounds(
+            &mut bounds,
+            clip_local_f64_rect(
+                screen,
+                local_cx - half,
+                local_cy - half,
+                local_cx + half,
+                local_cy + half,
+            ),
+        );
+    }
+
+    for plow in frame.snowplows {
+        if !plow.x.is_finite()
+            || !plow.baseline_y.is_finite()
+            || !plow.tread_phase.is_finite()
+            || !plow.beacon_phase.is_finite()
+        {
+            continue;
+        }
+        let local_x = f64::from(plow.x) - screen_left;
+        let local_y = f64::from(plow.baseline_y) - screen_top;
+        expand_bounds(
+            &mut bounds,
+            clip_local_f64_rect(
+                screen,
+                local_x - 36.0,
+                local_y - 30.0,
+                local_x + 36.0,
+                local_y + 2.0,
+            ),
+        );
+    }
+
+    for snowman in frame.snowmen {
+        if !snowman.x.is_finite()
+            || !snowman.baseline_y.is_finite()
+            || !snowman.melt.is_finite()
+            || !snowman.sway_phase.is_finite()
+            || snowman.tier_radii.iter().any(|r| !r.is_finite())
+        {
+            continue;
+        }
+        let tiers = snowman.visible_tiers.min(3);
+        let melt = f64::from(snowman.melt).clamp(0.0, 1.0);
+        let r0 = f64::from(snowman.tier_radii[0]);
+        if tiers == 0 || melt >= 1.0 || r0 <= 0.0 {
+            continue;
+        }
+        let r1 = f64::from(snowman.tier_radii[1]).max(0.0);
+        let r2 = f64::from(snowman.tier_radii[2]).max(0.0);
+        let max_r = r0.max(r1).max(r2);
+        let local_x = f64::from(snowman.x) - screen_left;
+        let local_y = f64::from(snowman.baseline_y) - screen_top;
+        let half_w = max_r * 3.0 + 4.0;
+        let top_h = (r0 + r1 + r2) * 3.0 + 16.0;
+        expand_bounds(
+            &mut bounds,
+            clip_local_f64_rect(
+                screen,
+                local_x - half_w,
+                local_y - top_h,
+                local_x + half_w,
+                local_y + 2.0,
+            ),
+        );
+    }
+
+    for flake in frame.flakes {
+        if !flake.x.is_finite()
+            || !flake.y.is_finite()
+            || !flake.radius.is_finite()
+            || flake.alpha == 0
+            || flake.radius <= 0.0
+        {
+            continue;
+        }
+        let local_x = f64::from(flake.x) - screen_left;
+        let local_y = f64::from(flake.y) - screen_top;
+        let r = f64::from(flake.radius).max(0.5);
+        expand_bounds(
+            &mut bounds,
+            clip_local_f64_rect(
+                screen,
+                local_x - r - 1.0,
+                local_y - r - 1.0,
+                local_x + r + 1.0,
+                local_y + r + 1.0,
+            ),
+        );
+    }
+
+    bounds
 }
 
 #[inline]
@@ -141,20 +498,9 @@ fn sample_sprite_bilinear(sprite: &SpriteMask, u: f32, v: f32) -> u8 {
 
 impl Rasterizer for SoftwareRasterizer {
     fn draw(&mut self, frame: Frame<'_>, mut target: BgraTarget<'_>) {
-        if target.screen.is_empty() {
-            return;
-        }
-        let width = target.screen.width() as usize;
-        let height = target.screen.height() as usize;
-        let Some(row_bytes) = width.checked_mul(4) else {
+        let Some((_width, height, row_bytes)) = validate_target(&target) else {
             return;
         };
-        let Some(required_bytes) = height.checked_mul(target.stride) else {
-            return;
-        };
-        if target.stride < row_bytes || target.bytes.len() < required_bytes {
-            return;
-        }
 
         // Clear only the active pixel rows inside the target slice.
         for y in 0..height {
@@ -162,29 +508,7 @@ impl Rasterizer for SoftwareRasterizer {
             target.bytes[start..start + row_bytes].fill(0);
         }
 
-        for ic in frame.icicles {
-            icicle::draw_icicle(ic, &mut target);
-        }
-        for shard in frame.shards {
-            icicle::draw_falling_shard(shard, &mut target);
-        }
-        for drift in frame.drifts {
-            if let Some(heights) = frame.drift_heights(drift) {
-                drift::draw_sculpted_drift(drift, heights, &mut target);
-            }
-        }
-        for clump in frame.clumps {
-            clump::draw_cascade_clump(clump, &mut target);
-        }
-        for plow in frame.snowplows {
-            toy::draw_snowplow(plow, &mut target);
-        }
-        for snowman in frame.snowmen {
-            toy::draw_snowman(snowman, &mut target);
-        }
-        for flake in frame.flakes {
-            self.draw_flake(flake, &mut target);
-        }
+        self.draw_primitives(frame, &mut target);
     }
 }
 
@@ -797,5 +1121,344 @@ mod tests {
         assert!(bytes[100 * stride + 150 * 4 + 3] > 0);
         assert!(bytes[212 * stride + 200 * 4 + 3] > 0);
         assert!(bytes[210 * stride + 270 * 4 + 3] > 0);
+    }
+
+    #[test]
+    fn draw_dirty_matches_full_draw_bit_for_bit_across_updates_and_idle() {
+        use super::DirtyTracker;
+        use wf_core::{
+            CascadeClump, DepthLayer, Facing, FallingShard, Icicle, SnowmanPose, SnowmanState,
+            SnowplowPose, SnowplowState,
+        };
+
+        let mut raster = SoftwareRasterizer::new();
+        let mut dirty = DirtyTracker::default();
+
+        let screen = Rect::new(-160, -120, 0, 0); // 160x120
+        let width = screen.width() as usize;
+        let height = screen.height() as usize;
+        let stride = width * 4 + 16; // explicit row padding
+        let mut dirty_bytes = vec![0x77u8; height * stride];
+        let mut full_bytes = vec![0x77u8; height * stride];
+
+        let contour_a = [12u8; 44];
+        let drifts_a = [DriftSegment {
+            owner: WindowId(1),
+            x0: -140,
+            y: -70,
+            contour_start: 0,
+            contour_len: 44,
+        }];
+        let icicles_a = [Icicle {
+            owner: WindowId(1),
+            x: -120.0,
+            root_y: -60,
+            length: 20.0,
+            root_width: 5.5,
+            alpha: 215,
+            glint_phase_rad: 0.7,
+        }];
+        let shards_a = [FallingShard {
+            x: -95.0,
+            y: -50.0,
+            length: 9.0,
+            width: 3.0,
+            angle_rad: 0.8,
+            alpha: 220,
+        }];
+        let clumps_a = [CascadeClump {
+            x: -70.0,
+            y: -85.0,
+            radius: 6.0,
+            angle_rad: 0.9,
+            stretch: 1.8,
+            alpha: 225,
+            sprite: 3,
+        }];
+        let plows_a = [SnowplowState {
+            x: -110.0,
+            baseline_y: -14.0,
+            facing: Facing::Right,
+            pose: SnowplowPose::Plowing,
+            tread_phase: 0.3,
+            beacon_phase: 1.1,
+        }];
+        let snowmen_a = [SnowmanState {
+            x: -40.0,
+            baseline_y: -14.0,
+            facing: Facing::Left,
+            pose: SnowmanPose::Idle,
+            visible_tiers: 3,
+            tier_radii: [9.0, 6.5, 4.5],
+            melt: 0.0,
+            sway_phase: 0.5,
+            scarf_color: 2,
+            hat_style: 1,
+        }];
+        let flakes_a = [Flake {
+            x: -25.0,
+            y: -95.0,
+            radius: 4.5,
+            sprite: 1,
+            alpha: 210,
+            depth: DepthLayer::Near,
+            rotation_rad: 0.6,
+            flutter_phase_rad: 0.1,
+        }];
+        let frame_a = Frame {
+            flakes: &flakes_a,
+            drifts: &drifts_a,
+            drift_contour: &contour_a,
+            clumps: &clumps_a,
+            icicles: &icicles_a,
+            shards: &shards_a,
+            snowplows: &plows_a,
+            snowmen: &snowmen_a,
+        };
+
+        // Frame 1: populated initial draw -> full screen dirty rect.
+        let r1 = raster.draw_dirty(
+            frame_a,
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut dirty_bytes,
+            },
+            &mut dirty,
+        );
+        raster.draw(
+            frame_a,
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut full_bytes,
+            },
+        );
+        assert_eq!(r1, Some(screen));
+        assert_eq!(dirty_bytes, full_bytes);
+
+        // Frame 2: moved primitives (including snowplow facing Left and snowman hat_style 0).
+        let contour_b = [8u8; 36];
+        let drifts_b = [DriftSegment {
+            owner: WindowId(2),
+            x0: -60,
+            y: -55,
+            contour_start: 0,
+            contour_len: 36,
+        }];
+        let icicles_b = [Icicle {
+            owner: WindowId(2),
+            x: -35.0,
+            root_y: -95,
+            length: 16.0,
+            root_width: 4.5,
+            alpha: 200,
+            glint_phase_rad: 1.9,
+        }];
+        let shards_b = [FallingShard {
+            x: -145.0,
+            y: -25.0,
+            length: 7.0,
+            width: 2.5,
+            angle_rad: -0.6,
+            alpha: 195,
+        }];
+        let clumps_b = [CascadeClump {
+            x: -130.0,
+            y: -45.0,
+            radius: 5.0,
+            angle_rad: -0.4,
+            stretch: 1.4,
+            alpha: 210,
+            sprite: 5,
+        }];
+        let plows_b = [SnowplowState {
+            x: -45.0,
+            baseline_y: -14.0,
+            facing: Facing::Left,
+            pose: SnowplowPose::Entering,
+            tread_phase: 1.4,
+            beacon_phase: 2.3,
+        }];
+        let snowmen_b = [SnowmanState {
+            x: -100.0,
+            baseline_y: -14.0,
+            facing: Facing::Right,
+            pose: SnowmanPose::Melting,
+            visible_tiers: 3,
+            tier_radii: [8.0, 6.0, 4.2],
+            melt: 0.2,
+            sway_phase: 1.1,
+            scarf_color: 4,
+            hat_style: 0,
+        }];
+        let flakes_b = [Flake::basic(-15.0, -30.0, 3.5, 2, 230)];
+        let frame_b = Frame {
+            flakes: &flakes_b,
+            drifts: &drifts_b,
+            drift_contour: &contour_b,
+            clumps: &clumps_b,
+            icicles: &icicles_b,
+            shards: &shards_b,
+            snowplows: &plows_b,
+            snowmen: &snowmen_b,
+        };
+
+        let r2 = raster.draw_dirty(
+            frame_b,
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut dirty_bytes,
+            },
+            &mut dirty,
+        );
+        raster.draw(
+            frame_b,
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut full_bytes,
+            },
+        );
+        assert!(r2.is_some());
+        assert_eq!(dirty_bytes, full_bytes);
+
+        // Frame 3: empty frame clears previous dirty bounds.
+        let r3 = raster.draw_dirty(
+            Frame::empty(),
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut dirty_bytes,
+            },
+            &mut dirty,
+        );
+        raster.draw(
+            Frame::empty(),
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut full_bytes,
+            },
+        );
+        assert!(r3.is_some());
+        assert_eq!(dirty_bytes, full_bytes);
+
+        // Frame 4: idle second empty frame returns None and skips writes.
+        let r4 = raster.draw_dirty(
+            Frame::empty(),
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut dirty_bytes,
+            },
+            &mut dirty,
+        );
+        assert_eq!(r4, None);
+        assert_eq!(dirty_bytes, full_bytes);
+
+        // Verify independently that an idle second empty draw does not touch buffer bytes.
+        let mut idle_bytes = dirty_bytes.clone();
+        idle_bytes[0] = 0x5A;
+        let r4_skip = raster.draw_dirty(
+            Frame::empty(),
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut idle_bytes,
+            },
+            &mut dirty,
+        );
+        assert_eq!(r4_skip, None);
+        assert_eq!(idle_bytes[0], 0x5A);
+
+        // Frame 5: repopulated frame on the same screen.
+        let r5 = raster.draw_dirty(
+            frame_a,
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut dirty_bytes,
+            },
+            &mut dirty,
+        );
+        raster.draw(
+            frame_a,
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut full_bytes,
+            },
+        );
+        assert!(r5.is_some());
+        assert_eq!(dirty_bytes, full_bytes);
+
+        // Verify padding bytes stayed 0x77 across all frames.
+        for y in 0..height {
+            let pad_start = y * stride + width * 4;
+            assert!(
+                dirty_bytes[pad_start..pad_start + 16]
+                    .iter()
+                    .all(|&b| b == 0x77)
+            );
+        }
+
+        // Frame 6: resized target.screen triggers full clear and matches full draw.
+        let resized_screen = Rect::new(-160, -120, 32, 20); // 192x140
+        let resized_w = resized_screen.width() as usize;
+        let resized_h = resized_screen.height() as usize;
+        let resized_stride = resized_w * 4 + 16;
+        let mut resized_dirty = vec![0x77u8; resized_h * resized_stride];
+        let mut resized_full = vec![0x77u8; resized_h * resized_stride];
+
+        let r6 = raster.draw_dirty(
+            frame_b,
+            BgraTarget {
+                screen: resized_screen,
+                stride: resized_stride,
+                bytes: &mut resized_dirty,
+            },
+            &mut dirty,
+        );
+        raster.draw(
+            frame_b,
+            BgraTarget {
+                screen: resized_screen,
+                stride: resized_stride,
+                bytes: &mut resized_full,
+            },
+        );
+        assert_eq!(r6, Some(resized_screen));
+        assert_eq!(resized_dirty, resized_full);
+
+        // Verify invalidate() forces full-screen clear on next draw_dirty.
+        dirty.invalidate();
+        let r7 = raster.draw_dirty(
+            Frame::empty(),
+            BgraTarget {
+                screen: resized_screen,
+                stride: resized_stride,
+                bytes: &mut resized_dirty,
+            },
+            &mut dirty,
+        );
+        assert_eq!(r7, Some(resized_screen));
+
+        // Verify invalid target returns None without mutating buffer or dirty tracker.
+        let prev_dirty = dirty;
+        let mut tiny = [0xAAu8; 4];
+        let invalid_res = raster.draw_dirty(
+            frame_a,
+            BgraTarget {
+                screen: Rect::new(0, 0, 1, 2),
+                stride: usize::MAX / 2 + 1,
+                bytes: &mut tiny,
+            },
+            &mut dirty,
+        );
+        assert_eq!(invalid_res, None);
+        assert_eq!(tiny, [0xAA; 4]);
+        assert_eq!(dirty, prev_dirty);
     }
 }

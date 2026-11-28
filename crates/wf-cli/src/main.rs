@@ -5,6 +5,7 @@ mod png;
 
 use std::fs;
 use std::path::PathBuf;
+use std::time::Instant;
 
 use backdrop::{Theme, render_synthetic_backdrop};
 use png::{composite_premul_bgra_over_backdrop, encode_rgba_png};
@@ -12,7 +13,7 @@ use wf_core::{
     BgraTarget, COMMAND_CATALOG, Command, CursorSample, Edge, Rasterizer, Rect, Scene,
     WeatherPreset, WindowId, WindowSurface,
 };
-use wf_render::SoftwareRasterizer;
+use wf_render::{DirtyTracker, SoftwareRasterizer};
 use wf_sim::Simulation;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,12 +38,33 @@ impl Scenario {
     }
 }
 
+fn scale_rect(screen: Rect, left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+    let w = i64::from(screen.width());
+    let h = i64::from(screen.height());
+    let l = (screen.left + ((i64::from(left) * w) / 1280) as i32)
+        .clamp(screen.left, screen.right.saturating_sub(1));
+    let t = (screen.top + ((i64::from(top) * h) / 720) as i32)
+        .clamp(screen.top, screen.bottom.saturating_sub(1));
+    let r = (screen.left + ((i64::from(right) * w) / 1280) as i32)
+        .clamp(l.saturating_add(1), screen.right);
+    let b = (screen.top + ((i64::from(bottom) * h) / 720) as i32)
+        .clamp(t.saturating_add(1), screen.bottom);
+    Rect::new(l, t, r, b)
+}
+
 fn build_scenario_scene(scenario: Scenario, screen: Rect) -> Scene {
-    let front = WindowSurface::app(WindowId(1), Rect::new(200, 140, 740, 440), true);
-    let back = WindowSurface::app(WindowId(2), Rect::new(500, 240, 1080, 610), true);
+    let front = WindowSurface::app(WindowId(1), scale_rect(screen, 200, 140, 740, 440), true);
+    let back = WindowSurface::app(WindowId(2), scale_rect(screen, 500, 240, 1080, 610), true);
+    let taskbar_h =
+        ((i64::from(screen.height()) * 48) / 720).clamp(1, i64::from(screen.height())) as i32;
     let taskbar = WindowSurface::taskbar(
         WindowId(3),
-        Rect::new(screen.left, screen.bottom - 48, screen.right, screen.bottom),
+        Rect::new(
+            screen.left,
+            screen.bottom - taskbar_h,
+            screen.right,
+            screen.bottom,
+        ),
         Edge::Top,
         true,
     );
@@ -119,9 +141,128 @@ fn render_scenario_png(
     encode_rgba_png(width as u32, height as u32, &composited)
 }
 
+/// Aggregated frame-timing statistics in milliseconds for simulation and rasterization.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct BenchReport {
+    pub frames: usize,
+    pub width: i32,
+    pub height: i32,
+    pub sim_p50_ms: f64,
+    pub sim_p95_ms: f64,
+    pub full_p50_ms: f64,
+    pub full_p95_ms: f64,
+    pub full_max_ms: f64,
+    pub dirty_p50_ms: f64,
+    pub dirty_p95_ms: f64,
+    pub dirty_max_ms: f64,
+}
+
+fn summarize_ms(samples: &[f64]) -> (f64, f64, f64) {
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let last = sorted.len() - 1;
+    let p50 = sorted[last / 2];
+    let p95 = sorted[(last * 95) / 100];
+    let max = sorted[last];
+    (p50, p95, max)
+}
+
+fn run_benchmark(
+    width: i32,
+    height: i32,
+    frames: usize,
+    preset: WeatherPreset,
+    warmup_frames: usize,
+) -> Result<BenchReport, String> {
+    if width <= 0 || height <= 0 || frames == 0 {
+        return Err("width, height, and frames must all be positive".to_string());
+    }
+    let w_usize = usize::try_from(width).map_err(|_| "width overflow".to_string())?;
+    let h_usize = usize::try_from(height).map_err(|_| "height overflow".to_string())?;
+    let stride = w_usize
+        .checked_mul(4)
+        .ok_or_else(|| "buffer stride overflow".to_string())?;
+    let buf_len = stride
+        .checked_mul(h_usize)
+        .ok_or_else(|| "buffer size overflow".to_string())?;
+
+    let screen = Rect::new(0, 0, width, height);
+    let mut sim = Simulation::new(0x0057_4631);
+    sim.set_monitor_bottom_fallback(true);
+    let _ = sim.apply_command(Command::SetPreset(preset));
+    let scene = build_scenario_scene(Scenario::FullShowcase, screen);
+    sim.apply_scene(scene);
+
+    let plow_at = warmup_frames / 2;
+    for step_idx in 0..warmup_frames {
+        if step_idx == plow_at {
+            sim.trigger_snowplow_for_test();
+        }
+        sim.step(1.0 / 60.0);
+    }
+
+    let mut full_buf = vec![0u8; buf_len];
+    let mut dirty_buf = vec![0u8; buf_len];
+    let mut raster = SoftwareRasterizer::new();
+    let mut dirty = DirtyTracker::default();
+
+    let mut sim_samples = Vec::with_capacity(frames);
+    let mut full_samples = Vec::with_capacity(frames);
+    let mut dirty_samples = Vec::with_capacity(frames);
+
+    for _ in 0..frames {
+        let t_sim = Instant::now();
+        sim.step(1.0 / 60.0);
+        sim_samples.push(t_sim.elapsed().as_secs_f64() * 1000.0);
+
+        let frame = sim.frame();
+
+        let t_full = Instant::now();
+        raster.draw(
+            frame,
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut full_buf,
+            },
+        );
+        full_samples.push(t_full.elapsed().as_secs_f64() * 1000.0);
+
+        let t_dirty = Instant::now();
+        let _ = raster.draw_dirty(
+            frame,
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut dirty_buf,
+            },
+            &mut dirty,
+        );
+        dirty_samples.push(t_dirty.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    let (sim_p50_ms, sim_p95_ms, _) = summarize_ms(&sim_samples);
+    let (full_p50_ms, full_p95_ms, full_max_ms) = summarize_ms(&full_samples);
+    let (dirty_p50_ms, dirty_p95_ms, dirty_max_ms) = summarize_ms(&dirty_samples);
+
+    Ok(BenchReport {
+        frames,
+        width,
+        height,
+        sim_p50_ms,
+        sim_p95_ms,
+        full_p50_ms,
+        full_p95_ms,
+        full_max_ms,
+        dirty_p50_ms,
+        dirty_p95_ms,
+        dirty_max_ms,
+    })
+}
+
 fn run_cli(args: &[String]) -> Result<(), String> {
     let Some(cmd) = args.first().map(String::as_str) else {
-        return Err("usage: wf-cli <render|commands> ...".to_string());
+        return Err("usage: wf-cli <render|commands|bench> ...".to_string());
     };
 
     match cmd {
@@ -200,6 +341,73 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             println!("wrote {} ({} bytes)", out_path.display(), png_bytes.len());
             Ok(())
         }
+        "bench" => {
+            let mut width = 3840i32;
+            let mut height = 2160i32;
+            let mut frames = 120usize;
+            let mut preset = WeatherPreset::Blizzard;
+
+            let mut idx = 1usize;
+            while idx < args.len() {
+                match args[idx].as_str() {
+                    "--width" => {
+                        idx += 1;
+                        let val = args
+                            .get(idx)
+                            .ok_or_else(|| "--width requires a value".to_string())?;
+                        width = val
+                            .parse::<i32>()
+                            .map_err(|e| format!("invalid --width value '{val}': {e}"))?;
+                    }
+                    "--height" => {
+                        idx += 1;
+                        let val = args
+                            .get(idx)
+                            .ok_or_else(|| "--height requires a value".to_string())?;
+                        height = val
+                            .parse::<i32>()
+                            .map_err(|e| format!("invalid --height value '{val}': {e}"))?;
+                    }
+                    "--frames" => {
+                        idx += 1;
+                        let val = args
+                            .get(idx)
+                            .ok_or_else(|| "--frames requires a value".to_string())?;
+                        frames = val
+                            .parse::<usize>()
+                            .map_err(|e| format!("invalid --frames value '{val}': {e}"))?;
+                    }
+                    "--preset" => {
+                        idx += 1;
+                        let val = args
+                            .get(idx)
+                            .ok_or_else(|| "--preset requires a value".to_string())?;
+                        preset = WeatherPreset::from_id(val)
+                            .ok_or_else(|| format!("unknown preset '{val}'"))?;
+                    }
+                    other => return Err(format!("unknown bench flag: {other}")),
+                }
+                idx += 1;
+            }
+
+            let report = run_benchmark(width, height, frames, preset, 180)?;
+            println!(
+                "bench {}x{} ({} frames, preset={}):\n  sim:   p50={:.3}ms  p95={:.3}ms\n  full:  p50={:.3}ms  p95={:.3}ms  max={:.3}ms\n  dirty: p50={:.3}ms  p95={:.3}ms  max={:.3}ms",
+                report.width,
+                report.height,
+                report.frames,
+                preset.id(),
+                report.sim_p50_ms,
+                report.sim_p95_ms,
+                report.full_p50_ms,
+                report.full_p95_ms,
+                report.full_max_ms,
+                report.dirty_p50_ms,
+                report.dirty_p95_ms,
+                report.dirty_max_ms,
+            );
+            Ok(())
+        }
         other => Err(format!("unknown subcommand '{other}'")),
     }
 }
@@ -214,7 +422,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Scenario, Theme, render_scenario_png};
+    use super::{Scenario, Theme, render_scenario_png, run_benchmark};
     use wf_core::WeatherPreset;
 
     #[test]
@@ -235,5 +443,31 @@ mod tests {
                     .expect("0-frame render should work");
             assert_ne!(dark_png, zero_frames);
         }
+    }
+
+    #[test]
+    fn benchmark_reports_finite_non_negative_timings_and_validates_inputs() {
+        let report = run_benchmark(320, 180, 8, WeatherPreset::WinterStorm, 30)
+            .expect("benchmark should succeed");
+        assert_eq!(report.frames, 8);
+        assert_eq!(report.width, 320);
+        assert_eq!(report.height, 180);
+
+        for t in [
+            report.sim_p50_ms,
+            report.sim_p95_ms,
+            report.full_p50_ms,
+            report.full_p95_ms,
+            report.full_max_ms,
+            report.dirty_p50_ms,
+            report.dirty_p95_ms,
+            report.dirty_max_ms,
+        ] {
+            assert!(t.is_finite() && t >= 0.0, "invalid timing {t}");
+        }
+
+        assert!(run_benchmark(0, 180, 8, WeatherPreset::WinterStorm, 10).is_err());
+        assert!(run_benchmark(320, 0, 8, WeatherPreset::WinterStorm, 10).is_err());
+        assert!(run_benchmark(320, 180, 0, WeatherPreset::WinterStorm, 10).is_err());
     }
 }
