@@ -9,7 +9,8 @@ use std::path::PathBuf;
 use backdrop::{Theme, render_synthetic_backdrop};
 use png::{composite_premul_bgra_over_backdrop, encode_rgba_png};
 use wf_core::{
-    BgraTarget, COMMAND_CATALOG, Edge, Rasterizer, Rect, Scene, WindowId, WindowSurface,
+    BgraTarget, COMMAND_CATALOG, Command, CursorSample, Edge, Rasterizer, Rect, Scene,
+    WeatherPreset, WindowId, WindowSurface,
 };
 use wf_render::SoftwareRasterizer;
 use wf_sim::Simulation;
@@ -19,6 +20,7 @@ enum Scenario {
     TwoWindows,
     OverlapClose,
     TaskbarBasic,
+    FullShowcase,
 }
 
 impl Scenario {
@@ -27,16 +29,17 @@ impl Scenario {
             "two-windows" => Ok(Self::TwoWindows),
             "overlap-close" => Ok(Self::OverlapClose),
             "taskbar-basic" => Ok(Self::TaskbarBasic),
+            "full-showcase" => Ok(Self::FullShowcase),
             other => Err(format!(
-                "unknown scenario '{other}' (expected two-windows, overlap-close, or taskbar-basic)"
+                "unknown scenario '{other}' (expected two-windows, overlap-close, taskbar-basic, or full-showcase)"
             )),
         }
     }
 }
 
 fn build_scenario_scene(scenario: Scenario, screen: Rect) -> Scene {
-    let front = WindowSurface::app(WindowId(1), Rect::new(220, 140, 740, 460), true);
-    let back = WindowSurface::app(WindowId(2), Rect::new(500, 240, 1080, 620), true);
+    let front = WindowSurface::app(WindowId(1), Rect::new(200, 140, 740, 440), true);
+    let back = WindowSurface::app(WindowId(2), Rect::new(500, 240, 1080, 610), true);
     let taskbar = WindowSurface::taskbar(
         WindowId(3),
         Rect::new(screen.left, screen.bottom - 48, screen.right, screen.bottom),
@@ -46,7 +49,7 @@ fn build_scenario_scene(scenario: Scenario, screen: Rect) -> Scene {
 
     let surfaces = match scenario {
         Scenario::TwoWindows | Scenario::OverlapClose => vec![front, back],
-        Scenario::TaskbarBasic => vec![taskbar, front, back],
+        Scenario::TaskbarBasic | Scenario::FullShowcase => vec![taskbar, front, back],
     };
 
     Scene {
@@ -56,17 +59,43 @@ fn build_scenario_scene(scenario: Scenario, screen: Rect) -> Scene {
     }
 }
 
-fn render_scenario_png(scenario: Scenario, theme: Theme, frames: usize) -> Result<Vec<u8>, String> {
+fn render_scenario_png(
+    scenario: Scenario,
+    theme: Theme,
+    preset: WeatherPreset,
+    frames: usize,
+) -> Result<Vec<u8>, String> {
     let screen = Rect::new(0, 0, 1280, 720);
     let mut sim = Simulation::new(0x0057_4631);
+    sim.set_monitor_bottom_fallback(true);
+    let _ = sim.apply_command(Command::SetPreset(preset));
     let mut scene = build_scenario_scene(scenario, screen);
     sim.apply_scene(scene.clone());
 
-    let close_at = frames / 2;
+    let close_at = frames.saturating_sub(45);
+    let plow_at = frames.saturating_sub(280);
+    let brush_start = frames.saturating_sub(18);
     for step_idx in 0..frames {
-        if scenario == Scenario::OverlapClose && step_idx == close_at {
+        if scenario == Scenario::OverlapClose && step_idx == close_at && !scene.surfaces.is_empty()
+        {
             scene.surfaces.remove(0);
             sim.apply_scene(scene.clone());
+        }
+        if scenario == Scenario::FullShowcase {
+            if step_idx == plow_at {
+                sim.trigger_snowplow_for_test();
+            }
+            if step_idx >= brush_start && step_idx < brush_start + 8 {
+                let offset = (step_idx - brush_start) as i32;
+                sim.apply_cursor(
+                    Some(CursorSample {
+                        x: 260 + offset * 18,
+                        y: 136,
+                        active: true,
+                    }),
+                    1.0 / 60.0,
+                );
+            }
         }
         sim.step(1.0 / 60.0);
     }
@@ -108,6 +137,7 @@ fn run_cli(args: &[String]) -> Result<(), String> {
         "render" => {
             let mut scenario = Scenario::TwoWindows;
             let mut theme = Theme::Dark;
+            let mut preset = WeatherPreset::WinterStorm;
             let mut frames = 600usize;
             let mut out: Option<PathBuf> = None;
 
@@ -127,6 +157,14 @@ fn run_cli(args: &[String]) -> Result<(), String> {
                             .get(idx)
                             .ok_or_else(|| "--theme requires a value".to_string())?;
                         theme = Theme::parse(val)?;
+                    }
+                    "--preset" => {
+                        idx += 1;
+                        let val = args
+                            .get(idx)
+                            .ok_or_else(|| "--preset requires a value".to_string())?;
+                        preset = WeatherPreset::from_id(val)
+                            .ok_or_else(|| format!("unknown preset '{val}'"))?;
                     }
                     "--frames" => {
                         idx += 1;
@@ -156,7 +194,7 @@ fn run_cli(args: &[String]) -> Result<(), String> {
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("failed to create output directory: {e}"))?;
             }
-            let png_bytes = render_scenario_png(scenario, theme, frames)?;
+            let png_bytes = render_scenario_png(scenario, theme, preset, frames)?;
             fs::write(&out_path, &png_bytes)
                 .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
             println!("wrote {} ({} bytes)", out_path.display(), png_bytes.len());
@@ -177,6 +215,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{Scenario, Theme, render_scenario_png};
+    use wf_core::WeatherPreset;
 
     #[test]
     fn renders_all_scenarios_to_valid_png_with_snow_pixels() {
@@ -184,13 +223,16 @@ mod tests {
             Scenario::TwoWindows,
             Scenario::OverlapClose,
             Scenario::TaskbarBasic,
+            Scenario::FullShowcase,
         ] {
-            let dark_png = render_scenario_png(scenario, Theme::Dark, 120)
-                .expect("scenario render should succeed");
+            let dark_png =
+                render_scenario_png(scenario, Theme::Dark, WeatherPreset::WinterStorm, 120)
+                    .expect("scenario render should succeed");
             assert_eq!(&dark_png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
 
             let zero_frames =
-                render_scenario_png(scenario, Theme::Light, 0).expect("0-frame render should work");
+                render_scenario_png(scenario, Theme::Light, WeatherPreset::GentleSnow, 0)
+                    .expect("0-frame render should work");
             assert_ne!(dark_png, zero_frames);
         }
     }
