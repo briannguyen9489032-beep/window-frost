@@ -1,0 +1,1017 @@
+//! Pure-Rust deterministic snowfall, accumulation, and detachment simulation.
+
+pub mod occlusion;
+pub mod rng;
+
+use std::collections::{HashMap, HashSet};
+
+use wf_core::{DriftSegment, Flake, Frame, Rect, Scene, WindowId};
+
+pub use occlusion::{ExposedLedge, compute_exposed_ledges};
+use rng::SplitMix64;
+
+/// Tunable simulation parameters.
+#[derive(Debug, Clone)]
+pub struct SimConfig {
+    pub max_drift_height: u8,
+    pub flakes_per_megapixel: f32,
+    pub min_flakes: usize,
+    pub max_flakes: usize,
+    pub gravity_px_per_sec: f32,
+    pub detach_gravity_px_per_sec: f32,
+    pub detach_ttl_secs: f32,
+    pub auto_spawn: bool,
+}
+
+impl Default for SimConfig {
+    fn default() -> Self {
+        Self {
+            max_drift_height: 18,
+            flakes_per_megapixel: 75.0,
+            min_flakes: 60,
+            max_flakes: 400,
+            gravity_px_per_sec: 70.0,
+            detach_gravity_px_per_sec: 260.0,
+            detach_ttl_secs: 1.6,
+            auto_spawn: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct OwnerPile {
+    rect: Rect,
+    moving: bool,
+    cells: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+struct AmbientFlake {
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    sway_phase: f32,
+    sway_amp: f32,
+    radius: f32,
+    sprite: u8,
+    alpha: u8,
+}
+
+#[derive(Debug, Clone)]
+struct DetachedFlake {
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    radius: f32,
+    sprite: u8,
+    alpha: u8,
+    ttl: f32,
+    max_ttl: f32,
+}
+
+/// Deterministic desktop snowfall simulation engine.
+#[derive(Debug, Clone)]
+pub struct Simulation {
+    config: SimConfig,
+    rng: SplitMix64,
+    paused: bool,
+    sim_time: f32,
+    monitors: Vec<Rect>,
+    exposed_ledges: Vec<ExposedLedge>,
+    owners: HashMap<WindowId, OwnerPile>,
+    ambient: Vec<AmbientFlake>,
+    detached: Vec<DetachedFlake>,
+    frame_flakes: Vec<Flake>,
+    frame_drifts: Vec<DriftSegment>,
+}
+
+impl Simulation {
+    /// Creates a new simulation with default configuration and the given seed.
+    pub fn new(seed: u64) -> Self {
+        Self::with_config(seed, SimConfig::default())
+    }
+
+    /// Creates a new simulation with an explicit configuration.
+    pub fn with_config(seed: u64, config: SimConfig) -> Self {
+        Self {
+            config,
+            rng: SplitMix64::new(seed),
+            paused: false,
+            sim_time: 0.0,
+            monitors: Vec::new(),
+            exposed_ledges: Vec::new(),
+            owners: HashMap::new(),
+            ambient: Vec::new(),
+            detached: Vec::new(),
+            frame_flakes: Vec::new(),
+            frame_drifts: Vec::new(),
+        }
+    }
+
+    /// Pauses or resumes the simulation.
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+    }
+
+    /// Returns whether the simulation is currently paused.
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Returns the PRNG state for deterministic test assertions.
+    pub fn rng_state(&self) -> u64 {
+        self.rng.state()
+    }
+
+    /// Returns the latest computed exposed ledges.
+    pub fn exposed_ledges(&self) -> &[ExposedLedge] {
+        &self.exposed_ledges
+    }
+
+    /// Returns the total accumulated cell mass owned by `id`.
+    pub fn owner_drift_mass(&self, id: WindowId) -> u32 {
+        self.owners
+            .get(&id)
+            .map(|pile| pile.cells.iter().map(|&h| u32::from(h)).sum())
+            .unwrap_or(0)
+    }
+
+    /// Returns the number of currently falling detached snow particles.
+    pub fn detached_count(&self) -> usize {
+        self.detached.len()
+    }
+
+    /// Spawns a specific ambient flake (primarily for deterministic simulation tests).
+    pub fn spawn_ambient_flake(&mut self, flake: Flake, vx: f32, vy: f32) {
+        self.ambient.push(AmbientFlake {
+            x: flake.x,
+            y: flake.y,
+            vx,
+            vy,
+            sway_phase: 0.0,
+            sway_amp: 0.0,
+            radius: flake.radius,
+            sprite: flake.sprite,
+            alpha: flake.alpha,
+        });
+        self.rebuild_frame();
+    }
+
+    /// Reconciles the simulation against a new desktop scene snapshot.
+    pub fn apply_scene(&mut self, scene: Scene) {
+        let active_ids: HashSet<WindowId> = scene
+            .surfaces
+            .iter()
+            .filter(|s| s.can_settle && !s.rect.is_empty())
+            .map(|s| s.id)
+            .collect();
+
+        // Purge vanished, minimized, or cloaked window owners immediately.
+        self.owners.retain(|id, _| active_ids.contains(id));
+
+        for surface in &scene.surfaces {
+            if !surface.can_settle || surface.rect.is_empty() {
+                continue;
+            }
+            let width = surface.rect.width() as usize;
+            if let Some(owner) = self.owners.get_mut(&surface.id) {
+                if surface.rect != owner.rect {
+                    // Window moved or resized: detach existing accumulation once at its old coords
+                    // and suspend further settling until a matching stationary snapshot arrives.
+                    Self::detach_owner_pile(
+                        owner,
+                        &mut self.detached,
+                        &mut self.rng,
+                        self.config.detach_ttl_secs,
+                        self.paused,
+                    );
+                    owner.cells.clear();
+                    owner.cells.resize(width, 0);
+                    owner.rect = surface.rect;
+                    owner.moving = true;
+                } else {
+                    owner.moving = false;
+                }
+            } else {
+                self.owners.insert(
+                    surface.id,
+                    OwnerPile {
+                        rect: surface.rect,
+                        moving: false,
+                        cells: vec![0; width],
+                    },
+                );
+            }
+        }
+
+        self.exposed_ledges = compute_exposed_ledges(&scene);
+
+        // Immediately purge any accumulated cells that are now covered or off-monitor.
+        for (&id, owner) in &mut self.owners {
+            for (i, cell) in owner.cells.iter_mut().enumerate() {
+                if *cell == 0 {
+                    continue;
+                }
+                let x = owner.rect.left + i as i32;
+                let still_exposed = self
+                    .exposed_ledges
+                    .iter()
+                    .any(|ledge| ledge.owner == id && x >= ledge.x0 && x < ledge.x1);
+                if !still_exposed {
+                    *cell = 0;
+                }
+            }
+        }
+
+        self.monitors = scene.monitors;
+        if !self.paused && self.config.auto_spawn {
+            self.sync_ambient_population();
+        }
+        self.rebuild_frame();
+    }
+
+    /// Advances the simulation by `dt_secs`. Paused ticks do nothing and consume zero RNG.
+    pub fn step(&mut self, dt_secs: f32) {
+        if self.paused {
+            return;
+        }
+
+        let dt = dt_secs.clamp(0.0, 0.1);
+        if dt <= 0.0 {
+            return;
+        }
+        self.sim_time += dt;
+
+        if self.config.auto_spawn && self.ambient.len() < self.target_flake_count() {
+            self.sync_ambient_population();
+        }
+
+        self.step_detached(dt);
+        self.step_ambient(dt);
+        self.rebuild_frame();
+    }
+
+    /// Returns the latest frame view for rendering.
+    pub fn frame(&self) -> Frame<'_> {
+        Frame {
+            flakes: &self.frame_flakes,
+            drifts: &self.frame_drifts,
+        }
+    }
+
+    fn detach_owner_pile(
+        owner: &OwnerPile,
+        detached: &mut Vec<DetachedFlake>,
+        rng: &mut SplitMix64,
+        ttl: f32,
+        paused: bool,
+    ) {
+        let non_zero: usize = owner.cells.iter().filter(|&&h| h > 0).count();
+        if non_zero == 0 {
+            return;
+        }
+
+        let stride = (non_zero / 64).max(1);
+        let mut seen_non_zero = 0usize;
+        let old_y = owner.rect.top as f32;
+
+        for (i, &height) in owner.cells.iter().enumerate() {
+            if height == 0 {
+                continue;
+            }
+            if seen_non_zero.is_multiple_of(stride) {
+                let x = (owner.rect.left + i as i32) as f32;
+                let (vx, vy) = if paused {
+                    (0.0, 24.0)
+                } else {
+                    (rng.range_f32(-18.0, 18.0), rng.range_f32(10.0, 45.0))
+                };
+                detached.push(DetachedFlake {
+                    x,
+                    y: old_y,
+                    vx,
+                    vy,
+                    radius: (1.6 + f32::from(height) * 0.15).min(4.2),
+                    sprite: ((i as u8) & 3),
+                    alpha: 230,
+                    ttl,
+                    max_ttl: ttl.max(0.05),
+                });
+            }
+            seen_non_zero += 1;
+        }
+    }
+
+    fn step_detached(&mut self, dt: f32) {
+        let gravity = self.config.detach_gravity_px_per_sec;
+        let max_bottom = self.max_monitor_bottom();
+        self.detached.retain_mut(|flake| {
+            flake.vy += gravity * dt;
+            flake.x += flake.vx * dt;
+            flake.y += flake.vy * dt;
+            flake.ttl -= dt;
+            if flake.ttl <= 0.0 {
+                return false;
+            }
+            if let Some(bottom) = max_bottom
+                && flake.y > bottom as f32 + 16.0
+            {
+                return false;
+            }
+            let frac = (flake.ttl / flake.max_ttl).clamp(0.0, 1.0);
+            flake.alpha = (230.0 * frac).round() as u8;
+            true
+        });
+    }
+
+    fn step_ambient(&mut self, dt: f32) {
+        let auto_spawn = self.config.auto_spawn;
+        let max_height = self.config.max_drift_height;
+        let max_bottom = self.max_monitor_bottom();
+        let mut hits: Vec<(WindowId, usize, i32, i32)> = Vec::new();
+        let mut respawns: Vec<usize> = Vec::new();
+        let mut removals: Vec<usize> = Vec::new();
+
+        for (idx, flake) in self.ambient.iter_mut().enumerate() {
+            let prev_x = flake.x;
+            let prev_y = flake.y;
+            let wind = if flake.sway_amp > 0.0 {
+                (self.sim_time * 1.4 + flake.sway_phase).sin() * flake.sway_amp
+            } else {
+                0.0
+            };
+            let next_x = prev_x + (flake.vx + wind) * dt;
+            let next_y = prev_y + flake.vy * dt;
+
+            let mut best_hit: Option<(f32, usize, usize, f32)> = None;
+            if next_y > prev_y {
+                let dy = next_y - prev_y;
+                for (ledge_idx, ledge) in self.exposed_ledges.iter().enumerate() {
+                    if self
+                        .owners
+                        .get(&ledge.owner)
+                        .is_some_and(|owner| owner.moving)
+                    {
+                        continue;
+                    }
+                    let ledge_y = ledge.y as f32;
+                    if prev_y <= ledge_y && next_y >= ledge_y {
+                        let t = ((ledge_y - prev_y) / dy).clamp(0.0, 1.0);
+                        let cross_x = prev_x + t * (next_x - prev_x);
+                        if cross_x >= ledge.x0 as f32 && cross_x < ledge.x1 as f32 {
+                            let replace = match best_hit {
+                                None => true,
+                                Some((best_t, best_z, _, _)) => {
+                                    t < best_t || (t == best_t && ledge.z_index < best_z)
+                                }
+                            };
+                            if replace {
+                                best_hit = Some((t, ledge.z_index, ledge_idx, cross_x));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some((_, _, ledge_idx, cross_x)) = best_hit {
+                let ledge = self.exposed_ledges[ledge_idx];
+                let hit_x = (cross_x.floor() as i32).clamp(ledge.x0, ledge.x1 - 1);
+                hits.push((ledge.owner, ledge_idx, hit_x, ledge.x0));
+                if auto_spawn {
+                    respawns.push(idx);
+                } else {
+                    removals.push(idx);
+                }
+                continue;
+            }
+
+            flake.x = next_x;
+            flake.y = next_y;
+
+            if let Some(bottom) = max_bottom
+                && flake.y > bottom as f32 + 12.0
+            {
+                if auto_spawn {
+                    respawns.push(idx);
+                } else {
+                    removals.push(idx);
+                }
+            }
+        }
+
+        for (owner_id, ledge_idx, hit_x, _) in hits {
+            let ledge = self.exposed_ledges[ledge_idx];
+            if let Some(owner) = self.owners.get_mut(&owner_id) {
+                deposit_cell(owner, hit_x, 2, max_height);
+                if hit_x > ledge.x0 {
+                    deposit_cell(owner, hit_x - 1, 1, max_height);
+                }
+                if hit_x + 1 < ledge.x1 {
+                    deposit_cell(owner, hit_x + 1, 1, max_height);
+                }
+            }
+        }
+
+        for idx in respawns {
+            if let Some(new_flake) = self.spawn_random_flake(false) {
+                self.ambient[idx] = new_flake;
+            }
+        }
+
+        for idx in removals.into_iter().rev() {
+            self.ambient.swap_remove(idx);
+        }
+    }
+
+    fn max_monitor_bottom(&self) -> Option<i32> {
+        self.monitors
+            .iter()
+            .filter(|m| !m.is_empty())
+            .map(|m| m.bottom)
+            .max()
+    }
+
+    fn sync_ambient_population(&mut self) {
+        let target = self.target_flake_count();
+        if self.ambient.len() > target {
+            self.ambient.truncate(target);
+            return;
+        }
+        while self.ambient.len() < target {
+            if let Some(flake) = self.spawn_random_flake(true) {
+                self.ambient.push(flake);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn target_flake_count(&self) -> usize {
+        let total_area: u64 = self
+            .monitors
+            .iter()
+            .filter(|m| !m.is_empty())
+            .map(|m| (m.width() as u64) * (m.height() as u64))
+            .sum();
+        if total_area == 0 {
+            return 0;
+        }
+        let raw = ((total_area as f64 / 1_000_000.0) * f64::from(self.config.flakes_per_megapixel))
+            .round() as usize;
+        raw.clamp(self.config.min_flakes, self.config.max_flakes)
+    }
+
+    fn spawn_random_flake(&mut self, random_y: bool) -> Option<AmbientFlake> {
+        let non_empty: Vec<Rect> = self
+            .monitors
+            .iter()
+            .copied()
+            .filter(|m| !m.is_empty())
+            .collect();
+        if non_empty.is_empty() {
+            return None;
+        }
+        let m_idx = self.rng.range_usize(non_empty.len());
+        let monitor = non_empty[m_idx];
+        let x = self
+            .rng
+            .range_f32(monitor.left as f32, monitor.right as f32);
+        let y = if random_y {
+            self.rng
+                .range_f32(monitor.top as f32, monitor.bottom as f32)
+        } else {
+            monitor.top as f32 - self.rng.range_f32(2.0, 24.0)
+        };
+        let scale = self.rng.range_f32(0.65, 1.35);
+        let vy = self.config.gravity_px_per_sec * scale;
+        let vx = self.rng.range_f32(-12.0, 12.0);
+        let sway_phase = self.rng.range_f32(0.0, std::f32::consts::TAU);
+        let sway_amp = self.rng.range_f32(6.0, 18.0);
+        let radius = self.rng.range_f32(1.8, 4.4);
+        let sprite = (self.rng.next_u64() & 3) as u8;
+        let alpha = self.rng.range_f32(150.0, 245.0).round() as u8;
+
+        Some(AmbientFlake {
+            x,
+            y,
+            vx,
+            vy,
+            sway_phase,
+            sway_amp,
+            radius,
+            sprite,
+            alpha,
+        })
+    }
+
+    fn rebuild_frame(&mut self) {
+        self.frame_flakes.clear();
+        self.frame_flakes
+            .reserve(self.ambient.len() + self.detached.len());
+
+        for flake in &self.ambient {
+            self.frame_flakes.push(Flake {
+                x: flake.x,
+                y: flake.y,
+                radius: flake.radius,
+                sprite: flake.sprite,
+                alpha: flake.alpha,
+            });
+        }
+        for flake in &self.detached {
+            self.frame_flakes.push(Flake {
+                x: flake.x,
+                y: flake.y,
+                radius: flake.radius,
+                sprite: flake.sprite,
+                alpha: flake.alpha,
+            });
+        }
+
+        self.frame_drifts.clear();
+        let mut owner_ids: Vec<WindowId> = self.owners.keys().copied().collect();
+        owner_ids.sort_unstable();
+
+        for owner_id in owner_ids {
+            let owner = &self.owners[&owner_id];
+            if owner.cells.is_empty() {
+                continue;
+            }
+            let y = owner.rect.top;
+            let left = owner.rect.left;
+            let mut run_start: Option<usize> = None;
+            let mut run_height: u8 = 0;
+
+            for (i, &height) in owner.cells.iter().enumerate() {
+                match (run_start, height) {
+                    (None, 0) => {}
+                    (None, h) => {
+                        run_start = Some(i);
+                        run_height = h;
+                    }
+                    (Some(start), h) if h == run_height => {
+                        let _ = start;
+                    }
+                    (Some(start), h) => {
+                        self.frame_drifts.push(DriftSegment {
+                            owner: owner_id,
+                            x0: left + start as i32,
+                            x1: left + i as i32,
+                            y,
+                            height: run_height,
+                        });
+                        if h > 0 {
+                            run_start = Some(i);
+                            run_height = h;
+                        } else {
+                            run_start = None;
+                            run_height = 0;
+                        }
+                    }
+                }
+            }
+
+            if let Some(start) = run_start {
+                self.frame_drifts.push(DriftSegment {
+                    owner: owner_id,
+                    x0: left + start as i32,
+                    x1: left + owner.cells.len() as i32,
+                    y,
+                    height: run_height,
+                });
+            }
+        }
+    }
+}
+
+fn deposit_cell(owner: &mut OwnerPile, x: i32, amount: u8, max_height: u8) {
+    if x < owner.rect.left || x >= owner.rect.right {
+        return;
+    }
+    let idx = (x - owner.rect.left) as usize;
+    if let Some(cell) = owner.cells.get_mut(idx) {
+        *cell = cell.saturating_add(amount).min(max_height);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wf_core::WindowSurface;
+
+    fn static_sim_config() -> SimConfig {
+        SimConfig {
+            auto_spawn: false,
+            ..SimConfig::default()
+        }
+    }
+
+    fn monitor_1080p() -> Rect {
+        Rect::new(0, 0, 1920, 1080)
+    }
+
+    #[test]
+    fn occlusion_partial_cover() {
+        let front = WindowSurface {
+            id: WindowId(1),
+            rect: Rect::new(30, 10, 70, 80),
+            can_settle: true,
+        };
+        let back = WindowSurface {
+            id: WindowId(2),
+            rect: Rect::new(0, 40, 100, 200),
+            can_settle: true,
+        };
+        let scene = Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![front, back],
+        };
+        let ledges = compute_exposed_ledges(&scene);
+        assert_eq!(
+            ledges,
+            vec![
+                ExposedLedge {
+                    owner: WindowId(1),
+                    z_index: 0,
+                    x0: 30,
+                    x1: 70,
+                    y: 10,
+                },
+                ExposedLedge {
+                    owner: WindowId(2),
+                    z_index: 1,
+                    x0: 0,
+                    x1: 30,
+                    y: 40,
+                },
+                ExposedLedge {
+                    owner: WindowId(2),
+                    z_index: 1,
+                    x0: 70,
+                    x1: 100,
+                    y: 40,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn occlusion_full_cover_and_swapped_order() {
+        let cover = WindowSurface {
+            id: WindowId(1),
+            rect: Rect::new(0, 10, 100, 100),
+            can_settle: true,
+        };
+        let back = WindowSurface {
+            id: WindowId(2),
+            rect: Rect::new(10, 40, 90, 90),
+            can_settle: true,
+        };
+
+        let covered_scene = Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![cover, back],
+        };
+        let ledges = compute_exposed_ledges(&covered_scene);
+        assert_eq!(
+            ledges,
+            vec![ExposedLedge {
+                owner: WindowId(1),
+                z_index: 0,
+                x0: 0,
+                x1: 100,
+                y: 10,
+            }]
+        );
+
+        let swapped_scene = Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![back, cover],
+        };
+        let swapped_ledges = compute_exposed_ledges(&swapped_scene);
+        assert_eq!(
+            swapped_ledges,
+            vec![
+                ExposedLedge {
+                    owner: WindowId(2),
+                    z_index: 0,
+                    x0: 10,
+                    x1: 90,
+                    y: 40,
+                },
+                ExposedLedge {
+                    owner: WindowId(1),
+                    z_index: 1,
+                    x0: 0,
+                    x1: 100,
+                    y: 10,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn occlusion_occluder_only_blocks_without_settling() {
+        let occluder = WindowSurface {
+            id: WindowId(10),
+            rect: Rect::new(20, 0, 60, 100),
+            can_settle: false,
+        };
+        let target = WindowSurface {
+            id: WindowId(11),
+            rect: Rect::new(0, 40, 100, 200),
+            can_settle: true,
+        };
+        let scene = Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![occluder, target],
+        };
+        let ledges = compute_exposed_ledges(&scene);
+        assert_eq!(
+            ledges,
+            vec![
+                ExposedLedge {
+                    owner: WindowId(11),
+                    z_index: 1,
+                    x0: 0,
+                    x1: 20,
+                    y: 40,
+                },
+                ExposedLedge {
+                    owner: WindowId(11),
+                    z_index: 1,
+                    x0: 60,
+                    x1: 100,
+                    y: 40,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn occlusion_monitor_gap_and_negative_x() {
+        let left = Rect::new(-1920, 0, 0, 1080);
+        let right = Rect::new(200, 0, 2120, 1080);
+        let wide = WindowSurface {
+            id: WindowId(5),
+            rect: Rect::new(-100, 50, 300, 400),
+            can_settle: true,
+        };
+        let scene = Scene {
+            monitors: vec![left, right],
+            surfaces: vec![wide],
+        };
+        let ledges = compute_exposed_ledges(&scene);
+        assert_eq!(
+            ledges,
+            vec![
+                ExposedLedge {
+                    owner: WindowId(5),
+                    z_index: 0,
+                    x0: -100,
+                    x1: 0,
+                    y: 50,
+                },
+                ExposedLedge {
+                    owner: WindowId(5),
+                    z_index: 0,
+                    x0: 200,
+                    x1: 300,
+                    y: 50,
+                },
+            ]
+        );
+    }
+
+    fn test_flake(x: f32, y: f32) -> Flake {
+        Flake {
+            x,
+            y,
+            radius: 2.5,
+            sprite: 0,
+            alpha: 255,
+        }
+    }
+
+    #[test]
+    fn swept_flake_hits_once_right_endpoint_misses_and_frontmost_tiebreak() {
+        let mut sim = Simulation::with_config(42, static_sim_config());
+        let front = WindowSurface {
+            id: WindowId(1),
+            rect: Rect::new(10, 100, 60, 200),
+            can_settle: true,
+        };
+        let back = WindowSurface {
+            id: WindowId(2),
+            rect: Rect::new(50, 100, 120, 200),
+            can_settle: true,
+        };
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![front, back],
+        });
+
+        // Flake sweeps directly across y=100 at x=55 (covered by front [10,60) at same y).
+        sim.spawn_ambient_flake(test_flake(55.0, 95.0), 0.0, 120.0);
+        sim.step(0.1);
+        assert!(sim.owner_drift_mass(WindowId(1)) > 0);
+        assert_eq!(sim.owner_drift_mass(WindowId(2)), 0);
+
+        let mass_after_hit = sim.owner_drift_mass(WindowId(1));
+        sim.step(0.1);
+        assert_eq!(sim.owner_drift_mass(WindowId(1)), mass_after_hit);
+
+        // Flake at exact right endpoint x=120 must miss back [60, 120).
+        sim.spawn_ambient_flake(test_flake(120.0, 95.0), 0.0, 120.0);
+        sim.step(0.1);
+        assert_eq!(sim.owner_drift_mass(WindowId(2)), 0);
+    }
+
+    #[test]
+    fn move_and_resize_detach_once_at_old_coords_suspend_until_equal_and_age_out() {
+        let mut sim = Simulation::with_config(7, static_sim_config());
+        let win_id = WindowId(100);
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface {
+                id: win_id,
+                rect: Rect::new(100, 100, 200, 300),
+                can_settle: true,
+            }],
+        });
+
+        sim.spawn_ambient_flake(test_flake(150.0, 95.0), 0.0, 120.0);
+        sim.step(0.1);
+        assert!(sim.owner_drift_mass(win_id) > 0);
+
+        // Move window -> detaches once at old coords (y=100) and suspends settling.
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface {
+                id: win_id,
+                rect: Rect::new(140, 120, 240, 320),
+                can_settle: true,
+            }],
+        });
+        assert_eq!(sim.owner_drift_mass(win_id), 0);
+        assert!(sim.detached_count() > 0);
+        assert!(
+            sim.frame()
+                .flakes
+                .iter()
+                .all(|f| (f.y - 100.0).abs() < 0.01 && f.x >= 149.0 && f.x <= 151.0)
+        );
+
+        // Flake cannot settle while window is marked moving.
+        sim.spawn_ambient_flake(test_flake(190.0, 115.0), 0.0, 120.0);
+        sim.step(0.1);
+        assert_eq!(sim.owner_drift_mass(win_id), 0);
+
+        // Another resize while moving does not duplicate detached snow.
+        let detached_before_resize = sim.detached_count();
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface {
+                id: win_id,
+                rect: Rect::new(140, 120, 260, 340),
+                can_settle: true,
+            }],
+        });
+        assert_eq!(sim.detached_count(), detached_before_resize);
+
+        // Age out detached flakes.
+        for _ in 0..25 {
+            sim.step(0.1);
+        }
+        assert_eq!(sim.detached_count(), 0);
+
+        // Next equal snapshot re-enables settling.
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface {
+                id: win_id,
+                rect: Rect::new(140, 120, 260, 340),
+                can_settle: true,
+            }],
+        });
+        sim.spawn_ambient_flake(test_flake(190.0, 115.0), 0.0, 120.0);
+        sim.step(0.1);
+        assert!(sim.owner_drift_mass(win_id) > 0);
+    }
+
+    #[test]
+    fn vanished_owner_purges_and_fresh_id_starts_empty() {
+        let mut sim = Simulation::with_config(9, static_sim_config());
+        let rect = Rect::new(200, 150, 320, 400);
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface {
+                id: WindowId(1),
+                rect,
+                can_settle: true,
+            }],
+        });
+        sim.spawn_ambient_flake(test_flake(250.0, 145.0), 0.0, 120.0);
+        sim.step(0.1);
+        assert!(sim.owner_drift_mass(WindowId(1)) > 0);
+
+        // Window disappears (closed/minimized/cloaked).
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![],
+        });
+        assert_eq!(sim.owner_drift_mass(WindowId(1)), 0);
+        assert!(sim.frame().drifts.is_empty());
+
+        // New WindowId at exact same coordinates starts empty.
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface {
+                id: WindowId(2),
+                rect,
+                can_settle: true,
+            }],
+        });
+        assert_eq!(sim.owner_drift_mass(WindowId(2)), 0);
+    }
+
+    #[test]
+    fn newly_covered_cells_are_purged() {
+        let mut sim = Simulation::with_config(11, static_sim_config());
+        let back = WindowSurface {
+            id: WindowId(1),
+            rect: Rect::new(100, 200, 300, 400),
+            can_settle: true,
+        };
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![back],
+        });
+        sim.spawn_ambient_flake(test_flake(150.0, 195.0), 0.0, 120.0);
+        sim.spawn_ambient_flake(test_flake(250.0, 195.0), 0.0, 120.0);
+        sim.step(0.1);
+        assert!(sim.frame().drifts.iter().any(|d| d.x0 < 200));
+        assert!(sim.frame().drifts.iter().any(|d| d.x0 >= 249));
+
+        // Cover left half [100, 200) with a front window.
+        let front = WindowSurface {
+            id: WindowId(2),
+            rect: Rect::new(100, 100, 200, 300),
+            can_settle: false,
+        };
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![front, back],
+        });
+        assert!(!sim.frame().drifts.is_empty());
+        assert!(sim.frame().drifts.iter().all(|d| d.x0 >= 249));
+    }
+
+    #[test]
+    fn paused_ticks_consume_zero_rng_and_resume_reconciles_snapshot() {
+        let mut sim = Simulation::with_config(
+            1234,
+            SimConfig {
+                min_flakes: 20,
+                max_flakes: 40,
+                ..SimConfig::default()
+            },
+        );
+        let win = WindowSurface {
+            id: WindowId(77),
+            rect: Rect::new(100, 150, 300, 350),
+            can_settle: true,
+        };
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![win],
+        });
+        sim.spawn_ambient_flake(test_flake(200.0, 145.0), 0.0, 120.0);
+        sim.step(0.1);
+        assert!(sim.owner_drift_mass(WindowId(77)) > 0);
+
+        sim.set_paused(true);
+        let rng_before = sim.rng_state();
+        let flakes_before: Vec<Flake> = sim.frame().flakes.to_vec();
+
+        for _ in 0..10 {
+            sim.step(1.0 / 60.0);
+        }
+        assert_eq!(sim.rng_state(), rng_before);
+        assert_eq!(sim.frame().flakes, flakes_before.as_slice());
+
+        // Reconcile fresh snapshot without old window while paused, then resume.
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![],
+        });
+        assert_eq!(sim.rng_state(), rng_before);
+        assert!(sim.frame().drifts.is_empty());
+
+        sim.set_paused(false);
+        sim.step(1.0 / 60.0);
+        assert!(sim.frame().drifts.is_empty());
+    }
+}

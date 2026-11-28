@@ -1,0 +1,11 @@
+[package]
+name = "wf-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wf-core = { path = "../wf-core" }
+
+[lints]
+workspace = true
