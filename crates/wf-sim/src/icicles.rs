@@ -386,12 +386,27 @@ impl IcicleEngine {
 
     /// Reconciles icicle hosts and attached slots against a new desktop `scene`,
     /// preserving and translating icicles on windows in `gentle_dragged` when their
-    /// dimensions are unchanged and displacement is within `28` pixels per axis.
+    /// dimensions are unchanged.
     pub fn apply_scene_with_gentle_drags(
         &mut self,
         scene: &Scene,
         paused: bool,
         gentle_dragged: &[WindowId],
+    ) {
+        self.apply_scene_with_motion(scene, paused, gentle_dragged, &[], &[]);
+    }
+
+    /// Reconciles icicle hosts and attached slots against a new desktop `scene`, carrying
+    /// icicles on `gentle_dragged` windows regardless of polling displacement, partially
+    /// snapping shaken windows (`(id, shake_impulse, vx, vy)`) with velocity-inherited
+    /// multi-shard shatter, and inheriting velocity on closed host windows.
+    pub fn apply_scene_with_motion(
+        &mut self,
+        scene: &Scene,
+        paused: bool,
+        gentle_dragged: &[WindowId],
+        shaken: &[(WindowId, f32, f32, f32)],
+        closed_velocities: &[(WindowId, f32, f32)],
     ) {
         self.paused = paused;
         self.exposed_edges = compute_exposed_bottom_edges(scene, DEFAULT_MAX_ICICLE_LENGTH);
@@ -408,7 +423,7 @@ impl IcicleEngine {
             }
         }
 
-        // Purge closed/vanished/non-settling hosts and snap their icicles.
+        // Purge closed/vanished/non-settling hosts and shatter their icicles with inherited motion.
         let mut closed_ids: Vec<WindowId> = self
             .hosts
             .keys()
@@ -418,7 +433,11 @@ impl IcicleEngine {
         closed_ids.sort_unstable();
         for id in closed_ids {
             self.hosts.remove(&id);
-            self.snap_slots_where(|slot| slot.owner == id, paused);
+            let (vx, vy) = closed_velocities
+                .iter()
+                .find(|&&(cid, _, _)| cid == id)
+                .map_or((0.0, 0.0), |&(_, vx, vy)| (vx, vy));
+            self.shatter_slots_where(|slot| slot.owner == id, paused, vx, vy, true);
         }
 
         // Reconcile existing and newly opened windows in deterministic scene order.
@@ -430,11 +449,7 @@ impl IcicleEngine {
                     let same_size = new_rect.width() == host.rect.width()
                         && new_rect.height() == host.rect.height();
 
-                    if gentle_dragged.contains(&id)
-                        && same_size
-                        && step_dx.abs() <= 28
-                        && step_dy.abs() <= 28
-                    {
+                    if gentle_dragged.contains(&id) && same_size {
                         host.rect = new_rect;
                         host.anchor_left = new_rect.left;
                         host.anchor_top = new_rect.top;
@@ -448,6 +463,45 @@ impl IcicleEngine {
                                 slot.x += fdx;
                                 slot.root_y += idy;
                             }
+                        }
+                    } else if same_size
+                        && let Some(&(_, shake_impulse, vx, vy)) =
+                            shaken.iter().find(|&&(sid, _, _, _)| sid == id)
+                    {
+                        host.rect = new_rect;
+                        host.anchor_left = new_rect.left;
+                        host.anchor_top = new_rect.top;
+                        host.anchor_bottom = new_rect.bottom;
+                        host.moving = false;
+                        host.settle_cooldown = 0.0;
+                        let fdx = step_dx as f32;
+                        let idy = step_dy as i32;
+                        let snap_prob = (0.28 + shake_impulse.clamp(0.0, 1.5) * 0.22).min(0.60);
+                        let mut idx = 0usize;
+                        while idx < self.slots.len() {
+                            if self.slots[idx].owner == id {
+                                self.slots[idx].x += fdx;
+                                self.slots[idx].root_y += idy;
+                                let h = (self.slots[idx].x.to_bits()
+                                    ^ (self.slots[idx].root_y as u32)
+                                    ^ shake_impulse.to_bits())
+                                .wrapping_mul(0x9E37_79B1);
+                                let unit = ((h & 0xFFFF) as f32) / 65535.0;
+                                if unit < snap_prob {
+                                    let slot = self.slots.swap_remove(idx);
+                                    if !paused {
+                                        Self::push_shard_with_velocity(
+                                            &mut self.shards,
+                                            &slot,
+                                            vx,
+                                            vy,
+                                            true,
+                                        );
+                                    }
+                                    continue;
+                                }
+                            }
+                            idx += 1;
                         }
                     } else {
                         let dx = (i64::from(new_rect.left) - i64::from(host.anchor_left)).abs();
@@ -626,8 +680,21 @@ impl IcicleEngine {
         }
     }
 
-    fn snap_slots_where<F>(&mut self, mut predicate: F, paused: bool)
+    fn snap_slots_where<F>(&mut self, predicate: F, paused: bool)
     where
+        F: FnMut(&IcicleSlot) -> bool,
+    {
+        self.shatter_slots_where(predicate, paused, 0.0, 0.0, false);
+    }
+
+    fn shatter_slots_where<F>(
+        &mut self,
+        mut predicate: F,
+        paused: bool,
+        vx_inherit: f32,
+        vy_inherit: f32,
+        split_long: bool,
+    ) where
         F: FnMut(&IcicleSlot) -> bool,
     {
         let mut idx = 0usize;
@@ -635,7 +702,13 @@ impl IcicleEngine {
             if predicate(&self.slots[idx]) {
                 let slot = self.slots.swap_remove(idx);
                 if !paused {
-                    Self::push_shard(&mut self.shards, &slot);
+                    Self::push_shard_with_velocity(
+                        &mut self.shards,
+                        &slot,
+                        vx_inherit,
+                        vy_inherit,
+                        split_long,
+                    );
                 }
             } else {
                 idx += 1;
@@ -644,6 +717,16 @@ impl IcicleEngine {
     }
 
     fn push_shard(shards: &mut Vec<ActiveShard>, slot: &IcicleSlot) {
+        Self::push_shard_with_velocity(shards, slot, 0.0, 0.0, false);
+    }
+
+    fn push_shard_with_velocity(
+        shards: &mut Vec<ActiveShard>,
+        slot: &IcicleSlot,
+        vx_inherit: f32,
+        vy_inherit: f32,
+        split_long: bool,
+    ) {
         if shards.len() >= MAX_SHARDS || slot.length < 1.0 {
             return;
         }
@@ -651,12 +734,56 @@ impl IcicleEngine {
         let hash = (slot.x.to_bits() ^ (slot.root_y as u32)).wrapping_mul(0x9E37_79B1);
         let signed_unit = (((hash & 0xFFFF) as f32) / 32767.5) - 1.0;
         let unit_b = (((hash >> 16) & 0xFFFF) as f32) / 65535.0;
+        let base_vx = if vx_inherit.is_finite() {
+            vx_inherit.clamp(-500.0, 500.0) * 0.45
+        } else {
+            0.0
+        };
+        let base_vy = if vy_inherit.is_finite() {
+            vy_inherit.clamp(-250.0, 350.0) * 0.30
+        } else {
+            0.0
+        };
+
+        if split_long && slot.length >= 16.0 && shards.len() + 2 <= MAX_SHARDS {
+            let upper_len = (slot.length * (0.42 + 0.14 * unit_b)).clamp(5.0, slot.length - 4.0);
+            let lower_len = (slot.length - upper_len).clamp(4.0, slot.length);
+            shards.push(ActiveShard {
+                x: slot.x + signed_unit * 1.5,
+                y: slot.root_y as f32 + upper_len * 0.35,
+                vx: base_vx + signed_unit * 34.0,
+                vy: (base_vy + 16.0 + unit_b * 28.0).max(6.0),
+                length: upper_len,
+                width: slot.root_width.max(1.8),
+                angle_rad: signed_unit * 0.18,
+                angular_vel: signed_unit * 3.2,
+                ttl: SHARD_TTL_SECS,
+                max_ttl: SHARD_TTL_SECS,
+                initial_alpha: slot.alpha.max(185),
+                alpha: slot.alpha.max(185),
+            });
+            shards.push(ActiveShard {
+                x: slot.x - signed_unit * 1.5,
+                y: slot.root_y as f32 + upper_len + lower_len * 0.3,
+                vx: base_vx - signed_unit * 42.0,
+                vy: (base_vy + 32.0 + (1.0 - unit_b) * 44.0).max(12.0),
+                length: lower_len,
+                width: (slot.root_width * 0.65).max(1.3),
+                angle_rad: -signed_unit * 0.28,
+                angular_vel: -signed_unit * 4.6,
+                ttl: SHARD_TTL_SECS * 0.92,
+                max_ttl: SHARD_TTL_SECS * 0.92,
+                initial_alpha: slot.alpha.max(180),
+                alpha: slot.alpha.max(180),
+            });
+            return;
+        }
 
         shards.push(ActiveShard {
             x: slot.x,
             y: slot.root_y as f32,
-            vx: signed_unit * 22.0,
-            vy: 18.0 + unit_b * 36.0,
+            vx: base_vx + signed_unit * 22.0,
+            vy: (base_vy + 18.0 + unit_b * 36.0).max(6.0),
             length: slot.length.max(3.0),
             width: slot.root_width,
             angle_rad: signed_unit * 0.14,

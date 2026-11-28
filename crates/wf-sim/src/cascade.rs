@@ -375,13 +375,18 @@ impl CascadeEngine {
             return 0;
         }
 
-        let shed_ratio = (1.0 - (-1.35 * shake_impulse.max(0.0)).exp()).clamp(0.0, 1.0);
+        let shed_ratio = (0.38 * shake_impulse.max(0.0)).min(0.42);
         let target_shed_mass = (total_mass as f32 * shed_ratio).round() as u32;
         if target_shed_mass == 0 {
             return 0;
         }
 
-        let min_chunk_width = (cells.len() / remaining_cap).max(4);
+        let min_chunk_width = if target_shed_mass <= 40 {
+            1
+        } else {
+            (cells.len() / remaining_cap).max(6)
+        };
+        let max_shake_clumps = remaining_cap.min(20);
         let mut chunks: Vec<(usize, usize)> = Vec::new();
         let mut i = 0usize;
         while i < cells.len() {
@@ -390,11 +395,21 @@ impl CascadeEngine {
                 continue;
             }
             let start = i;
+            let desired_width = if target_shed_mass <= 40 {
+                2 + rng.range_usize(3)
+            } else {
+                min_chunk_width.max(6 + rng.range_usize(14))
+            };
+            let desired_mass = if target_shed_mass <= 40 {
+                target_shed_mass.max(TARGET_CLUMP_MASS)
+            } else {
+                TARGET_CLUMP_MASS * (1 + rng.range_usize(4) as u32)
+            };
             let mut chunk_mass = 0u32;
             while i < cells.len()
                 && cells[i] > 0
-                && (i - start) < min_chunk_width
-                && chunk_mass < TARGET_CLUMP_MASS * 2
+                && (i - start) < desired_width
+                && chunk_mass < desired_mass
             {
                 chunk_mass += u32::from(cells[i]);
                 i += 1;
@@ -423,7 +438,10 @@ impl CascadeEngine {
         let mut spawned = 0usize;
 
         for (start, end) in chunks {
-            if shed_mass >= target_shed_mass || self.clumps.len() >= MAX_CLUMPS {
+            if shed_mass >= target_shed_mass
+                || spawned >= max_shake_clumps
+                || self.clumps.len() >= MAX_CLUMPS
+            {
                 break;
             }
             let mut chunk_mass = 0u32;
@@ -441,17 +459,10 @@ impl CascadeEngine {
             }
 
             let center_x = left_x as f32 + (weighted_x / chunk_mass as f32) + 0.5;
-            let clump_vx = safe_vx * 0.45 + rng.range_f32(-45.0, 45.0);
-            let clump_vy = safe_vy * 0.25 + rng.range_f32(15.0, 55.0);
-            // Spawn slightly below top_y so clumps shed from a live window clear its own ledge.
-            self.push_clump(
-                center_x,
-                top_y as f32 + 1.0,
-                chunk_mass,
-                clump_vx,
-                clump_vy,
-                rng,
-            );
+            let clump_vx = safe_vx * 0.55 + rng.range_f32(-75.0, 75.0);
+            let clump_vy = safe_vy * 0.25 + rng.range_f32(6.0, 88.0);
+            let spawn_y = top_y as f32 + rng.range_f32(-2.0, 4.0);
+            self.push_clump(center_x, spawn_y, chunk_mass, clump_vx, clump_vy, rng);
             shed_mass += chunk_mass;
             spawned += 1;
         }
@@ -538,13 +549,15 @@ impl CascadeEngine {
         if self.clumps.len() >= MAX_CLUMPS || mass == 0 {
             return;
         }
+        const CLUMP_SPRITES: [u8; 4] = [0, 2, 5, 6];
         let clamped_mass = mass.min(u32::from(u8::MAX)) as u8;
-        let base_radius = (1.8 + (f32::from(clamped_mass)).sqrt() * 1.15).clamp(1.8, 8.5);
-        let radius = (base_radius * rng.range_f32(0.9, 1.12)).clamp(1.6, 9.5);
+        let base_radius = (2.0 + (f32::from(clamped_mass)).sqrt() * 0.92).clamp(2.0, 7.6);
+        let radius = (base_radius * rng.range_f32(0.85, 1.18)).clamp(1.8, 8.4);
         let angle_rad = rng.range_f32(0.0, std::f32::consts::TAU);
-        let spin_rate = rng.range_f32(-4.5, 4.5);
+        let spin_rate = rng.range_f32(-5.5, 5.5);
+        let stretch = rng.range_f32(0.88, 1.45);
         let alpha = (205.0 + rng.range_f32(0.0, 45.0)).round() as u8;
-        let sprite = (rng.next_u64() & 3) as u8;
+        let sprite = CLUMP_SPRITES[rng.range_usize(CLUMP_SPRITES.len())];
 
         self.clumps.push(ActiveClump {
             x,
@@ -554,7 +567,7 @@ impl CascadeEngine {
             radius,
             angle_rad,
             spin_rate,
-            stretch: 1.0,
+            stretch,
             alpha,
             sprite,
             mass: clamped_mass,

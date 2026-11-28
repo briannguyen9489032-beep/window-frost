@@ -105,12 +105,20 @@ pub fn draw_cascade_clump(clump: &CascadeClump, target: &mut BgraTarget<'_>) {
                 continue;
             }
 
+            let theta = ny.atan2(nx);
+            let lobe_phase = f64::from(clump.sprite) * 1.35 + f64::from(clump.angle_rad) * 0.5;
+            let lobe_wave =
+                0.70 * (3.0 * theta + lobe_phase).cos() + 0.30 * (5.0 * theta - lobe_phase).sin();
+            let lobe_mask = (0.80 + 0.20 * lobe_wave).clamp(0.55, 1.0);
+
+            let radial_lobe = 1.0 - (1.0 - lobe_mask) * d2.sqrt().clamp(0.0, 1.0);
             let sprite_a = sample_sprite_bilinear(sprite, u as f32, v as f32);
             let sprite_f = f64::from(sprite_a) / 255.0;
             let radial_puff = (1.0 - d2).powf(1.35);
-            let edge_feather = 1.0 - d2 * d2;
+            let edge_feather = (1.0 - d2 * d2).clamp(0.0, 1.0);
             let mask_f =
-                ((sprite_f * 0.65 + radial_puff * 0.55).min(1.0) * edge_feather).clamp(0.0, 1.0);
+                ((sprite_f * 0.65 + radial_puff * 0.55).min(1.0) * edge_feather * radial_lobe)
+                    .clamp(0.0, 1.0);
 
             let src_a = (mask_f * clump_alpha).round().clamp(0.0, 255.0) as u8;
             if src_a == 0 {

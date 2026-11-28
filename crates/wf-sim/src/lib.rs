@@ -27,7 +27,7 @@ use rng::SplitMix64;
 use toys::{TaskbarSurfaceSpan, ToySprayParticle, ToysEngine};
 use wind::{WindField, pick_depth_layer, profile_for_layer};
 
-const MAX_GENTLE_SHED_COLS: usize = 8;
+const MAX_GENTLE_SHED_COLS: usize = 5;
 
 /// Tunable simulation parameters.
 #[derive(Debug, Clone)]
@@ -136,6 +136,8 @@ pub struct Simulation {
     scratch_brush_spray: Vec<BrushedParticle>,
     scratch_toy_spray: Vec<ToySprayParticle>,
     scratch_gentle_dragged: Vec<WindowId>,
+    scratch_shaken: Vec<(WindowId, f32, f32, f32)>,
+    scratch_closed_vel: Vec<(WindowId, f32, f32)>,
     frame_flakes: Vec<Flake>,
     frame_drifts: Vec<DriftSegment>,
     frame_drift_contour: Vec<u8>,
@@ -186,6 +188,8 @@ impl Simulation {
             scratch_brush_spray: Vec::new(),
             scratch_toy_spray: Vec::new(),
             scratch_gentle_dragged: Vec::new(),
+            scratch_shaken: Vec::new(),
+            scratch_closed_vel: Vec::new(),
             frame_flakes: Vec::new(),
             frame_drifts: Vec::new(),
             frame_drift_contour: Vec::new(),
@@ -601,10 +605,20 @@ impl Simulation {
             }
         }
 
-        // Purge vanished, minimized, or cloaked window owners immediately.
+        // Record final tracked velocity of vanishing windows before purging motion_tracker,
+        // and purge vanished, minimized, or cloaked window owners immediately.
+        self.scratch_closed_vel.clear();
+        for &id in self.owners.keys() {
+            if !active_ids.contains(&id)
+                && let Some(m) = self.motion_tracker.motion(id)
+            {
+                self.scratch_closed_vel.push((id, m.vx, m.vy));
+            }
+        }
         self.owners.retain(|id, _| active_ids.contains(id));
         self.motion_tracker.retain(|id| active_ids.contains(id));
         self.scratch_gentle_dragged.clear();
+        self.scratch_shaken.clear();
 
         for surface in &effective_scene.surfaces {
             if !surface.can_settle || surface.rect.is_empty() {
@@ -687,6 +701,11 @@ impl Simulation {
                     } else {
                         let dx = i64::from(surface.rect.left) - i64::from(owner.anchor_left);
                         let dy = i64::from(surface.rect.top) - i64::from(owner.anchor_top);
+                        let dist = (dx as f32).hypot(dy as f32);
+                        let inst_speed = dist / dt.max(0.005);
+                        let same_size = surface.rect.width() == owner.rect.width()
+                            && surface.rect.height() == owner.rect.height();
+
                         if dx.abs() <= 1 && dy.abs() <= 1 {
                             // Debounce 1px DWM jitter while preserving edge columns across round trips
                             // and detaching any columns trimmed by a simultaneous shrink.
@@ -712,15 +731,13 @@ impl Simulation {
                             owner.caps.resize(width, 0);
                             owner.rect = surface.rect;
                         } else if self.config.auto_spawn
-                            && dx.abs() <= 28
-                            && dy.abs() <= 28
                             && motion.kind == MotionKind::GentleDrag
+                            && dist <= 180.0
+                            && inst_speed <= 850.0
                         {
-                            // Smooth gentle-drag inertia: carry owner-local columns in place with
-                            // the window and shed at most MAX_GENTLE_SHED_COLS sparse powder puffs.
-                            if surface.rect.width() == owner.rect.width()
-                                && surface.rect.height() == owner.rect.height()
-                            {
+                            // Rate-independent gentle drag: carry owner-local columns in place and
+                            // shed a time-budgeted amount of soft edge powder puffs.
+                            if same_size {
                                 self.scratch_gentle_dragged.push(surface.id);
                             }
                             let old_width = owner.cells.len();
@@ -744,20 +761,25 @@ impl Simulation {
                             owner.jitter_stash.clear();
 
                             let cell_len = owner.cells.len();
-                            if cell_len > 0 {
+                            if cell_len > 0 && !self.paused {
+                                let shed_budget =
+                                    ((dt * 18.0 * (inst_speed / 400.0).clamp(0.4, 2.0)).round()
+                                        as usize)
+                                        .clamp(1, MAX_GENTLE_SHED_COLS);
+                                let shed_prob = (0.018 * (dt * 30.0).clamp(0.5, 3.0)).min(0.08);
                                 let start_idx = self.rng.range_usize(cell_len);
                                 let mut shed_cols = 0usize;
-                                let opp_vx = -(dx as f32).clamp(-20.0, 20.0) * 1.4;
-                                let opp_vy = -(dy as f32).clamp(-15.0, 15.0) * 0.7;
+                                let opp_vx = -(dx as f32 / dt).clamp(-45.0, 45.0) * 0.08;
+                                let opp_vy = -(dy as f32 / dt).clamp(-30.0, 30.0) * 0.05;
                                 let ttl = self.config.detach_ttl_secs;
                                 let max_ttl = ttl.max(0.05);
                                 for offset in 0..cell_len {
-                                    if shed_cols >= MAX_GENTLE_SHED_COLS {
+                                    if shed_cols >= shed_budget {
                                         break;
                                     }
                                     let idx = (start_idx + offset) % cell_len;
                                     let h = owner.cells[idx];
-                                    if h >= 3 && self.rng.next_f32() < 0.03 {
+                                    if h >= 4 && self.rng.next_f32() < shed_prob {
                                         owner.cells[idx] = h - 1;
                                         let sprite =
                                             if shed_cols.is_multiple_of(2) { 0 } else { 6 };
@@ -765,7 +787,7 @@ impl Simulation {
                                         self.detached.push(DetachedFlake {
                                             x: surface.rect.left as f32 + idx as f32,
                                             y: surface.rect.top as f32
-                                                - self.rng.range_f32(0.0, 2.0),
+                                                - self.rng.range_f32(0.0, 2.5),
                                             vx: opp_vx + self.rng.range_f32(-14.0, 14.0),
                                             vy: (opp_vy + self.rng.range_f32(8.0, 26.0)).max(2.0),
                                             radius: self.rng.range_f32(2.2, 3.6)
@@ -784,9 +806,76 @@ impl Simulation {
                             owner.anchor_left = surface.rect.left;
                             owner.anchor_top = surface.rect.top;
                             owner.moving = false;
+                        } else if self.config.auto_spawn
+                            && motion.kind == MotionKind::VigorousShake
+                            && dist <= 180.0
+                            && inst_speed <= 850.0
+                        {
+                            // Progressive vigorous shake: shed varied clusters from the active
+                            // bank while carrying the surviving remnant in owner space.
+                            if same_size {
+                                self.scratch_shaken.push((
+                                    surface.id,
+                                    motion.shake_impulse,
+                                    motion.vx,
+                                    motion.vy,
+                                ));
+                            }
+                            let old_width = owner.cells.len();
+                            if width < old_width {
+                                let trimmed = collect_non_zero_slice(
+                                    owner.rect.left + width as i32,
+                                    &owner.cells[width..],
+                                );
+                                if !trimmed.is_empty() {
+                                    Self::detach_columns(
+                                        owner.rect.top,
+                                        &trimmed,
+                                        &mut self.detached,
+                                        &mut self.rng,
+                                        self.config.detach_ttl_secs,
+                                        self.paused,
+                                    );
+                                }
+                            }
+                            owner.cells.resize(width, 0);
+                            owner.jitter_stash.clear();
+
+                            let shed_count = self.cascade.spawn_from_shake(
+                                surface.rect.top,
+                                surface.rect.left,
+                                &mut owner.cells,
+                                motion.shake_impulse,
+                                (motion.vx, motion.vy),
+                                &mut self.rng,
+                            );
+                            if shed_count > 0 && !self.paused && !owner.cells.is_empty() {
+                                let puff_count = shed_count.min(8);
+                                let ttl = (self.config.detach_ttl_secs * 0.75).max(0.3);
+                                for p_idx in 0..puff_count {
+                                    let col = self.rng.range_usize(owner.cells.len());
+                                    self.detached.push(DetachedFlake {
+                                        x: surface.rect.left as f32 + col as f32,
+                                        y: surface.rect.top as f32 + self.rng.range_f32(-3.0, 2.0),
+                                        vx: motion.vx.clamp(-400.0, 400.0) * 0.35
+                                            + self.rng.range_f32(-35.0, 35.0),
+                                        vy: self.rng.range_f32(6.0, 34.0),
+                                        radius: self.rng.range_f32(2.0, 3.8) * self.display_scale,
+                                        sprite: if p_idx.is_multiple_of(2) { 0 } else { 6 },
+                                        alpha: 205,
+                                        ttl,
+                                        max_ttl: ttl,
+                                    });
+                                }
+                            }
+
+                            owner.caps.resize(width, 0);
+                            owner.rect = surface.rect;
+                            owner.anchor_left = surface.rect.left;
+                            owner.anchor_top = surface.rect.top;
+                            owner.moving = false;
                         } else {
-                            // Top or left edge moved beyond 1px jitter: shed clumps on vigorous shake
-                            // and detach remaining snow once at old coords.
+                            // Hard jump, teleport, or static-config test path: detach entire pile.
                             if motion.kind == MotionKind::VigorousShake {
                                 let _ = self.cascade.spawn_from_shake(
                                     owner.rect.top,
@@ -879,21 +968,52 @@ impl Simulation {
             }
         }
 
-        // Immediately purge any accumulated cells that are now covered, off-monitor,
-        // or taller than the upward clearance below a higher-z window or monitor top.
+        // Purge any accumulated cells that are now covered, off-monitor, or taller than
+        // upward clearance, releasing subtle displaced powder puffs for live windows.
         for owner in self.owners.values_mut() {
-            for (cell, &cap) in owner.cells.iter_mut().zip(owner.caps.iter()) {
+            let mut displaced_puffs = 0usize;
+            let owner_left = owner.rect.left;
+            let owner_top = owner.rect.top;
+            for (col_idx, (cell, &cap)) in owner.cells.iter_mut().zip(owner.caps.iter()).enumerate()
+            {
                 if *cell > cap {
+                    let diff = *cell - cap;
+                    if self.config.auto_spawn
+                        && !self.paused
+                        && diff >= 2
+                        && displaced_puffs < 6
+                        && self.rng.next_f32() < 0.08
+                    {
+                        displaced_puffs += 1;
+                        let ttl = (self.config.detach_ttl_secs * 0.65).max(0.25);
+                        self.detached.push(DetachedFlake {
+                            x: (owner_left + col_idx as i32) as f32,
+                            y: (owner_top - i32::from(cap)) as f32 - self.rng.range_f32(1.0, 4.0),
+                            vx: self.rng.range_f32(-34.0, 34.0),
+                            vy: self.rng.range_f32(-36.0, -8.0),
+                            radius: self.rng.range_f32(2.0, 3.4) * self.display_scale,
+                            sprite: if displaced_puffs.is_multiple_of(2) {
+                                0
+                            } else {
+                                6
+                            },
+                            alpha: 195,
+                            ttl,
+                            max_ttl: ttl,
+                        });
+                    }
                     *cell = cap;
                 }
             }
         }
 
         self.icicles.set_enabled(self.app_config.icicles_enabled);
-        self.icicles.apply_scene_with_gentle_drags(
+        self.icicles.apply_scene_with_motion(
             &effective_scene,
             self.paused,
             &self.scratch_gentle_dragged,
+            &self.scratch_shaken,
+            &self.scratch_closed_vel,
         );
 
         self.monitors = effective_scene.monitors.clone();
@@ -953,9 +1073,28 @@ impl Simulation {
             );
             for (owner_id, hit_x, mass) in landed_hits {
                 if let Some(owner) = self.owners.get_mut(&owner_id) {
+                    let ledge_y = owner.rect.top;
                     let deposits = usize::from((mass / 2).clamp(1, 4));
                     for _ in 0..deposits {
                         deposit_and_relax(owner, hit_x);
+                    }
+                    if self.detached.len() < 400 {
+                        let splash_count = if mass >= 10 { 3 } else { 2 };
+                        for s_idx in 0..splash_count {
+                            let ttl = self.rng.range_f32(0.45, 0.78);
+                            let side = if s_idx % 2 == 0 { -1.0 } else { 1.0 };
+                            self.detached.push(DetachedFlake {
+                                x: hit_x as f32 + self.rng.range_f32(-6.0, 6.0),
+                                y: ledge_y as f32 - self.rng.range_f32(2.0, 7.0),
+                                vx: side * self.rng.range_f32(14.0, 42.0),
+                                vy: -self.rng.range_f32(8.0, 28.0),
+                                radius: self.rng.range_f32(1.8, 3.0) * self.display_scale,
+                                sprite: if s_idx % 2 == 0 { 0 } else { 6 },
+                                alpha: 205,
+                                ttl,
+                                max_ttl: ttl,
+                            });
+                        }
                     }
                 }
             }
@@ -4607,6 +4746,207 @@ mod tests {
         assert!(
             fast_total < slow_total * 0.5,
             "expected SetMeltSpeed(1.9) to visibly melt icicles: slow={slow_total}, fast={fast_total}"
+        );
+    }
+
+    #[test]
+    fn gentle_drag_is_rate_independent_across_30hz_and_10hz_while_teleports_detach() {
+        let win_id = WindowId(90);
+        let base_rect = Rect::new(120, 140, 620, 420);
+
+        let setup_sim = || {
+            let mut s = Simulation::new(901);
+            s.set_runtime_density_scale(0.0);
+            s.apply_scene(Scene {
+                monitors: vec![monitor_1080p()],
+                surfaces: vec![WindowSurface::app(win_id, base_rect, true)],
+                cursor: None,
+            });
+            for x in (160..580).step_by(5) {
+                for _ in 0..2 {
+                    s.spawn_ambient_flake(test_flake(x as f32, 134.0), 0.0, 120.0);
+                }
+            }
+            for _ in 0..240 {
+                s.step(1.0 / 60.0);
+            }
+            s
+        };
+
+        // Steady 400 px/s drag over 3.0s at 30 Hz (13.3 px/step) and 10 Hz (40 px/step).
+        let mut sim_30hz = setup_sim();
+        let mut sim_10hz = setup_sim();
+        let init_30 = sim_30hz.owner_drift_mass(win_id);
+        let init_10 = sim_10hz.owner_drift_mass(win_id);
+        let icicles_30 = sim_30hz.icicle_count();
+        let icicles_10 = sim_10hz.icicle_count();
+        assert!(init_30 > 200 && icicles_30 > 0);
+        assert_eq!(init_30, init_10);
+        assert_eq!(icicles_30, icicles_10);
+
+        for frame in 1..=180usize {
+            let left = base_rect.left + ((frame as f32) * (400.0 / 60.0)).round() as i32;
+            let top = base_rect.top + ((frame as f32) * (90.0 / 60.0)).round() as i32;
+            let rect = Rect::new(
+                left,
+                top,
+                left + base_rect.width(),
+                top + base_rect.height(),
+            );
+            if frame % 2 == 0 {
+                sim_30hz.apply_scene_with_dt(
+                    Scene {
+                        monitors: vec![monitor_1080p()],
+                        surfaces: vec![WindowSurface::app(win_id, rect, true)],
+                        cursor: None,
+                    },
+                    2.0 / 60.0,
+                );
+            }
+            if frame % 6 == 0 {
+                sim_10hz.apply_scene_with_dt(
+                    Scene {
+                        monitors: vec![monitor_1080p()],
+                        surfaces: vec![WindowSurface::app(win_id, rect, true)],
+                        cursor: None,
+                    },
+                    6.0 / 60.0,
+                );
+            }
+            sim_30hz.step(1.0 / 60.0);
+            sim_10hz.step(1.0 / 60.0);
+        }
+
+        let rem_30 = sim_30hz.owner_drift_mass(win_id);
+        let rem_10 = sim_10hz.owner_drift_mass(win_id);
+        assert!(
+            rem_30 * 100 >= init_30 * 75,
+            "30 Hz gentle drag should retain >= 75% mass: init={init_30}, rem={rem_30}"
+        );
+        assert!(
+            rem_10 * 100 >= init_10 * 75,
+            "10 Hz gentle drag should retain >= 75% mass: init={init_10}, rem={rem_10}"
+        );
+        assert!(sim_30hz.icicle_count() > 0 && sim_10hz.icicle_count() > 0);
+
+        // A true >180px teleport still detaches snow and snaps icicles cleanly.
+        sim_30hz.apply_scene_with_dt(
+            Scene {
+                monitors: vec![monitor_1080p()],
+                surfaces: vec![WindowSurface::app(
+                    win_id,
+                    Rect::new(20, 20, 20 + base_rect.width(), 20 + base_rect.height()),
+                    true,
+                )],
+                cursor: None,
+            },
+            1.0 / 30.0,
+        );
+        assert_eq!(sim_30hz.owner_drift_mass(win_id), 0);
+        assert_eq!(sim_30hz.icicle_count(), 0);
+    }
+
+    #[test]
+    fn vigorous_shake_sheds_progressively_keeping_remnant_and_shattering_icicles() {
+        let front = WindowId(91);
+        let back = WindowId(92);
+        let mut sim = Simulation::new(902);
+        sim.set_runtime_density_scale(0.0);
+
+        let base_front = Rect::new(200, 120, 700, 380);
+        let back_rect = Rect::new(100, 500, 900, 760);
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![
+                WindowSurface::app(front, base_front, true),
+                WindowSurface::app(back, back_rect, true),
+            ],
+            cursor: None,
+        });
+        for x in (240..660).step_by(5) {
+            for _ in 0..3 {
+                sim.spawn_ambient_flake(test_flake(x as f32, 114.0), 0.0, 120.0);
+            }
+        }
+        for _ in 0..360 {
+            sim.step(1.0 / 30.0);
+        }
+
+        let initial_front_mass = sim.owner_drift_mass(front);
+        let initial_icicles = sim.icicle_count();
+        assert!(initial_front_mass > 300 && initial_icicles > 0);
+
+        // Apply back-and-forth shake reversals and verify partial clump shedding with intact remnant.
+        for &(offset_x, dt) in &[(40, 0.05), (-42, 0.05), (42, 0.05)] {
+            let rect = Rect::new(
+                base_front.left + offset_x,
+                base_front.top,
+                base_front.right + offset_x,
+                base_front.bottom,
+            );
+            sim.apply_scene_with_dt(
+                Scene {
+                    monitors: vec![monitor_1080p()],
+                    surfaces: vec![
+                        WindowSurface::app(front, rect, true),
+                        WindowSurface::app(back, back_rect, true),
+                    ],
+                    cursor: None,
+                },
+                dt,
+            );
+            sim.step(dt);
+        }
+
+        let remnant_mass = sim.owner_drift_mass(front);
+        assert!(
+            remnant_mass > 0 && remnant_mass < initial_front_mass,
+            "shake should shed mass while preserving an active remnant: init={initial_front_mass}, rem={remnant_mass}"
+        );
+        assert!(sim.clump_count() > 0);
+        assert!(!sim.frame().shards.is_empty());
+
+        // Let shed clumps settle onto the lower window and verify splash + lower-ledge mass gain.
+        for _ in 0..90 {
+            sim.step(1.0 / 30.0);
+        }
+        assert!(sim.owner_drift_mass(back) > 0);
+    }
+
+    #[test]
+    fn occlusion_cover_and_clump_landing_emit_powder_puffs() {
+        let mut sim = Simulation::new(903);
+        sim.set_runtime_density_scale(0.0);
+        let back = WindowId(93);
+        let front = WindowId(94);
+        let back_rect = Rect::new(100, 220, 600, 500);
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface::app(back, back_rect, true)],
+            cursor: None,
+        });
+        for x in (140..360).step_by(6) {
+            for _ in 0..3 {
+                sim.spawn_ambient_flake(test_flake(x as f32, 214.0), 0.0, 120.0);
+            }
+        }
+        for _ in 0..40 {
+            sim.step(1.0 / 30.0);
+        }
+        assert!(sim.owner_drift_mass(back) > 100);
+
+        // Cover back's snowbank with a newly opened front window -> emits displaced puffs.
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![
+                WindowSurface::app(front, Rect::new(100, 140, 420, 320), true),
+                WindowSurface::app(back, back_rect, true),
+            ],
+            cursor: None,
+        });
+        assert!(
+            !sim.detached.is_empty(),
+            "covering an active snowbank should emit displaced powder puffs"
         );
     }
 }

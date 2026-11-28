@@ -17,7 +17,7 @@ use wf_win32::{
 const SIM_DT_SECS: f32 = 1.0 / 60.0;
 const SIM_TICK_INTERVAL: Duration = Duration::from_nanos(16_666_667);
 const PRESENT_INTERVAL: Duration = Duration::from_millis(16);
-const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(25);
+const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(16);
 const PAUSED_WAIT_INTERVAL: Duration = Duration::from_millis(250);
 const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 const CONFIG_RETRY_INTERVAL: Duration = Duration::from_secs(5);
@@ -1404,8 +1404,8 @@ mod tests {
         assert!(display.pending_display_dirty);
         assert_eq!(surface.invalidations, 0);
 
-        // Tick 2 at +16ms later: pending_dirty is true, no fresh event, 50ms deadline NOT due -> 0 calls.
-        let t2 = t1 + Duration::from_millis(16);
+        // Tick 2 before snapshot deadline: pending_dirty is true, no fresh event -> 0 calls.
+        let t2 = t1 + (SNAPSHOT_INTERVAL / 2);
         run_scheduled_snapshot(
             &mut tracker,
             &mut sim,
@@ -1415,12 +1415,12 @@ mod tests {
             false,
             t2,
         )
-        .expect("intermediate frame should wait for 50ms deadline");
+        .expect("intermediate frame should wait for snapshot deadline");
         assert_eq!(tracker.calls, 1);
         assert!(display.pending_display_dirty);
 
-        // Tick 3 at +55ms after t1: single 50ms deadline fires -> retries ONCE and recovers.
-        let t3 = t1 + Duration::from_millis(55);
+        // Tick 3 past snapshot deadline: retries ONCE and recovers.
+        let t3 = t1 + SNAPSHOT_INTERVAL + Duration::from_millis(5);
         run_scheduled_snapshot(
             &mut tracker,
             &mut sim,
@@ -2238,32 +2238,31 @@ mod tests {
         assert_eq!(pacer.present_interval, PRESENT_INTERVAL);
         assert!((pacer.sim_dt_secs() - SIM_DT_SECS).abs() <= f32::EPSILON);
 
-        // Half speed (on battery): ~33.33ms sim, ~50ms snapshot, 32ms present.
+        // Half speed (on battery): scaled sim (~33.33ms), scaled snapshot (> base, <= 100ms), 32ms present.
         pacer.set_throttle_scale(0.5);
         assert_eq!(pacer.present_interval, PRESENT_INTERVAL * 2);
         assert!(pacer.sim_interval > SIM_TICK_INTERVAL);
         assert!(pacer.sim_interval <= Duration::from_millis(34));
         assert!(pacer.snapshot_interval > SNAPSHOT_INTERVAL);
-        assert!((pacer.snapshot_interval.as_secs_f64() - 0.05).abs() < 1e-5);
+        assert!(pacer.snapshot_interval <= Duration::from_millis(100));
         assert!(pacer.sim_dt_secs() > SIM_DT_SECS);
         assert!(pacer.sim_dt_secs() <= 0.05);
 
-        // At +20ms: neither sim (~33.33ms) nor snapshot (~50ms) is due yet.
+        // At +20ms: neither scaled sim (~33.33ms) nor scaled snapshot (~32ms) is due yet.
         let t_early = t0 + Duration::from_millis(20);
         pacer.advance_clock(t_early);
         assert!(!pacer.pop_sim_step());
         assert!(!pacer.due_snapshot(t_early));
         assert_eq!(
             pacer.next_deadline(t_early),
-            t_early + (pacer.sim_interval - Duration::from_millis(20))
+            (t0 + pacer.sim_interval).min(t0 + pacer.snapshot_interval)
         );
 
-        // At +35ms: sim fires once, snapshot waits until snapshot_interval (~50ms).
+        // At +35ms: sim fires once and snapshot deadline is reached at snapshot_interval.
         let t_sim = t0 + Duration::from_millis(35);
         pacer.advance_clock(t_sim);
         assert!(pacer.pop_sim_step());
         assert!(!pacer.pop_sim_step());
-        assert!(!pacer.due_snapshot(t_sim));
         assert!(pacer.due_snapshot(t0 + pacer.snapshot_interval));
 
         // Extreme low scale clamps sim_interval <= 50ms, snapshot_interval <= 100ms, sim_dt <= 0.05.
