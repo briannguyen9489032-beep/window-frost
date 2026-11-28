@@ -1,6 +1,6 @@
 //! Procedural crystalline icicle and falling ice-shard rasterizers.
 
-use wf_core::{BgraTarget, FallingShard, Icicle};
+use wf_core::{BgraTarget, FallingShard, Icicle, WinterTheme};
 
 use crate::blend_premul_bgra;
 
@@ -22,12 +22,69 @@ fn validate_target(target: &BgraTarget<'_>) -> Option<(i32, i32)> {
     Some((width, height))
 }
 
-/// Rasterizes a stationary faceted crystalline icicle hanging below `icicle.root_y`.
+#[inline]
+fn icicle_facet_colors(theme: WinterTheme, shadow_t: f64, tip_glint: f64) -> ([f64; 3], [f64; 3]) {
+    match theme {
+        WinterTheme::ClassicFrost => (
+            [
+                196.0 - 78.0 * shadow_t,
+                236.0 - 44.0 * shadow_t,
+                255.0 - 12.0 * shadow_t,
+            ],
+            [255.0, 255.0, 255.0],
+        ),
+        WinterTheme::ArcticAurora => (
+            [
+                166.0 - 66.0 * shadow_t,
+                242.0 - 38.0 * shadow_t,
+                240.0 - 24.0 * shadow_t,
+            ],
+            [234.0, 255.0, 250.0],
+        ),
+        WinterTheme::MoonlitSilver => (
+            [
+                204.0 - 68.0 * shadow_t,
+                220.0 - 52.0 * shadow_t,
+                248.0 - 22.0 * shadow_t,
+            ],
+            [250.0, 252.0, 255.0],
+        ),
+        WinterTheme::CozyHearth => (
+            [
+                246.0 - 42.0 * shadow_t,
+                228.0 - 56.0 * shadow_t,
+                206.0 - 68.0 * shadow_t,
+            ],
+            [255.0, 248.0, 232.0],
+        ),
+        WinterTheme::HolidaySparkle => {
+            let warm = (tip_glint * 1.1).clamp(0.0, 1.0);
+            let spec = [255.0, 246.0 - 8.0 * warm, 236.0 - 42.0 * warm];
+            (
+                [
+                    206.0 - 70.0 * shadow_t,
+                    236.0 - 44.0 * shadow_t,
+                    255.0 - 14.0 * shadow_t,
+                ],
+                spec,
+            )
+        }
+    }
+}
+
+/// Rasterizes a stationary faceted crystalline icicle hanging below `icicle.root_y`
+/// using [`WinterTheme::ClassicFrost`].
 ///
 /// The icicle tapers from `icicle.root_width` at `icicle.root_y` down to a ~1 px tip at
 /// `icicle.root_y + icicle.length`, with a cool cyan-white translucent body, a bright
 /// left-facet specular ridge, and an animated tip droplet glint driven by `glint_phase_rad`.
 pub fn draw_icicle(icicle: &Icicle, target: &mut BgraTarget<'_>) {
+    draw_icicle_with_theme(icicle, WinterTheme::ClassicFrost, target);
+}
+
+/// Rasterizes a stationary faceted crystalline icicle hanging below `icicle.root_y`
+/// with prism shading matched to `theme`.
+pub fn draw_icicle_with_theme(icicle: &Icicle, theme: WinterTheme, target: &mut BgraTarget<'_>) {
     let Some((target_w, target_h)) = validate_target(target) else {
         return;
     };
@@ -112,21 +169,26 @@ pub fn draw_icicle(icicle: &Icicle, target: &mut BgraTarget<'_>) {
 
             let u = (dx / hw.max(0.5)).clamp(-1.0, 1.0);
 
-            // Multi-facet prism shading: crisp specular left ridge, cyan-white body, cool shadow right.
+            // Multi-facet prism shading: crisp specular left ridge, themed translucent body, shadow right.
             let left_ridge = (-((u + 0.34) / 0.20).powi(2)).exp();
             let left_rim = (-((u + 0.84) / 0.14).powi(2)).exp() * 0.55;
             let right_refract = (-((u - 0.78) / 0.16).powi(2)).exp() * 0.40;
             let shadow_t = ((u + 0.15) / 1.15).clamp(0.0, 1.0);
 
-            let base_r = 196.0 - 78.0 * shadow_t;
-            let base_g = 236.0 - 44.0 * shadow_t;
-            let base_b = 255.0 - 12.0 * shadow_t;
+            let ([base_r, base_g, base_b], [spec_r, spec_g, spec_b]) =
+                icicle_facet_colors(theme, shadow_t, tip_glint);
 
             let spec =
                 (left_ridge * 0.90 + left_rim + right_refract + tip_glint * 1.15).clamp(0.0, 1.0);
-            let r = (base_r + (255.0 - base_r) * spec).clamp(0.0, 255.0).round() as u8;
-            let g = (base_g + (255.0 - base_g) * spec).clamp(0.0, 255.0).round() as u8;
-            let b = (base_b + (255.0 - base_b) * spec).clamp(0.0, 255.0).round() as u8;
+            let r = (base_r + (spec_r - base_r) * spec)
+                .clamp(0.0, 255.0)
+                .round() as u8;
+            let g = (base_g + (spec_g - base_g) * spec)
+                .clamp(0.0, 255.0)
+                .round() as u8;
+            let b = (base_b + (spec_b - base_b) * spec)
+                .clamp(0.0, 255.0)
+                .round() as u8;
 
             // Slightly denser frosty root, clearer mid-crystal, bright specular ridge & droplet.
             let body_opacity =
@@ -627,5 +689,52 @@ mod tests {
             },
         );
         assert_eq!(tiny, [0xAA; 4]);
+    }
+
+    #[test]
+    fn all_winter_themes_shade_icicles_distinctly_and_preserve_premul() {
+        use super::draw_icicle_with_theme;
+        use wf_core::WinterTheme;
+
+        let screen = Rect::new(0, 0, 32, 48);
+        let stride = 32 * 4;
+        let icicle = Icicle {
+            owner: WindowId(11),
+            x: 16.5,
+            root_y: 4,
+            length: 32.0,
+            root_width: 10.0,
+            alpha: 235,
+            glint_phase_rad: 1.4,
+        };
+
+        let mut renders = Vec::with_capacity(WinterTheme::ALL.len());
+        for theme in WinterTheme::ALL {
+            let mut bytes = vec![0u8; 48 * stride];
+            draw_icicle_with_theme(
+                &icicle,
+                theme,
+                &mut BgraTarget {
+                    screen,
+                    stride,
+                    bytes: &mut bytes,
+                },
+            );
+            assert_premul_invariant(&bytes);
+            assert!(bytes[12 * stride + 16 * 4 + 3] > 0);
+            renders.push(bytes);
+        }
+
+        for i in 0..renders.len() {
+            for j in (i + 1)..renders.len() {
+                assert_ne!(
+                    renders[i],
+                    renders[j],
+                    "icicle themes {:?} and {:?} must be visually distinct",
+                    WinterTheme::ALL[i],
+                    WinterTheme::ALL[j]
+                );
+            }
+        }
     }
 }

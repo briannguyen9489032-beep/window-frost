@@ -2,6 +2,7 @@
 
 use std::f32::consts::{FRAC_PI_3, FRAC_PI_6};
 use std::sync::OnceLock;
+use wf_core::{DepthLayer, WinterTheme};
 
 pub const SPRITE_SIZE: usize = 32;
 pub const SPRITE_COUNT: usize = 8;
@@ -27,6 +28,42 @@ pub fn build_sprites() -> [SpriteMask; SPRITE_COUNT] {
 /// Returns a lazily initialized shared sprite atlas for stateless draw helpers.
 pub(crate) fn shared_sprites() -> &'static [SpriteMask; SPRITE_COUNT] {
     SHARED_SPRITES.get_or_init(build_sprites)
+}
+
+/// Returns a theme- and depth-tinted `(B, G, R)` color for a snowflake sprite.
+#[inline]
+pub(crate) fn flake_tint_bgr(theme: WinterTheme, depth: DepthLayer, sprite: u8) -> (u8, u8, u8) {
+    match theme {
+        WinterTheme::ClassicFrost => match depth {
+            DepthLayer::Far => (255, 244, 232),
+            DepthLayer::Mid => (255, 250, 245),
+            DepthLayer::Near => (255, 254, 252),
+        },
+        WinterTheme::ArcticAurora => match depth {
+            DepthLayer::Far => (240, 250, 206),
+            DepthLayer::Mid => (246, 255, 228),
+            DepthLayer::Near => (250, 255, 242),
+        },
+        WinterTheme::MoonlitSilver => match depth {
+            DepthLayer::Far => (250, 236, 224),
+            DepthLayer::Mid => (254, 246, 240),
+            DepthLayer::Near => (255, 252, 248),
+        },
+        WinterTheme::CozyHearth => match depth {
+            DepthLayer::Far => (226, 242, 255),
+            DepthLayer::Mid => (238, 248, 255),
+            DepthLayer::Near => (246, 252, 255),
+        },
+        WinterTheme::HolidaySparkle => match (depth, sprite % 4) {
+            (DepthLayer::Near, 1) => (196, 238, 255), // warm champagne-gold crystal glint
+            (DepthLayer::Near, 3) => (224, 214, 255), // soft rose-frost crystal glint
+            (DepthLayer::Mid, 1) => (212, 244, 255),
+            (DepthLayer::Mid, 3) => (234, 228, 255),
+            (DepthLayer::Far, _) => (255, 244, 236),
+            (DepthLayer::Mid, _) => (255, 250, 248),
+            (DepthLayer::Near, _) => (255, 254, 253),
+        },
+    }
 }
 
 /// Samples a `32x32` alpha mask with bilinear interpolation in normalized `[0, 1)` UV space.

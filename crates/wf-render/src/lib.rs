@@ -2,12 +2,13 @@
 
 pub mod clump;
 pub mod drift;
+pub mod frost;
 pub mod icicle;
 mod sprites;
 pub mod toy;
 
-use sprites::{SPRITE_COUNT, SPRITE_SIZE, SpriteMask, build_sprites};
-use wf_core::{BgraTarget, DepthLayer, DirtyRegionState, Flake, Frame, Rasterizer, Rect};
+use sprites::{SPRITE_COUNT, SPRITE_SIZE, SpriteMask, build_sprites, flake_tint_bgr};
+use wf_core::{BgraTarget, DirtyRegionState, Flake, Frame, Rasterizer, Rect, WinterTheme};
 
 /// Tracks the previous rendered bounding box in target pixel coordinates so redundant
 /// full-frame buffer clears can be skipped on sparse updates.
@@ -33,7 +34,7 @@ impl SoftwareRasterizer {
         }
     }
 
-    fn draw_flake(&self, flake: &Flake, target: &mut BgraTarget<'_>) {
+    fn draw_flake(&self, flake: &Flake, theme: WinterTheme, target: &mut BgraTarget<'_>) {
         if !flake.x.is_finite()
             || !flake.y.is_finite()
             || !flake.radius.is_finite()
@@ -59,11 +60,7 @@ impl SoftwareRasterizer {
 
         let sprite = &self.sprites[(flake.sprite as usize) % SPRITE_COUNT];
         let inv_diam = 1.0 / (2.0 * r);
-        let (tint_b, tint_g, tint_r) = match flake.depth {
-            DepthLayer::Far => (255u8, 244u8, 232u8),
-            DepthLayer::Mid => (255u8, 250u8, 245u8),
-            DepthLayer::Near => (255u8, 254u8, 252u8),
-        };
+        let (tint_b, tint_g, tint_r) = flake_tint_bgr(theme, flake.depth, flake.sprite);
         let rot = if flake.rotation_rad.is_finite() && flake.rotation_rad.abs() > 1e-4 {
             let (s, c) = flake.rotation_rad.sin_cos();
             Some((s, c))
@@ -116,28 +113,34 @@ impl SoftwareRasterizer {
     }
 
     fn draw_primitives(&self, frame: Frame<'_>, target: &mut BgraTarget<'_>) {
+        let ui_scale = if frame.ui_scale.is_finite() {
+            frame.ui_scale.clamp(0.75, 2.5)
+        } else {
+            1.0
+        };
+        frost::draw_corner_frost(target, frame.frost_vignette, ui_scale, frame.theme);
         for ic in frame.icicles {
-            icicle::draw_icicle(ic, target);
+            icicle::draw_icicle_with_theme(ic, frame.theme, target);
         }
         for shard in frame.shards {
             icicle::draw_falling_shard(shard, target);
         }
         for drift in frame.drifts {
             if let Some(heights) = frame.drift_heights(drift) {
-                drift::draw_sculpted_drift(drift, heights, target);
+                drift::draw_sculpted_drift_with_theme(drift, heights, frame.theme, target);
             }
         }
         for clump in frame.clumps {
             clump::draw_cascade_clump(clump, target);
         }
         for plow in frame.snowplows {
-            toy::draw_snowplow(plow, target);
+            toy::draw_snowplow_scaled(plow, ui_scale, target);
         }
         for snowman in frame.snowmen {
-            toy::draw_snowman(snowman, target);
+            toy::draw_snowman_scaled(snowman, ui_scale, target);
         }
         for flake in frame.flakes {
-            self.draw_flake(flake, target);
+            self.draw_flake(flake, frame.theme, target);
         }
     }
 
@@ -264,7 +267,20 @@ fn frame_bounds(frame: Frame<'_>, screen: Rect) -> Option<Rect> {
     let screen_top = f64::from(screen.top);
     let target_w = i64::from(screen.width());
     let target_h = i64::from(screen.height());
+    let ui_scale = if frame.ui_scale.is_finite() {
+        frame.ui_scale.clamp(0.75, 2.5)
+    } else {
+        1.0
+    };
     let mut bounds: Option<Rect> = None;
+
+    if frame.frost_vignette.is_finite() && frame.frost_vignette > 0.005 {
+        for rect in frost::corner_frost_rects(screen, frame.frost_vignette, ui_scale) {
+            if !rect.is_empty() {
+                expand_bounds(&mut bounds, Some(rect));
+            }
+        }
+    }
 
     for ic in frame.icicles {
         if ic.alpha == 0
@@ -382,15 +398,16 @@ fn frame_bounds(frame: Frame<'_>, screen: Rect) -> Option<Rect> {
         {
             continue;
         }
+        let scale = f64::from(ui_scale);
         let local_x = f64::from(plow.x) - screen_left;
         let local_y = f64::from(plow.baseline_y) - screen_top;
         expand_bounds(
             &mut bounds,
             clip_local_f64_rect(
                 screen,
-                local_x - 36.0,
-                local_y - 30.0,
-                local_x + 36.0,
+                local_x - 36.0 * scale - 1.0,
+                local_y - 30.0 * scale - 1.0,
+                local_x + 36.0 * scale + 1.0,
                 local_y + 2.0,
             ),
         );
@@ -411,13 +428,14 @@ fn frame_bounds(frame: Frame<'_>, screen: Rect) -> Option<Rect> {
         if tiers == 0 || melt >= 1.0 || r0 <= 0.0 {
             continue;
         }
+        let scale = f64::from(ui_scale);
         let r1 = f64::from(snowman.tier_radii[1]).max(0.0);
         let r2 = f64::from(snowman.tier_radii[2]).max(0.0);
         let max_r = r0.max(r1).max(r2);
         let local_x = f64::from(snowman.x) - screen_left;
         let local_y = f64::from(snowman.baseline_y) - screen_top;
-        let half_w = max_r * 3.0 + 4.0;
-        let top_h = (r0 + r1 + r2) * 3.0 + 16.0;
+        let half_w = (max_r * 3.0 + 4.0) * scale + 1.0;
+        let top_h = ((r0 + r1 + r2) * 3.0 + 16.0) * scale + 1.0;
         expand_bounds(
             &mut bounds,
             clip_local_f64_rect(
@@ -1526,5 +1544,270 @@ mod tests {
             &mut dirty,
         ));
         assert!(bytes[16 * stride + 16 * 4 + 3] > 0);
+    }
+
+    #[test]
+    fn all_winter_themes_render_valid_premul_frames_and_distinct_output() {
+        use wf_core::{
+            CascadeClump, DepthLayer, Facing, FallingShard, Icicle, SnowmanPose, SnowmanState,
+            SnowplowPose, SnowplowState, WinterTheme,
+        };
+
+        let mut raster = SoftwareRasterizer::new();
+        let screen = Rect::new(0, 0, 256, 192);
+        let stride = 256 * 4;
+
+        let contour = [11u8; 64];
+        let drifts = [DriftSegment {
+            owner: WindowId(1),
+            x0: 40,
+            y: 80,
+            contour_start: 0,
+            contour_len: 64,
+        }];
+        let icicles = [Icicle {
+            owner: WindowId(1),
+            x: 80.0,
+            root_y: 84,
+            length: 24.0,
+            root_width: 7.0,
+            alpha: 230,
+            glint_phase_rad: 1.1,
+        }];
+        let shards = [FallingShard {
+            x: 120.0,
+            y: 110.0,
+            length: 10.0,
+            width: 3.0,
+            angle_rad: 0.4,
+            alpha: 200,
+        }];
+        let clumps = [CascadeClump {
+            x: 150.0,
+            y: 95.0,
+            radius: 6.0,
+            angle_rad: 0.3,
+            stretch: 1.3,
+            alpha: 220,
+            sprite: 2,
+        }];
+        let snowplows = [SnowplowState {
+            x: 90.0,
+            baseline_y: 180.0,
+            facing: Facing::Right,
+            pose: SnowplowPose::Plowing,
+            tread_phase: 0.6,
+            beacon_phase: 0.8,
+        }];
+        let snowmen = [SnowmanState {
+            x: 190.0,
+            baseline_y: 180.0,
+            facing: Facing::Left,
+            pose: SnowmanPose::Idle,
+            visible_tiers: 3,
+            tier_radii: [9.0, 6.5, 4.5],
+            melt: 0.0,
+            sway_phase: 0.3,
+            scarf_color: 1,
+            hat_style: 1,
+        }];
+        let flakes = [
+            Flake {
+                x: 60.0,
+                y: 45.0,
+                radius: 5.0,
+                sprite: 1,
+                alpha: 240,
+                depth: DepthLayer::Near,
+                rotation_rad: 0.3,
+                flutter_phase_rad: 0.0,
+            },
+            Flake {
+                x: 140.0,
+                y: 50.0,
+                radius: 4.0,
+                sprite: 3,
+                alpha: 220,
+                depth: DepthLayer::Mid,
+                rotation_rad: 0.7,
+                flutter_phase_rad: 0.1,
+            },
+        ];
+
+        let mut renders = Vec::with_capacity(WinterTheme::ALL.len());
+        for theme in WinterTheme::ALL {
+            let mut bytes = vec![0u8; 192 * stride];
+            raster.draw(
+                Frame {
+                    flakes: &flakes,
+                    drifts: &drifts,
+                    drift_contour: &contour,
+                    clumps: &clumps,
+                    icicles: &icicles,
+                    shards: &shards,
+                    snowplows: &snowplows,
+                    snowmen: &snowmen,
+                    theme,
+                    frost_vignette: 0.5,
+                    ui_scale: 1.5,
+                },
+                BgraTarget {
+                    screen,
+                    stride,
+                    bytes: &mut bytes,
+                },
+            );
+            assert_premul_invariant(&bytes);
+            assert!(bytes[4 * stride + 4 * 4 + 3] > 0);
+            renders.push(bytes);
+        }
+
+        for i in 0..renders.len() {
+            for j in (i + 1)..renders.len() {
+                assert_ne!(
+                    renders[i],
+                    renders[j],
+                    "themes {:?} and {:?} must render distinct frames",
+                    WinterTheme::ALL[i],
+                    WinterTheme::ALL[j]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn draw_dirty_matches_draw_bit_for_bit_with_frost_vignette_scaled_toys_and_themes() {
+        use super::DirtyTracker;
+        use wf_core::{
+            DepthLayer, Facing, Icicle, SnowmanPose, SnowmanState, SnowplowPose, SnowplowState,
+            WinterTheme,
+        };
+
+        let mut raster = SoftwareRasterizer::new();
+        let mut dirty = DirtyTracker::default();
+        let screen = Rect::new(-240, -180, 0, 0); // 240x180
+        let width = screen.width() as usize;
+        let height = screen.height() as usize;
+        let stride = width * 4 + 12;
+        let mut dirty_bytes = vec![0x6Au8; height * stride];
+        let mut full_bytes = vec![0x6Au8; height * stride];
+
+        let contour = [10u8; 50];
+        let drifts = [DriftSegment {
+            owner: WindowId(3),
+            x0: -200,
+            y: -110,
+            contour_start: 0,
+            contour_len: 50,
+        }];
+        let icicles = [Icicle {
+            owner: WindowId(3),
+            x: -170.0,
+            root_y: -100,
+            length: 18.0,
+            root_width: 5.0,
+            alpha: 225,
+            glint_phase_rad: 0.9,
+        }];
+        let snowplows = [SnowplowState {
+            x: -140.0,
+            baseline_y: -16.0,
+            facing: Facing::Right,
+            pose: SnowplowPose::Plowing,
+            tread_phase: 0.5,
+            beacon_phase: 1.2,
+        }];
+        let snowmen = [SnowmanState {
+            x: -70.0,
+            baseline_y: -16.0,
+            facing: Facing::Left,
+            pose: SnowmanPose::Idle,
+            visible_tiers: 3,
+            tier_radii: [9.0, 6.5, 4.5],
+            melt: 0.0,
+            sway_phase: 0.4,
+            scarf_color: 2,
+            hat_style: 0,
+        }];
+        let flakes = [Flake {
+            x: -110.0,
+            y: -140.0,
+            radius: 4.5,
+            sprite: 1,
+            alpha: 235,
+            depth: DepthLayer::Near,
+            rotation_rad: 0.5,
+            flutter_phase_rad: 0.0,
+        }];
+
+        for (idx, &theme) in WinterTheme::ALL.iter().enumerate() {
+            let ui_scale = if idx.is_multiple_of(2) { 1.5 } else { 1.75 };
+            let frame = Frame {
+                flakes: &flakes,
+                drifts: &drifts,
+                drift_contour: &contour,
+                icicles: &icicles,
+                snowplows: &snowplows,
+                snowmen: &snowmen,
+                theme,
+                frost_vignette: 0.4,
+                ui_scale,
+                ..Frame::empty()
+            };
+
+            let changed = raster.draw_dirty(
+                frame,
+                BgraTarget {
+                    screen,
+                    stride,
+                    bytes: &mut dirty_bytes,
+                },
+                &mut dirty,
+            );
+            raster.draw(
+                frame,
+                BgraTarget {
+                    screen,
+                    stride,
+                    bytes: &mut full_bytes,
+                },
+            );
+            assert!(changed.is_some());
+            assert_eq!(
+                dirty_bytes, full_bytes,
+                "draw_dirty mismatch for theme={theme:?}, ui_scale={ui_scale}"
+            );
+        }
+
+        // Transition back to empty frame (no corner frost) clears everything bit-for-bit.
+        let cleared = raster.draw_dirty(
+            Frame::empty(),
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut dirty_bytes,
+            },
+            &mut dirty,
+        );
+        raster.draw(
+            Frame::empty(),
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut full_bytes,
+            },
+        );
+        assert!(cleared.is_some());
+        assert_eq!(dirty_bytes, full_bytes);
+
+        // Padding stays untouched.
+        for y in 0..height {
+            let pad_start = y * stride + width * 4;
+            assert!(
+                dirty_bytes[pad_start..pad_start + 12]
+                    .iter()
+                    .all(|&b| b == 0x6A)
+            );
+        }
     }
 }

@@ -1,12 +1,67 @@
 //! Sculpted 3D snow-drift rasterizer with subpixel crest anti-aliasing.
 
 use crate::blend_premul_bgra;
-use wf_core::{BgraTarget, DriftSegment};
+use wf_core::{BgraTarget, DriftSegment, WinterTheme};
 
 const COLOR_CREST: [f64; 3] = [255.0, 255.0, 255.0]; // #FFFFFF
 const COLOR_UPPER: [f64; 3] = [244.0, 250.0, 255.0]; // #F4FAFF
 const COLOR_LOWER: [f64; 3] = [194.0, 219.0, 245.0]; // #C2DBF5
 const COLOR_BASE: [f64; 3] = [150.0, 184.0, 220.0]; // #96B8DC
+
+struct DriftPalette {
+    crest: [f64; 3],
+    upper: [f64; 3],
+    lower: [f64; 3],
+    base: [f64; 3],
+    sparkle_a: [f64; 3],
+    sparkle_b: [f64; 3],
+}
+
+#[inline]
+fn drift_palette(theme: WinterTheme) -> DriftPalette {
+    match theme {
+        WinterTheme::ClassicFrost => DriftPalette {
+            crest: COLOR_CREST,
+            upper: COLOR_UPPER,
+            lower: COLOR_LOWER,
+            base: COLOR_BASE,
+            sparkle_a: COLOR_CREST,
+            sparkle_b: COLOR_CREST,
+        },
+        WinterTheme::ArcticAurora => DriftPalette {
+            crest: [248.0, 255.0, 253.0],
+            upper: [232.0, 252.0, 248.0],
+            lower: [156.0, 226.0, 218.0],
+            base: [110.0, 188.0, 186.0],
+            sparkle_a: [216.0, 255.0, 245.0],
+            sparkle_b: [236.0, 255.0, 250.0],
+        },
+        WinterTheme::MoonlitSilver => DriftPalette {
+            crest: [252.0, 253.0, 255.0],
+            upper: [238.0, 242.0, 252.0],
+            lower: [182.0, 196.0, 224.0],
+            base: [138.0, 156.0, 192.0],
+            sparkle_a: [245.0, 248.0, 255.0],
+            sparkle_b: [255.0, 255.0, 255.0],
+        },
+        WinterTheme::CozyHearth => DriftPalette {
+            crest: [255.0, 252.0, 246.0],
+            upper: [255.0, 246.0, 232.0],
+            lower: [226.0, 204.0, 178.0],
+            base: [190.0, 164.0, 138.0],
+            sparkle_a: [255.0, 244.0, 214.0],
+            sparkle_b: [255.0, 250.0, 235.0],
+        },
+        WinterTheme::HolidaySparkle => DriftPalette {
+            crest: COLOR_CREST,
+            upper: [244.0, 248.0, 255.0],
+            lower: [196.0, 216.0, 244.0],
+            base: [154.0, 180.0, 218.0],
+            sparkle_a: [255.0, 228.0, 148.0],
+            sparkle_b: [255.0, 192.0, 214.0],
+        },
+    }
+}
 
 #[inline]
 fn lerp_rgb(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
@@ -25,14 +80,16 @@ fn smoothstep(t: f64) -> f64 {
 }
 
 #[inline]
-fn crystal_sparkle_alpha(world_x: i64, world_y: i64) -> Option<u8> {
+fn crystal_sparkle(world_x: i64, world_y: i64) -> Option<(u8, bool)> {
     let mut z = (world_x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ (world_y as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^= z >> 31;
     if (z & 0x3F) < 2 {
-        Some(if (z & 1) == 0 { 252 } else { 255 })
+        let alpha = if (z & 1) == 0 { 252 } else { 255 };
+        let variant = ((z >> 6) & 1) == 0;
+        Some((alpha, variant))
     } else {
         None
     }
@@ -55,12 +112,24 @@ fn validate_target(target: &BgraTarget<'_>) -> Option<(i64, i64)> {
     ))
 }
 
-/// Renders a sculpted 3D snow drift strictly within `[y - heights[i], y)` clipped to `target.screen`.
+/// Renders a sculpted 3D snow drift strictly within `[y - heights[i], y)` clipped to `target.screen`
+/// using [`WinterTheme::ClassicFrost`].
 ///
-/// Smooths each column with `[0.06, 0.14, 0.60, 0.14, 0.06]` clamped `<= heights[i]`, anti-aliases the top crest,
-/// applies a 4-stop winter shading gradient down to the bottom 2 contact rows, and adds subtle
-/// deterministic crystal glints on thicker crests (`heights[i] >= 6`).
+/// Smooths each column with a 9-tap pillow kernel clamped `<= heights[i]`, anti-aliases the top
+/// crest, applies a 4-stop winter shading gradient down to the bottom 2 contact rows, and adds
+/// subtle deterministic crystal glints on thicker crests (`heights[i] >= 6`).
 pub fn draw_sculpted_drift(drift: &DriftSegment, heights: &[u8], target: &mut BgraTarget<'_>) {
+    draw_sculpted_drift_with_theme(drift, heights, WinterTheme::ClassicFrost, target);
+}
+
+/// Renders a sculpted 3D snow drift strictly within `[y - heights[i], y)` clipped to `target.screen`
+/// with theme-matched shading and crystal sparkles.
+pub fn draw_sculpted_drift_with_theme(
+    drift: &DriftSegment,
+    heights: &[u8],
+    theme: WinterTheme,
+    target: &mut BgraTarget<'_>,
+) {
     if heights.is_empty() {
         return;
     }
@@ -84,6 +153,7 @@ pub fn draw_sculpted_drift(drift: &DriftSegment, heights: &[u8], target: &mut Bg
         return;
     }
 
+    let palette = drift_palette(theme);
     let last_col = heights.len() - 1;
     for lx in local_x0..local_x1 {
         let world_x = i64::from(lx) + screen_left;
@@ -93,12 +163,24 @@ pub fn draw_sculpted_drift(drift: &DriftSegment, heights: &[u8], target: &mut Bg
             continue;
         }
 
+        let h_m4 = f64::from(heights[col_idx.saturating_sub(4)]);
+        let h_m3 = f64::from(heights[col_idx.saturating_sub(3)]);
         let h_m2 = f64::from(heights[col_idx.saturating_sub(2)]);
         let h_m1 = f64::from(heights[col_idx.saturating_sub(1)]);
         let center_h = f64::from(raw_h);
         let h_p1 = f64::from(heights[(col_idx + 1).min(last_col)]);
         let h_p2 = f64::from(heights[(col_idx + 2).min(last_col)]);
-        let smooth_h = (0.06 * h_m2 + 0.14 * h_m1 + 0.60 * center_h + 0.14 * h_p1 + 0.06 * h_p2)
+        let h_p3 = f64::from(heights[(col_idx + 3).min(last_col)]);
+        let h_p4 = f64::from(heights[(col_idx + 4).min(last_col)]);
+        let smooth_h = (0.02 * h_m4
+            + 0.04 * h_m3
+            + 0.06 * h_m2
+            + 0.10 * h_m1
+            + 0.56 * center_h
+            + 0.10 * h_p1
+            + 0.06 * h_p2
+            + 0.04 * h_p3
+            + 0.02 * h_p4)
             .clamp(0.0, center_h);
         if smooth_h <= 0.0 {
             continue;
@@ -129,8 +211,8 @@ pub fn draw_sculpted_drift(drift: &DriftSegment, heights: &[u8], target: &mut Bg
             let crest_t = smoothstep((depth_from_crest - 0.5) / 1.4);
             let body_span = (smooth_h - 2.0).max(1.0);
             let body_t = smoothstep((depth_from_crest - 1.5) / body_span);
-            let body_rgb = lerp_rgb(COLOR_UPPER, COLOR_LOWER, body_t);
-            let mut rgb = lerp_rgb(COLOR_CREST, body_rgb, crest_t);
+            let body_rgb = lerp_rgb(palette.upper, palette.lower, body_t);
+            let mut rgb = lerp_rgb(palette.crest, body_rgb, crest_t);
 
             let contact_weight = if dist_from_base == 1 {
                 if smooth_h >= 3.0 {
@@ -148,7 +230,7 @@ pub fn draw_sculpted_drift(drift: &DriftSegment, heights: &[u8], target: &mut Bg
                 0.0
             };
             if contact_weight > 0.0 {
-                rgb = lerp_rgb(rgb, COLOR_BASE, contact_weight);
+                rgb = lerp_rgb(rgb, palette.base, contact_weight);
             }
 
             let mut base_alpha = if depth_from_crest < 1.0 {
@@ -162,9 +244,13 @@ pub fn draw_sculpted_drift(drift: &DriftSegment, heights: &[u8], target: &mut Bg
             if raw_h >= 6
                 && depth_from_crest <= 1.8
                 && cov >= 0.55
-                && let Some(sparkle_a) = crystal_sparkle_alpha(world_x, ly_i64 + screen_top)
+                && let Some((sparkle_a, variant)) = crystal_sparkle(world_x, ly_i64 + screen_top)
             {
-                rgb = COLOR_CREST;
+                rgb = if variant {
+                    palette.sparkle_a
+                } else {
+                    palette.sparkle_b
+                };
                 base_alpha = f64::from(sparkle_a);
             }
 
@@ -469,5 +555,52 @@ mod tests {
             thin_crest_sparkles, 0,
             "thin drift crest (h < 6) must not trigger sparkle highlights"
         );
+    }
+
+    #[test]
+    fn all_winter_themes_tint_drift_and_preserve_premul() {
+        use super::draw_sculpted_drift_with_theme;
+        use wf_core::WinterTheme;
+
+        let screen = Rect::new(0, 0, 96, 32);
+        let stride = 96 * 4;
+        let heights = [12u8; 80];
+        let drift = DriftSegment {
+            owner: WindowId(8),
+            x0: 8,
+            y: 24,
+            contour_start: 0,
+            contour_len: heights.len() as u32,
+        };
+
+        let mut renders = Vec::with_capacity(WinterTheme::ALL.len());
+        for theme in WinterTheme::ALL {
+            let mut bytes = vec![0u8; 32 * stride];
+            draw_sculpted_drift_with_theme(
+                &drift,
+                &heights,
+                theme,
+                &mut BgraTarget {
+                    screen,
+                    stride,
+                    bytes: &mut bytes,
+                },
+            );
+            assert_premul_invariant(&bytes);
+            assert!(bytes[23 * stride + 40 * 4 + 3] > 0);
+            renders.push(bytes);
+        }
+
+        for i in 0..renders.len() {
+            for j in (i + 1)..renders.len() {
+                assert_ne!(
+                    renders[i],
+                    renders[j],
+                    "drift themes {:?} and {:?} must be visually distinct",
+                    WinterTheme::ALL[i],
+                    WinterTheme::ALL[j]
+                );
+            }
+        }
     }
 }
