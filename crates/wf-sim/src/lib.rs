@@ -203,7 +203,7 @@ impl Simulation {
                         {
                             // Preserve top-edge snow and jitter stash across paused bottom/right-only resize.
                             let old_width = owner.cells.len();
-                            reconcile_jitter_stash_on_resize(
+                            let _ = reconcile_jitter_stash_on_resize(
                                 &mut owner.cells,
                                 &mut owner.jitter_stash,
                                 owner.rect.left,
@@ -237,40 +237,60 @@ impl Simulation {
                         && surface.rect.top == owner.rect.top
                     {
                         let old_width = owner.cells.len();
-                        if width < old_width {
-                            Self::detach_cells_slice(
+                        let mut trimmed = if width < old_width {
+                            collect_non_zero_slice(
                                 owner.rect.left + width as i32,
-                                owner.rect.top,
                                 &owner.cells[width..],
-                                &mut self.detached,
-                                &mut self.rng,
-                                self.config.detach_ttl_secs,
-                                self.paused,
-                            );
-                        }
-                        reconcile_jitter_stash_on_resize(
+                            )
+                        } else {
+                            Vec::new()
+                        };
+                        let pruned_stash = reconcile_jitter_stash_on_resize(
                             &mut owner.cells,
                             &mut owner.jitter_stash,
                             owner.rect.left,
                             old_width,
                             width,
                         );
+                        merge_columns(&mut trimmed, pruned_stash);
+                        if !trimmed.is_empty() {
+                            trimmed.sort_unstable_by_key(|&(x, _)| x);
+                            Self::detach_columns(
+                                owner.rect.top,
+                                &trimmed,
+                                &mut self.detached,
+                                &mut self.rng,
+                                self.config.detach_ttl_secs,
+                                self.paused,
+                            );
+                        }
                         owner.caps.resize(width, 0);
                         owner.rect = surface.rect;
                     } else {
                         let dx = i64::from(surface.rect.left) - i64::from(owner.anchor_left);
                         let dy = i64::from(surface.rect.top) - i64::from(owner.anchor_top);
                         if dx.abs() <= 1 && dy.abs() <= 1 {
-                            // Debounce 1px DWM jitter while preserving edge columns across round trips.
-                            let (shifted, new_stash) = shift_cells_for_jitter(
+                            // Debounce 1px DWM jitter while preserving edge columns across round trips
+                            // and detaching any columns trimmed by a simultaneous shrink.
+                            let shifted_result = shift_cells_for_jitter(
                                 &owner.cells,
                                 &owner.jitter_stash,
                                 owner.rect.left,
                                 surface.rect.left,
                                 width,
                             );
-                            owner.cells = shifted;
-                            owner.jitter_stash = new_stash;
+                            if !shifted_result.trimmed.is_empty() {
+                                Self::detach_columns(
+                                    owner.rect.top,
+                                    &shifted_result.trimmed,
+                                    &mut self.detached,
+                                    &mut self.rng,
+                                    self.config.detach_ttl_secs,
+                                    self.paused,
+                                );
+                            }
+                            owner.cells = shifted_result.cells;
+                            owner.jitter_stash = shifted_result.stash;
                             owner.caps.resize(width, 0);
                             owner.rect = surface.rect;
                         } else {
@@ -388,27 +408,23 @@ impl Simulation {
         ttl: f32,
         paused: bool,
     ) {
-        Self::detach_cells_slice(
-            owner.rect.left,
-            owner.rect.top,
-            &owner.cells,
-            detached,
-            rng,
-            ttl,
-            paused,
-        );
+        let mut cols = collect_non_zero_slice(owner.rect.left, &owner.cells);
+        merge_columns(&mut cols, owner.jitter_stash.iter().copied());
+        if !cols.is_empty() {
+            cols.sort_unstable_by_key(|&(x, _)| x);
+            Self::detach_columns(owner.rect.top, &cols, detached, rng, ttl, paused);
+        }
     }
 
-    fn detach_cells_slice(
-        start_x: i32,
+    fn detach_columns(
         top_y: i32,
-        cells: &[u8],
+        cols: &[(i32, u8)],
         detached: &mut Vec<DetachedFlake>,
         rng: &mut SplitMix64,
         ttl: f32,
         paused: bool,
     ) {
-        let non_zero: usize = cells.iter().filter(|&&h| h > 0).count();
+        let non_zero: usize = cols.iter().filter(|&&(_, h)| h > 0).count();
         if non_zero == 0 {
             return;
         }
@@ -417,24 +433,23 @@ impl Simulation {
         let mut seen_non_zero = 0usize;
         let old_y = top_y as f32;
 
-        for (i, &height) in cells.iter().enumerate() {
+        for &(col_x, height) in cols {
             if height == 0 {
                 continue;
             }
             if seen_non_zero.is_multiple_of(stride) {
-                let x = (start_x + i as i32) as f32;
                 let (vx, vy) = if paused {
                     (0.0, 24.0)
                 } else {
                     (rng.range_f32(-18.0, 18.0), rng.range_f32(10.0, 45.0))
                 };
                 detached.push(DetachedFlake {
-                    x,
+                    x: col_x as f32,
                     y: old_y,
                     vx,
                     vy,
                     radius: (1.6 + f32::from(height) * 0.15).min(4.2),
-                    sprite: ((i as u8) & 3),
+                    sprite: (col_x.rem_euclid(4) as u8),
                     alpha: 230,
                     ttl,
                     max_ttl: ttl.max(0.05),
@@ -749,17 +764,46 @@ fn is_flake_within_monitors(x: f32, y: f32, monitors: &[Rect]) -> bool {
     }
 }
 
+fn collect_non_zero_slice(start_x: i32, cells: &[u8]) -> Vec<(i32, u8)> {
+    cells
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &h)| (h > 0).then_some((start_x + i as i32, h)))
+        .collect()
+}
+
+fn merge_columns(dst: &mut Vec<(i32, u8)>, cols: impl IntoIterator<Item = (i32, u8)>) {
+    for (sx, h) in cols {
+        if h == 0 {
+            continue;
+        }
+        if let Some(existing) = dst.iter_mut().find(|(x, _)| *x == sx) {
+            existing.1 = existing.1.max(h);
+        } else {
+            dst.push((sx, h));
+        }
+    }
+}
+
+struct JitterShiftResult {
+    cells: Vec<u8>,
+    stash: Vec<(i32, u8)>,
+    trimmed: Vec<(i32, u8)>,
+}
+
 fn shift_cells_for_jitter(
     cells: &[u8],
     stash: &[(i32, u8)],
     old_left: i32,
     new_left: i32,
     new_width: usize,
-) -> (Vec<u8>, Vec<(i32, u8)>) {
+) -> JitterShiftResult {
     let mut shifted = vec![0u8; new_width];
     let mut new_stash: Vec<(i32, u8)> = Vec::new();
+    let mut trimmed: Vec<(i32, u8)> = Vec::new();
     let new_left_64 = i64::from(new_left);
     let new_right_64 = new_left_64 + new_width as i64;
+    let allow_right_stash = new_width >= cells.len();
 
     let mut push_cell = |sx_64: i64, h: u8| {
         if h == 0 {
@@ -769,13 +813,19 @@ fn shift_cells_for_jitter(
         if rel >= 0 && rel < new_width as i64 {
             let idx = rel as usize;
             shifted[idx] = shifted[idx].max(h);
-        } else if (sx_64 == new_left_64 - 1 || sx_64 == new_right_64)
+        } else if (sx_64 == new_left_64 - 1 || (sx_64 == new_right_64 && allow_right_stash))
             && let Ok(sx) = i32::try_from(sx_64)
         {
             if let Some(existing) = new_stash.iter_mut().find(|(x, _)| *x == sx) {
                 existing.1 = existing.1.max(h);
             } else {
                 new_stash.push((sx, h));
+            }
+        } else if let Ok(sx) = i32::try_from(sx_64) {
+            if let Some(existing) = trimmed.iter_mut().find(|(x, _)| *x == sx) {
+                existing.1 = existing.1.max(h);
+            } else {
+                trimmed.push((sx, h));
             }
         }
     };
@@ -787,7 +837,12 @@ fn shift_cells_for_jitter(
         push_cell(i64::from(sx), h);
     }
 
-    (shifted, new_stash)
+    trimmed.sort_unstable_by_key(|&(x, _)| x);
+    JitterShiftResult {
+        cells: shifted,
+        stash: new_stash,
+        trimmed,
+    }
 }
 
 fn reconcile_jitter_stash_on_resize(
@@ -796,13 +851,14 @@ fn reconcile_jitter_stash_on_resize(
     left: i32,
     old_width: usize,
     new_width: usize,
-) {
+) -> Vec<(i32, u8)> {
     cells.resize(new_width, 0);
     if new_width == old_width {
-        return;
+        return Vec::new();
     }
     let left_64 = i64::from(left);
     let new_right_64 = left_64 + new_width as i64;
+    let mut pruned = Vec::new();
     if new_width > old_width {
         stash.retain(|&(sx, h)| {
             let rel = i64::from(sx) - left_64;
@@ -815,8 +871,17 @@ fn reconcile_jitter_stash_on_resize(
             }
         });
     } else {
-        stash.retain(|&(sx, _)| i64::from(sx) < new_right_64);
+        let mut kept = Vec::with_capacity(stash.len());
+        for &(sx, h) in stash.iter() {
+            if i64::from(sx) < new_right_64 {
+                kept.push((sx, h));
+            } else if h > 0 {
+                pruned.push((sx, h));
+            }
+        }
+        *stash = kept;
     }
+    pruned
 }
 
 fn deposit_and_relax(owner: &mut OwnerPile, hit_x: i32) {
@@ -2329,5 +2394,171 @@ mod tests {
             }],
         });
         assert_eq!(sim_shrink.owner_drift_mass(id), 0);
+    }
+
+    #[test]
+    fn stashed_edge_snow_detaches_on_drag_shrink_and_combined_jitter_shrink() {
+        let mut sim = Simulation::with_config(47, static_sim_config());
+        let id = WindowId(95);
+        let occluder_id = WindowId(96);
+
+        // 1) Drag after jitter: settle ONLY on left edge x=100 (occluding [101, 200)), stash x=100 via +1px jitter,
+        //    then drag +1px more to x=102 -> stashed x=100 must detach at x=100!
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![
+                WindowSurface {
+                    id: occluder_id,
+                    rect: Rect::new(101, 80, 200, 200),
+                    can_settle: false,
+                },
+                WindowSurface {
+                    id,
+                    rect: Rect::new(100, 120, 200, 320),
+                    can_settle: true,
+                },
+            ],
+        });
+        sim.spawn_ambient_flake(test_flake(100.0, 115.0), 0.0, 120.0);
+        sim.step(0.1);
+        assert!(sim.owner_drift_mass(id) > 0);
+
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![
+                WindowSurface {
+                    id: occluder_id,
+                    rect: Rect::new(102, 80, 201, 200),
+                    can_settle: false,
+                },
+                WindowSurface {
+                    id,
+                    rect: Rect::new(101, 120, 201, 320),
+                    can_settle: true,
+                },
+            ],
+        });
+        assert_eq!(sim.owner_drift_mass(id), 0);
+        assert_eq!(sim.detached_count(), 0);
+
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface {
+                id,
+                rect: Rect::new(102, 120, 202, 320),
+                can_settle: true,
+            }],
+        });
+        assert_eq!(sim.detached_count(), 1);
+        assert!((sim.frame().flakes[0].x - 100.0).abs() < 0.01);
+
+        // 2) Running shrink after jitter: settle ONLY on right edge x=199, jitter left [99, 199) to stash x=199,
+        //    then shrink right edge [99, 180) -> stashed x=199 must detach!
+        let mut sim_shrink = Simulation::with_config(48, static_sim_config());
+        sim_shrink.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![
+                WindowSurface {
+                    id: occluder_id,
+                    rect: Rect::new(100, 80, 199, 200),
+                    can_settle: false,
+                },
+                WindowSurface {
+                    id,
+                    rect: Rect::new(100, 120, 200, 320),
+                    can_settle: true,
+                },
+            ],
+        });
+        sim_shrink.spawn_ambient_flake(test_flake(199.0, 115.0), 0.0, 120.0);
+        sim_shrink.step(0.1);
+        assert!(sim_shrink.owner_drift_mass(id) > 0);
+
+        sim_shrink.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![
+                WindowSurface {
+                    id: occluder_id,
+                    rect: Rect::new(99, 80, 198, 200),
+                    can_settle: false,
+                },
+                WindowSurface {
+                    id,
+                    rect: Rect::new(99, 120, 199, 320),
+                    can_settle: true,
+                },
+            ],
+        });
+        assert_eq!(sim_shrink.owner_drift_mass(id), 0);
+        assert_eq!(sim_shrink.detached_count(), 0);
+
+        sim_shrink.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface {
+                id,
+                rect: Rect::new(99, 120, 180, 320),
+                can_settle: true,
+            }],
+        });
+        assert_eq!(sim_shrink.detached_count(), 1);
+        assert!((sim_shrink.frame().flakes[0].x - 199.0).abs() < 0.01);
+
+        // 3) Simultaneous 1px jitter + right-edge shrink: [100, 200) -> [99, 180) in one snapshot
+        //    must detach columns >= 180 (both x=180 and x=195) and never resurrect on regrowth.
+        let mut sim_combo = Simulation::with_config(49, static_sim_config());
+        sim_combo.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface {
+                id,
+                rect: Rect::new(100, 120, 200, 320),
+                can_settle: true,
+            }],
+        });
+        sim_combo.spawn_ambient_flake(test_flake(180.0, 115.0), 0.0, 120.0);
+        sim_combo.spawn_ambient_flake(test_flake(195.0, 115.0), 0.0, 120.0);
+        sim_combo.step(0.1);
+        assert!(sim_combo.owner_drift_mass(id) > 0);
+
+        sim_combo.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface {
+                id,
+                rect: Rect::new(99, 120, 180, 320),
+                can_settle: true,
+            }],
+        });
+        assert!(sim_combo.detached_count() >= 2);
+        assert!(
+            sim_combo
+                .frame()
+                .flakes
+                .iter()
+                .any(|f| (f.x - 180.0).abs() < 0.01)
+        );
+        assert!(
+            sim_combo
+                .frame()
+                .flakes
+                .iter()
+                .any(|f| (f.x - 195.0).abs() < 0.01)
+        );
+
+        sim_combo.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface {
+                id,
+                rect: Rect::new(99, 120, 205, 320),
+                can_settle: true,
+            }],
+        });
+        assert!(
+            sim_combo
+                .frame()
+                .drifts
+                .iter()
+                .all(|d| d.owner != id || d.x1 <= 180),
+            "shrunk columns >= 180 must not resurrect on regrowth: {:?}",
+            sim_combo.frame().drifts
+        );
     }
 }
