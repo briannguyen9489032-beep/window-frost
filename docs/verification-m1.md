@@ -12,16 +12,16 @@ Per ArtCraft Craft Contrib RFC-0052's verified-surface rule ([issue #24](https:/
 | `cargo test --workspace --locked` (`wf-sim`) | Z-order partial/full/swapped occlusion, occluder-only windows, monitor gaps & negative x, upward drift clipping under higher-z windows, monitor-top clearance & vertical/staggered seam checks, extreme negative foreground bottom overflow guard, swept hit + right-endpoint exclusion + frontmost tie-break, move/resize single detach & aging out, vanished owner purge & fresh ID isolation, newly covered cell purge, paused zero-RNG & resume reconciliation | PASS | 13 passed, 0 failed (debug & release `--locked`) |
 | `cargo test --workspace --locked` (`wf-render`) | Negative-origin BGRA offset, premultiplied alpha invariant for flakes/drifts, out-of-bounds/clipped rendering & padding preservation, buffer clear, stride/buffer overflow fail-closed, clamped drift zero-alpha inside foreground rects | PASS | 6 passed, 0 failed (debug & release `--locked`) |
 | `cargo test --workspace --locked` (`wf-win32`) | `IdentityTable` destroy/absence & incomplete-snapshot preservation, `NOTIFYICON_VERSION_4` `LOWORD` event & icon-rect/cursor anchor selection, live physical `EnumDisplayMonitors` & `DesktopTracker::snapshot` smoke checks | PASS | 5 passed, 0 failed (debug & release `--locked`) |
-| `cargo test --workspace --locked` (`wf-app`) | `FramePacer` non-spinning deadline when present expired without step & unpresented update gating | PASS | 2 passed, 0 failed (debug & release `--locked`) |
-| `cargo build --release --target x86_64-pc-windows-msvc --locked` + PE check | Portable GUI binary build (`target/x86_64-pc-windows-msvc/release/window-frost.exe`) | PASS | 355,328 bytes; PE Subsystem `2` (`IMAGE_SUBSYSTEM_WINDOWS_GUI`); OS-only DLL imports (`kernel32`, `ntdll`, `user32`, `gdi32`, `shell32`, `dwmapi`, `oleaut32`, `bcryptprimitives`, `api-ms-win-core-synch-l1-2-0`), zero `VCRUNTIME`/`MSVCP` CRT imports |
+| `cargo test --workspace --locked` (`wf-app`) | `FramePacer` non-spinning deadline when present expired without step, unpresented update gating, and `try_complete_resume` keeping overlay hidden until fresh snapshot succeeds | PASS | 3 passed, 0 failed (debug & release `--locked`) |
+| `cargo build --release --target x86_64-pc-windows-msvc --locked` + PE check | Portable GUI binary build (`target/x86_64-pc-windows-msvc/release/window-frost.exe`) | PASS | 356,352 bytes; PE Subsystem `2` (`IMAGE_SUBSYSTEM_WINDOWS_GUI`); OS-only DLL imports (`kernel32`, `ntdll`, `user32`, `gdi32`, `shell32`, `dwmapi`, `oleaut32`, `bcryptprimitives`, `api-ms-win-core-synch-l1-2-0`), zero `VCRUNTIME`/`MSVCP` CRT imports |
 
 ## Artifact Provenance
 
 Following ArtCraft `craft-common-actions` [PR #149](https://github.com/storytold/craft-common-actions/pull/149), live Windows 11 desktop verification and demo recordings must bind directly to the exact tested binary digest:
 
 - **Artifact:** `target/x86_64-pc-windows-msvc/release/window-frost.exe`
-- **Size:** `355,328` bytes
-- **SHA-256:** `f08acd2c3924dddfbc27c66470230c3ea9973feee9e3181b1157d8b772105987`
+- **Size:** `356,352` bytes
+- **SHA-256:** `26285bbe88c2403406efa667975c5ca1152492114f217a4d123ac8b3370de3f8`
 - **PE Subsystem:** `2` (`IMAGE_SUBSYSTEM_WINDOWS_GUI`, static CRT)
 
 ## Actual Windows 11 Desktop Observations

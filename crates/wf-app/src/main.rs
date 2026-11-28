@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use wf_core::SceneSource;
+use wf_core::{Frame, Rect, SceneSource};
 use wf_render::SoftwareRasterizer;
 use wf_sim::Simulation;
 use wf_win32::{DesktopTracker, OverlayPresenter, TrayCommand, TrayHost};
@@ -15,6 +15,13 @@ const PRESENT_INTERVAL: Duration = Duration::from_millis(33);
 const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(50);
 const PAUSED_WAIT_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_CATCHUP: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunMode {
+    Running,
+    Paused,
+    Resuming,
+}
 
 #[derive(Debug, Clone)]
 struct FramePacer {
@@ -92,6 +99,25 @@ impl FramePacer {
     }
 }
 
+fn try_complete_resume<S, F>(
+    tracker: &mut S,
+    sim: &mut Simulation,
+    on_ready: F,
+) -> Result<bool, Box<dyn std::error::Error>>
+where
+    S: SceneSource,
+    F: FnOnce(&[Rect], Frame<'_>) -> Result<(), Box<dyn std::error::Error>>,
+{
+    let Ok(fresh) = tracker.snapshot() else {
+        return Ok(false);
+    };
+    let monitors = fresh.monitors.clone();
+    sim.apply_scene(fresh);
+    sim.set_paused(false);
+    on_ready(&monitors, sim.frame())?;
+    Ok(true)
+}
+
 fn initial_seed() -> u64 {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -114,6 +140,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     sim.apply_scene(initial_scene);
     presenter.render_and_present(&mut rasterizer, sim.frame())?;
 
+    let mut mode = RunMode::Running;
     let mut pacer = FramePacer::new(Instant::now());
 
     loop {
@@ -124,30 +151,31 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         for cmd in commands {
             match cmd {
                 TrayCommand::Quit => return Ok(()),
-                TrayCommand::TogglePause => {
-                    if !sim.is_paused() {
+                TrayCommand::TogglePause => match mode {
+                    RunMode::Running => {
                         sim.set_paused(true);
                         tray.set_paused(true);
                         presenter.set_visible(false);
                         pacer.reset_after_pause_or_menu(Instant::now());
-                    } else {
-                        if let Ok(fresh) = tracker.snapshot() {
-                            presenter.sync_monitors(&fresh.monitors)?;
-                            sim.apply_scene(fresh);
-                        }
-                        sim.set_paused(false);
-                        tray.set_paused(false);
-                        presenter.render_and_present(&mut rasterizer, sim.frame())?;
-                        presenter.set_visible(true);
-                        pacer.reset_after_pause_or_menu(Instant::now());
+                        mode = RunMode::Paused;
                     }
-                }
+                    RunMode::Paused => {
+                        mode = RunMode::Resuming;
+                    }
+                    RunMode::Resuming => {
+                        sim.set_paused(true);
+                        tray.set_paused(true);
+                        presenter.set_visible(false);
+                        pacer.reset_after_pause_or_menu(Instant::now());
+                        mode = RunMode::Paused;
+                    }
+                },
                 TrayCommand::DisplayChanged => {
                     if let Ok(fresh) = tracker.snapshot() {
                         presenter.sync_monitors(&fresh.monitors)?;
                         sim.apply_scene(fresh);
                     }
-                    if !sim.is_paused() {
+                    if mode == RunMode::Running {
                         presenter.render_and_present(&mut rasterizer, sim.frame())?;
                     }
                     pacer.reset_after_pause_or_menu(Instant::now());
@@ -155,12 +183,33 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        if sim.is_paused() {
-            if !wf_win32::pump_messages_until(Instant::now() + PAUSED_WAIT_INTERVAL) {
-                return Ok(());
+        match mode {
+            RunMode::Paused => {
+                if !wf_win32::pump_messages_until(Instant::now() + PAUSED_WAIT_INTERVAL) {
+                    return Ok(());
+                }
+                pacer.reset_after_pause_or_menu(Instant::now());
+                continue;
             }
-            pacer.reset_after_pause_or_menu(Instant::now());
-            continue;
+            RunMode::Resuming => {
+                let completed = try_complete_resume(&mut tracker, &mut sim, |monitors, frame| {
+                    presenter.sync_monitors(monitors)?;
+                    presenter.render_and_present(&mut rasterizer, frame)?;
+                    presenter.set_visible(true);
+                    Ok(())
+                })?;
+                if completed {
+                    tray.set_paused(false);
+                    pacer.reset_after_pause_or_menu(Instant::now());
+                    mode = RunMode::Running;
+                } else {
+                    if !wf_win32::pump_messages_until(Instant::now() + SNAPSHOT_INTERVAL) {
+                        return Ok(());
+                    }
+                    continue;
+                }
+            }
+            RunMode::Running => {}
         }
 
         if had_commands {
@@ -209,6 +258,23 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
+    use wf_core::{Flake, Scene, WindowId, WindowSurface};
+    use wf_sim::SimConfig;
+
+    struct ScriptedSceneSource {
+        responses: VecDeque<Result<Scene, &'static str>>,
+    }
+
+    impl SceneSource for ScriptedSceneSource {
+        type Error = &'static str;
+
+        fn snapshot(&mut self) -> Result<Scene, Self::Error> {
+            self.responses
+                .pop_front()
+                .unwrap_or(Err("no scripted scene"))
+        }
+    }
 
     #[test]
     fn next_deadline_does_not_spin_when_present_expired_without_step() {
@@ -241,5 +307,75 @@ mod tests {
 
         assert!(!pacer.due_present(now));
         assert_eq!(pacer.next_deadline(now), t0 + PRESENT_INTERVAL);
+    }
+
+    #[test]
+    fn resume_keeps_overlay_hidden_until_fresh_snapshot_succeeds() {
+        let monitor = Rect::new(0, 0, 1920, 1080);
+        let mut sim = Simulation::with_config(
+            123,
+            SimConfig {
+                auto_spawn: false,
+                ..SimConfig::default()
+            },
+        );
+        sim.apply_scene(Scene {
+            monitors: vec![monitor],
+            surfaces: vec![WindowSurface {
+                id: WindowId(1),
+                rect: Rect::new(100, 150, 300, 350),
+                can_settle: true,
+            }],
+        });
+        sim.spawn_ambient_flake(
+            Flake {
+                x: 200.0,
+                y: 145.0,
+                radius: 2.5,
+                sprite: 0,
+                alpha: 255,
+            },
+            0.0,
+            120.0,
+        );
+        sim.step(0.1);
+        assert!(sim.owner_drift_mass(WindowId(1)) > 0);
+
+        sim.set_paused(true);
+        let rng_before = sim.rng_state();
+        let mut tracker = ScriptedSceneSource {
+            responses: VecDeque::from([
+                Err("transient incomplete z-order walk"),
+                Ok(Scene {
+                    monitors: vec![monitor],
+                    surfaces: vec![],
+                }),
+            ]),
+        };
+
+        // Failed resume snapshot keeps simulation paused and never presents stale scene.
+        let mut ready_calls = 0usize;
+        let first = try_complete_resume(&mut tracker, &mut sim, |_, _| {
+            ready_calls += 1;
+            Ok(())
+        })
+        .expect("transient Err should request retry rather than fatal error");
+        assert!(!first);
+        assert!(sim.is_paused());
+        assert_eq!(ready_calls, 0);
+        assert_eq!(sim.rng_state(), rng_before);
+        assert!(!sim.frame().drifts.is_empty());
+
+        // Subsequent successful snapshot reconciles stale anchors before revealing overlay.
+        let second = try_complete_resume(&mut tracker, &mut sim, |monitors, frame| {
+            ready_calls += 1;
+            assert_eq!(monitors, &[monitor]);
+            assert!(frame.drifts.is_empty());
+            Ok(())
+        })
+        .expect("reconciled resume should succeed");
+        assert!(second);
+        assert!(!sim.is_paused());
+        assert_eq!(ready_calls, 1);
     }
 }

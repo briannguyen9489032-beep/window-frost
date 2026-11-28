@@ -387,7 +387,7 @@ mod imp {
     /// Hidden top-level owner window managing the Windows system tray icon and menu.
     pub struct TrayHost {
         hwnd: HWND,
-        state: Box<RefCell<TrayState>>,
+        state: *mut RefCell<TrayState>,
     }
 
     impl TrayHost {
@@ -396,14 +396,14 @@ mod imp {
             let hinstance = ensure_tray_class()?;
             let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
             let icon = create_frost_icon()?;
-            let state = Box::new(RefCell::new(TrayState {
-                commands: Vec::new(),
-                paused: false,
-                menu_open: false,
-                taskbar_created_msg,
-                icon,
-            }));
-            let state_ptr: *const RefCell<TrayState> = &*state;
+            let state_ptr: *mut RefCell<TrayState> =
+                Box::into_raw(Box::new(RefCell::new(TrayState {
+                    commands: Vec::new(),
+                    paused: false,
+                    menu_open: false,
+                    taskbar_created_msg,
+                    icon,
+                })));
 
             // Hidden top-level window (NOT HWND_MESSAGE) so broadcasts like TaskbarCreated arrive.
             let hwnd = unsafe {
@@ -425,6 +425,7 @@ mod imp {
             .map_err(|e| {
                 unsafe {
                     let _ = DestroyIcon(icon);
+                    drop(Box::from_raw(state_ptr));
                 }
                 Win32Error::from_windows("CreateWindowExW(tray) failed", e)
             })?;
@@ -434,29 +435,46 @@ mod imp {
                     let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     let _ = DestroyWindow(hwnd);
                     let _ = DestroyIcon(icon);
+                    drop(Box::from_raw(state_ptr));
                 }
                 return Err(err);
             }
 
-            Ok(Self { hwnd, state })
+            Ok(Self {
+                hwnd,
+                state: state_ptr,
+            })
         }
 
         /// Drains pending tray and display commands.
         pub fn take_commands(&mut self) -> Vec<TrayCommand> {
-            std::mem::take(&mut self.state.borrow_mut().commands)
+            if self.state.is_null() {
+                return Vec::new();
+            }
+            let cell = unsafe { &*self.state };
+            std::mem::take(&mut cell.borrow_mut().commands)
         }
 
         /// Updates the tray tooltip and menu pause/resume state.
         pub fn set_paused(&mut self, paused: bool) {
-            self.state.borrow_mut().paused = paused;
+            if self.state.is_null() {
+                return;
+            }
+            {
+                let cell = unsafe { &*self.state };
+                cell.borrow_mut().paused = paused;
+            }
             update_tray_tip(self.hwnd, paused);
         }
     }
 
     impl Drop for TrayHost {
         fn drop(&mut self) {
-            let icon = {
-                let mut st = self.state.borrow_mut();
+            let icon = if self.state.is_null() {
+                HICON::default()
+            } else {
+                let cell = unsafe { &*self.state };
+                let mut st = cell.borrow_mut();
                 let ic = st.icon;
                 st.icon = HICON::default();
                 ic
@@ -476,6 +494,10 @@ mod imp {
                 }
                 if !icon.0.is_null() {
                     let _ = DestroyIcon(icon);
+                }
+                if !self.state.is_null() {
+                    drop(Box::from_raw(self.state));
+                    self.state = std::ptr::null_mut();
                 }
             }
         }
