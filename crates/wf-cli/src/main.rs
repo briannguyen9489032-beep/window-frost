@@ -3,11 +3,12 @@
 mod backdrop;
 mod png;
 
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use backdrop::{Theme, render_synthetic_backdrop};
+use backdrop::{Theme, draw_cursor_arrow, render_synthetic_backdrop};
 use png::{composite_premul_bgra_over_backdrop, encode_rgba_png};
 use wf_core::config::DEFAULT_FROST_VIGNETTE;
 use wf_core::{
@@ -445,6 +446,343 @@ fn parse_render_args(args: &[String]) -> Result<(RenderOptions, PathBuf), String
     Ok((options, out_path))
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct CaptureMotionOptions {
+    theme: Theme,
+    winter_theme: WinterTheme,
+    preset: WeatherPreset,
+    frost: f32,
+    snapshot_every: usize,
+    raw_out: Option<PathBuf>,
+    storyboard_out: Option<PathBuf>,
+}
+
+impl Default for CaptureMotionOptions {
+    fn default() -> Self {
+        Self {
+            theme: Theme::Dark,
+            winter_theme: WinterTheme::ClassicFrost,
+            preset: WeatherPreset::WinterStorm,
+            frost: DEFAULT_FROST_VIGNETTE,
+            snapshot_every: 2,
+            raw_out: None,
+            storyboard_out: None,
+        }
+    }
+}
+
+fn parse_capture_motion_args(args: &[String]) -> Result<CaptureMotionOptions, String> {
+    let mut options = CaptureMotionOptions::default();
+    let mut idx = 0usize;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--theme" => {
+                idx += 1;
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| "--theme requires a value".to_string())?;
+                options.theme = Theme::parse(val)?;
+            }
+            "--winter-theme" => {
+                idx += 1;
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| "--winter-theme requires a value".to_string())?;
+                options.winter_theme = WinterTheme::from_id(val)
+                    .ok_or_else(|| format!("unknown winter theme '{val}'"))?;
+            }
+            "--preset" => {
+                idx += 1;
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| "--preset requires a value".to_string())?;
+                options.preset =
+                    WeatherPreset::from_id(val).ok_or_else(|| format!("unknown preset '{val}'"))?;
+            }
+            "--frost" => {
+                options.frost = parse_finite_f32_arg(args, &mut idx, "--frost")?;
+            }
+            "--snapshot-every" => {
+                idx += 1;
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| "--snapshot-every requires a value".to_string())?;
+                let parsed = val
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --snapshot-every value '{val}': {e}"))?;
+                if parsed == 0 {
+                    return Err("--snapshot-every must be >= 1".to_string());
+                }
+                options.snapshot_every = parsed;
+            }
+            "--raw-out" => {
+                idx += 1;
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| "--raw-out requires a path".to_string())?;
+                options.raw_out = Some(PathBuf::from(val));
+            }
+            "--storyboard-out" => {
+                idx += 1;
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| "--storyboard-out requires a path".to_string())?;
+                options.storyboard_out = Some(PathBuf::from(val));
+            }
+            other => return Err(format!("unknown capture-motion flag: {other}")),
+        }
+        idx += 1;
+    }
+
+    if options.raw_out.is_none() && options.storyboard_out.is_none() {
+        return Err(
+            "capture-motion requires at least one of --raw-out or --storyboard-out".to_string(),
+        );
+    }
+    Ok(options)
+}
+
+fn ensure_parent_dir(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create output directory: {e}"))?;
+    }
+    Ok(())
+}
+
+fn downsample_4x_into_tile(
+    src_rgba: &[u8],
+    src_w: usize,
+    dst_rgba: &mut [u8],
+    dst_w: usize,
+    tile_col: usize,
+    tile_row: usize,
+) {
+    let tile_w = src_w / 4;
+    let tile_h = 180usize;
+    let dst_x0 = tile_col * tile_w;
+    let dst_y0 = tile_row * tile_h;
+    for ty in 0..tile_h {
+        let dst_row = (dst_y0 + ty) * dst_w * 4;
+        for tx in 0..tile_w {
+            let mut sum_r = 0u32;
+            let mut sum_g = 0u32;
+            let mut sum_b = 0u32;
+            for sy in 0..4 {
+                let srow = (ty * 4 + sy) * src_w * 4;
+                for sx in 0..4 {
+                    let soff = srow + (tx * 4 + sx) * 4;
+                    sum_r += u32::from(src_rgba[soff]);
+                    sum_g += u32::from(src_rgba[soff + 1]);
+                    sum_b += u32::from(src_rgba[soff + 2]);
+                }
+            }
+            let doff = dst_row + (dst_x0 + tx) * 4;
+            dst_rgba[doff] = ((sum_r + 8) / 16) as u8;
+            dst_rgba[doff + 1] = ((sum_g + 8) / 16) as u8;
+            dst_rgba[doff + 2] = ((sum_b + 8) / 16) as u8;
+            dst_rgba[doff + 3] = 255;
+        }
+    }
+}
+
+fn capture_motion_sequence(
+    options: &CaptureMotionOptions,
+    warmup_frames: usize,
+    total_frames: usize,
+) -> Result<(), String> {
+    const WIDTH: usize = 1280;
+    const HEIGHT: usize = 720;
+    const KEYFRAME_INDICES: [usize; 8] = [90, 192, 270, 348, 408, 468, 540, 630];
+
+    let screen = Rect::new(0, 0, WIDTH as i32, HEIGHT as i32);
+    let mut sim = Simulation::new(0x0057_4631);
+    sim.set_monitor_bottom_fallback(true);
+    let _ = sim.apply_command(Command::SetPreset(options.preset));
+    let _ = sim.apply_command(Command::SetTheme(options.winter_theme));
+    let _ = sim.apply_command(Command::SetFrostVignette(options.frost));
+
+    let mut scene = build_scenario_scene(Scenario::FullShowcase, screen);
+    let snapshot_dt = (options.snapshot_every as f32) / 60.0;
+    sim.apply_scene_with_dt(scene.clone(), snapshot_dt);
+
+    for step_idx in 0..warmup_frames {
+        if step_idx == warmup_frames / 2 {
+            sim.trigger_snowplow_for_test();
+        }
+        sim.step(1.0 / 60.0);
+    }
+
+    let mut raw_writer = if let Some(raw_path) = &options.raw_out {
+        ensure_parent_dir(raw_path)?;
+        let file = File::create(raw_path)
+            .map_err(|e| format!("failed to create {}: {e}", raw_path.display()))?;
+        Some(BufWriter::with_capacity(WIDTH * HEIGHT * 4, file))
+    } else {
+        None
+    };
+
+    let board_w = WIDTH; // 4 * (1280 / 4)
+    let board_h = 360usize; // 2 * (720 / 4)
+    let mut storyboard = options
+        .storyboard_out
+        .as_ref()
+        .map(|_| vec![0u8; board_w * board_h * 4]);
+
+    let stride = WIDTH * 4;
+    let mut overlay = vec![0u8; stride * HEIGHT];
+    let mut raster = SoftwareRasterizer::new();
+
+    let front_start = scene.surfaces[1].rect;
+    let back_rect = scene.surfaces[2].rect;
+    let mut front_fx = front_start.left as f32;
+    let mut front_fy = front_start.top as f32;
+    let front_w = front_start.width();
+    let front_h = front_start.height();
+    let mut shake_origin = front_start;
+
+    for frame_idx in 0..total_frames {
+        let mut cursor_pos: Option<(i32, i32)> = None;
+        let mut front_closed = false;
+
+        if (180..360).contains(&frame_idx) {
+            // Phase B (3.0s..6.0s): steady 400 px/s right + slight downward drag.
+            front_fx += 400.0 / 60.0;
+            front_fy += 90.0 / 60.0;
+            let new_left = (front_fx.round() as i32).clamp(screen.left, screen.right - front_w);
+            let new_top = (front_fy.round() as i32).clamp(screen.top, screen.bottom - front_h);
+            let rect = Rect::new(new_left, new_top, new_left + front_w, new_top + front_h);
+            if let Some(front) = scene.surfaces.get_mut(1) {
+                front.rect = rect;
+            }
+            shake_origin = rect;
+            cursor_pos = Some((rect.left + 160, rect.top + 16));
+            if (frame_idx - 180).is_multiple_of(options.snapshot_every) {
+                sim.apply_scene_with_dt(scene.clone(), snapshot_dt);
+            }
+        } else if (360..510).contains(&frame_idx) {
+            // Phase C (6.0s..8.5s): vigorous 2.5 Hz horizontal shake (+-45 px).
+            let shake_t = (frame_idx - 360) as f32 / 60.0;
+            let dx = (45.0 * (shake_t * std::f32::consts::TAU * 2.5).sin()).round() as i32;
+            let new_left =
+                (shake_origin.left + dx).clamp(screen.left, screen.right - shake_origin.width());
+            let rect = Rect::new(
+                new_left,
+                shake_origin.top,
+                new_left + shake_origin.width(),
+                shake_origin.bottom,
+            );
+            if let Some(front) = scene.surfaces.get_mut(1) {
+                front.rect = rect;
+            }
+            cursor_pos = Some((rect.left + 160, rect.top + 16));
+            if (frame_idx - 360).is_multiple_of(options.snapshot_every) {
+                sim.apply_scene_with_dt(scene.clone(), snapshot_dt);
+            }
+        } else if frame_idx == 510 {
+            // Phase D (8.5s): close/remove front window immediately.
+            if scene.surfaces.len() > 2 {
+                scene.surfaces.remove(1);
+                sim.apply_scene_with_dt(scene.clone(), snapshot_dt);
+            }
+            front_closed = true;
+        } else if (560..640).contains(&frame_idx) {
+            front_closed = true;
+            let u = (frame_idx - 560) as f32 / 79.0;
+            let sweep_x =
+                (back_rect.left as f32 + 60.0 + u * ((back_rect.width() - 120).max(40) as f32))
+                    .round() as i32;
+            let sweep_y = back_rect.top - 4;
+            cursor_pos = Some((sweep_x, sweep_y));
+            sim.apply_cursor(
+                Some(CursorSample {
+                    x: sweep_x,
+                    y: sweep_y,
+                    active: true,
+                }),
+                1.0 / 60.0,
+            );
+        } else if frame_idx > 510 {
+            front_closed = true;
+            if frame_idx == 640 {
+                sim.apply_cursor(None, 1.0 / 60.0);
+            }
+        }
+
+        if frame_idx == 179 && !front_closed {
+            sim.apply_scene_with_dt(scene.clone(), snapshot_dt);
+        }
+
+        sim.step(1.0 / 60.0);
+
+        overlay.fill(0);
+        raster.draw(
+            sim.frame(),
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut overlay,
+            },
+        );
+        let backdrop = render_synthetic_backdrop(&scene, screen, options.theme);
+        let mut composited =
+            composite_premul_bgra_over_backdrop(&overlay, &backdrop, WIDTH, HEIGHT)?;
+        if let Some((cx, cy)) = cursor_pos {
+            draw_cursor_arrow(&mut composited, WIDTH, HEIGHT, cx, cy);
+        } else if !front_closed && let Some(front) = scene.surfaces.get(1) {
+            draw_cursor_arrow(
+                &mut composited,
+                WIDTH,
+                HEIGHT,
+                front.rect.left + 160,
+                front.rect.top + 16,
+            );
+        } else {
+            draw_cursor_arrow(
+                &mut composited,
+                WIDTH,
+                HEIGHT,
+                back_rect.right - 90,
+                back_rect.top - 24,
+            );
+        }
+
+        if let Some(writer) = raw_writer.as_mut() {
+            writer
+                .write_all(&composited)
+                .map_err(|e| format!("failed to write raw frame {frame_idx}: {e}"))?;
+        }
+        if let Some(board) = storyboard.as_mut()
+            && let Some(slot) = KEYFRAME_INDICES.iter().position(|&idx| idx == frame_idx)
+        {
+            downsample_4x_into_tile(&composited, WIDTH, board, board_w, slot % 4, slot / 4);
+        }
+    }
+
+    if let Some(mut writer) = raw_writer {
+        writer
+            .flush()
+            .map_err(|e| format!("failed to flush raw motion video: {e}"))?;
+    }
+    if let (Some(board_path), Some(board)) = (&options.storyboard_out, &storyboard) {
+        ensure_parent_dir(board_path)?;
+        let png = encode_rgba_png(board_w as u32, board_h as u32, board)?;
+        fs::write(board_path, &png)
+            .map_err(|e| format!("failed to write {}: {e}", board_path.display()))?;
+        println!("wrote {} ({} bytes)", board_path.display(), png.len());
+    }
+    if let Some(raw_path) = &options.raw_out {
+        println!(
+            "wrote {} ({} frames @ 1280x720 RGBA)",
+            raw_path.display(),
+            total_frames
+        );
+    }
+    Ok(())
+}
+
 fn run_cli(args: &[String]) -> Result<(), String> {
     let Some(cmd) = args.first().map(String::as_str) else {
         return Err("usage: wf-cli <render|commands|bench> ...".to_string());
@@ -459,6 +797,10 @@ fn run_cli(args: &[String]) -> Result<(), String> {
                 );
             }
             Ok(())
+        }
+        "capture-motion" => {
+            let options = parse_capture_motion_args(&args[1..])?;
+            capture_motion_sequence(&options, 360, 720)
         }
         "render" => {
             let (options, out_path) = parse_render_args(&args[1..])?;
@@ -556,7 +898,8 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        RenderOptions, Scenario, Theme, apply_cli_commands, parse_render_args, render_scenario_png,
+        CaptureMotionOptions, RenderOptions, Scenario, Theme, apply_cli_commands,
+        capture_motion_sequence, parse_capture_motion_args, parse_render_args, render_scenario_png,
         run_benchmark,
     };
     use std::path::PathBuf;
@@ -795,5 +1138,61 @@ mod tests {
         assert!(run_benchmark(0, 180, 8, WeatherPreset::WinterStorm, 10).is_err());
         assert!(run_benchmark(320, 0, 8, WeatherPreset::WinterStorm, 10).is_err());
         assert!(run_benchmark(320, 180, 0, WeatherPreset::WinterStorm, 10).is_err());
+    }
+
+    #[test]
+    fn capture_motion_parses_flags_and_writes_valid_storyboard() {
+        let args: Vec<String> = [
+            "--theme",
+            "light",
+            "--winter-theme",
+            "arctic_aurora",
+            "--preset",
+            "blizzard",
+            "--frost",
+            "0.45",
+            "--snapshot-every",
+            "6",
+            "--raw-out",
+            "plan/motion/test.rgba",
+            "--storyboard-out",
+            "plan/motion/test.png",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let parsed = parse_capture_motion_args(&args).expect("valid capture-motion flags");
+        assert_eq!(parsed.theme, Theme::Light);
+        assert_eq!(parsed.winter_theme, WinterTheme::ArcticAurora);
+        assert_eq!(parsed.preset, WeatherPreset::Blizzard);
+        assert!((parsed.frost - 0.45).abs() <= f32::EPSILON);
+        assert_eq!(parsed.snapshot_every, 6);
+
+        let zero_snap: Vec<String> = ["--snapshot-every", "0", "--storyboard-out", "a.png"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert!(parse_capture_motion_args(&zero_snap).is_err());
+
+        let no_out: Vec<String> = ["--theme", "dark"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert!(parse_capture_motion_args(&no_out).is_err());
+
+        let temp_board = std::env::temp_dir().join("wf-cli-capture-motion-smoke.png");
+        let _ = std::fs::remove_file(&temp_board);
+        capture_motion_sequence(
+            &CaptureMotionOptions {
+                storyboard_out: Some(temp_board.clone()),
+                ..CaptureMotionOptions::default()
+            },
+            10,
+            100,
+        )
+        .expect("smoke capture-motion should succeed");
+        let bytes = std::fs::read(&temp_board).expect("storyboard png written");
+        assert_eq!(&bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        let _ = std::fs::remove_file(&temp_board);
     }
 }

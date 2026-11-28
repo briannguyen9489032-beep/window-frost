@@ -120,3 +120,78 @@ pub fn render_synthetic_backdrop(scene: &Scene, screen: Rect, theme: Theme) -> V
 
     rgba
 }
+
+/// Draws a crisp high-contrast 12x16 arrow pointer over an RGBA buffer with outline for visual QA.
+pub fn draw_cursor_arrow(rgba: &mut [u8], width: usize, height: usize, tip_x: i32, tip_y: i32) {
+    const ARROW: [&[u8]; 16] = [
+        b"#...........",
+        b"##..........",
+        b"#W#.........",
+        b"#WW#........",
+        b"#WWW#.......",
+        b"#WWWW#......",
+        b"#WWWWW#.....",
+        b"#WWWWWW#....",
+        b"#WWWWWWW#...",
+        b"#WWWWWWWW#..",
+        b"#WWWWW####..",
+        b"#WW#WW#.....",
+        b"#W#.#WW#....",
+        b"##..#WW#....",
+        b".....#W#....",
+        b".....##.....",
+    ];
+    let Some(expected_len) = width.checked_mul(height).and_then(|px| px.checked_mul(4)) else {
+        return;
+    };
+    if rgba.len() < expected_len {
+        return;
+    }
+
+    for (row_idx, row_bytes) in ARROW.iter().enumerate() {
+        let py = tip_y.saturating_add(row_idx as i32);
+        if py < 0 || py >= height as i32 {
+            continue;
+        }
+        let row_off = (py as usize) * width * 4;
+        for (col_idx, &cell) in row_bytes.iter().enumerate() {
+            if cell == b'.' {
+                continue;
+            }
+            let px = tip_x.saturating_add(col_idx as i32);
+            if px < 0 || px >= width as i32 {
+                continue;
+            }
+            let off = row_off + (px as usize) * 4;
+            let color = if cell == b'W' {
+                [255, 255, 255, 255]
+            } else {
+                [18, 22, 28, 255]
+            };
+            rgba[off..off + 4].copy_from_slice(&color);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::draw_cursor_arrow;
+
+    #[test]
+    fn draw_cursor_arrow_paints_in_bounds_and_clips_safely_at_edges() {
+        let width = 32usize;
+        let height = 24usize;
+        let mut rgba = vec![0u8; width * height * 4];
+
+        draw_cursor_arrow(&mut rgba, width, height, 8, 4);
+        // Tip outline at (8, 4) and interior white fill at (9, 6).
+        let tip_off = (4 * width + 8) * 4;
+        let fill_off = (6 * width + 9) * 4;
+        assert_eq!(&rgba[tip_off..tip_off + 4], &[18, 22, 28, 255]);
+        assert_eq!(&rgba[fill_off..fill_off + 4], &[255, 255, 255, 255]);
+
+        // Off-edge clipping must not panic or corrupt unrelated buffers.
+        draw_cursor_arrow(&mut rgba, width, height, -4, -3);
+        draw_cursor_arrow(&mut rgba, width, height, 28, 20);
+    }
+}
