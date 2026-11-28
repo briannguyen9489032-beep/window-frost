@@ -8,7 +8,9 @@ mod sprites;
 pub mod toy;
 
 use sprites::{SPRITE_COUNT, SPRITE_SIZE, SpriteMask, build_sprites, flake_tint_bgr};
-use wf_core::{BgraTarget, DirtyRegionState, Flake, Frame, Rasterizer, Rect, WinterTheme};
+use wf_core::{
+    BgraTarget, DepthLayer, DirtyRegionState, Flake, Frame, Rasterizer, Rect, WinterTheme,
+};
 
 /// Tracks the previous rendered bounding box in target pixel coordinates so redundant
 /// full-frame buffer clears can be skipped on sparse updates.
@@ -63,6 +65,7 @@ impl SoftwareRasterizer {
         let sprite = &self.sprites[(flake.sprite as usize) % SPRITE_COUNT];
         let inv_diam = 1.0 / (2.0 * r);
         let (tint_b, tint_g, tint_r) = flake_tint_bgr(theme, flake.depth, flake.sprite);
+        let has_shadow = r >= 2.0 && matches!(flake.depth, DepthLayer::Mid | DepthLayer::Near);
         let rot = if flake.rotation_rad.is_finite() && flake.rotation_rad.abs() > 1e-4 {
             let (s, c) = flake.rotation_rad.sin_cos();
             Some((s, c))
@@ -100,6 +103,21 @@ impl SoftwareRasterizer {
                 let src_a = ((u16::from(mask_alpha) * u16::from(flake.alpha) + 127) / 255) as u8;
                 if src_a == 0 {
                     continue;
+                }
+
+                if has_shadow && lx + 1 < target_w && ly + 1 < target_h {
+                    let shadow_a = ((u16::from(src_a) * 52 + 127) / 255) as u8;
+                    if shadow_a > 0 {
+                        let shadow_offset =
+                            (ly as usize + 1) * target.stride + (lx as usize + 1) * 4;
+                        blend_premul_bgra(
+                            &mut target.bytes[shadow_offset..shadow_offset + 4],
+                            184,
+                            152,
+                            128,
+                            shadow_a,
+                        );
+                    }
                 }
 
                 let offset = row_offset + (lx as usize) * 4;
@@ -165,41 +183,67 @@ impl SoftwareRasterizer {
         dirty: &mut DirtyTracker,
     ) -> Option<Rect> {
         let (_width, height, row_bytes) = validate_target(&target)?;
-        let current_bounds = frame_bounds(frame, target.screen);
+        let ui_scale = if frame.ui_scale.is_finite() {
+            frame.ui_scale.clamp(0.75, 2.5)
+        } else {
+            1.0
+        };
+        let current_dyn_bounds = dynamic_frame_bounds(frame, target.screen);
+        let frost_rects = frost::corner_frost_rects(target.screen, frame.frost_vignette, ui_scale);
+        let has_frost = frost_rects.iter().any(|r| !r.is_empty());
+        let has_content = current_dyn_bounds.is_some() || has_frost;
 
         if dirty.last_screen != Some(target.screen) {
             for y in 0..height {
                 let start = y * target.stride;
                 target.bytes[start..start + row_bytes].fill(0);
             }
-            if current_bounds.is_some() {
+            if has_content {
                 self.draw_primitives(frame, &mut target);
             }
             dirty.last_screen = Some(target.screen);
-            dirty.last_bounds = current_bounds;
+            dirty.last_bounds = current_dyn_bounds;
+            dirty.last_frost_rects = frost_rects;
             return Some(target.screen);
         }
 
-        if let Some(prev) = dirty.last_bounds.and_then(|r| r.intersect(target.screen)) {
-            let lx0 = (prev.left - target.screen.left) as usize;
-            let lx1 = (prev.right - target.screen.left) as usize;
-            let ly0 = (prev.top - target.screen.top) as usize;
-            let ly1 = (prev.bottom - target.screen.top) as usize;
-            let byte_x0 = lx0 * 4;
-            let byte_x1 = lx1 * 4;
-            for ly in ly0..ly1 {
-                let start = ly * target.stride;
-                target.bytes[start + byte_x0..start + byte_x1].fill(0);
+        if let Some(prev) = dirty.last_bounds {
+            clear_screen_rect(&mut target, prev);
+        }
+        for prev_frost in dirty.last_frost_rects {
+            if !prev_frost.is_empty() {
+                clear_screen_rect(&mut target, prev_frost);
             }
         }
 
-        if current_bounds.is_some() {
+        if has_content {
             self.draw_primitives(frame, &mut target);
         }
 
-        let changed = union_rects(dirty.last_bounds, current_bounds);
-        dirty.last_bounds = current_bounds;
+        let mut changed = union_rects(dirty.last_bounds, current_dyn_bounds);
+        for rect in dirty.last_frost_rects.into_iter().chain(frost_rects) {
+            if !rect.is_empty() {
+                expand_bounds(&mut changed, Some(rect));
+            }
+        }
+        dirty.last_bounds = current_dyn_bounds;
+        dirty.last_frost_rects = frost_rects;
         changed
+    }
+}
+
+fn clear_screen_rect(target: &mut BgraTarget<'_>, rect: Rect) {
+    if let Some(clipped) = rect.intersect(target.screen) {
+        let lx0 = (clipped.left - target.screen.left) as usize;
+        let lx1 = (clipped.right - target.screen.left) as usize;
+        let ly0 = (clipped.top - target.screen.top) as usize;
+        let ly1 = (clipped.bottom - target.screen.top) as usize;
+        let byte_x0 = lx0 * 4;
+        let byte_x1 = lx1 * 4;
+        for ly in ly0..ly1 {
+            let start = ly * target.stride;
+            target.bytes[start + byte_x0..start + byte_x1].fill(0);
+        }
     }
 }
 
@@ -267,7 +311,7 @@ fn expand_bounds(acc: &mut Option<Rect>, candidate: Option<Rect>) {
     *acc = union_rects(*acc, candidate);
 }
 
-fn frame_bounds(frame: Frame<'_>, screen: Rect) -> Option<Rect> {
+fn dynamic_frame_bounds(frame: Frame<'_>, screen: Rect) -> Option<Rect> {
     if screen.is_empty() {
         return None;
     }
@@ -281,14 +325,6 @@ fn frame_bounds(frame: Frame<'_>, screen: Rect) -> Option<Rect> {
         1.0
     };
     let mut bounds: Option<Rect> = None;
-
-    if frame.frost_vignette.is_finite() && frame.frost_vignette > 0.005 {
-        for rect in frost::corner_frost_rects(screen, frame.frost_vignette, ui_scale) {
-            if !rect.is_empty() {
-                expand_bounds(&mut bounds, Some(rect));
-            }
-        }
-    }
 
     for ic in frame.icicles {
         if ic.alpha == 0
@@ -474,8 +510,8 @@ fn frame_bounds(frame: Frame<'_>, screen: Rect) -> Option<Rect> {
                 screen,
                 local_x - r - 1.0,
                 local_y - r - 1.0,
-                local_x + r + 1.0,
-                local_y + r + 1.0,
+                local_x + r + 2.0,
+                local_y + r + 2.0,
             ),
         );
     }
@@ -1817,5 +1853,176 @@ mod tests {
                     .all(|&b| b == 0x6A)
             );
         }
+    }
+
+    #[test]
+    fn draw_dirty_with_corner_frost_and_small_flake_keeps_last_bounds_compact_and_desert_untouched()
+    {
+        use super::DirtyTracker;
+
+        let mut raster = SoftwareRasterizer::new();
+        let mut dirty = DirtyTracker::default();
+        let screen = Rect::new(0, 0, 640, 360);
+        let width = screen.width() as usize;
+        let height = screen.height() as usize;
+        let stride = width * 4;
+
+        let mut dirty_bytes = vec![0u8; height * stride];
+        let mut full_bytes = vec![0u8; height * stride];
+
+        let flake_a = [Flake::basic(320.0, 180.0, 4.0, 1, 230)];
+        let frame_a = Frame {
+            flakes: &flake_a,
+            frost_vignette: 0.30,
+            ui_scale: 1.0,
+            ..Frame::empty()
+        };
+
+        let _ = raster.draw_dirty(
+            frame_a,
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut dirty_bytes,
+            },
+            &mut dirty,
+        );
+        raster.draw(
+            frame_a,
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut full_bytes,
+            },
+        );
+        assert_eq!(dirty_bytes, full_bytes);
+
+        let bounds_a = dirty.last_bounds.expect("flake must set dynamic bounds");
+        assert!(
+            bounds_a.width() <= 16 && bounds_a.height() <= 16,
+            "expected compact last_bounds for single small flake, got {bounds_a:?}"
+        );
+        assert!(dirty.last_frost_rects.iter().all(|r| !r.is_empty()));
+
+        // Seed a sentinel pixel in the quiet desert well outside last_bounds and last_frost_rects.
+        // Frame 2 moves the flake slightly without clearing the desert sentinel.
+        let desert_x = 220usize;
+        let desert_y = 180usize;
+        assert!(!bounds_a.contains(desert_x as i32, desert_y as i32));
+        assert!(
+            !dirty
+                .last_frost_rects
+                .iter()
+                .any(|r| r.contains(desert_x as i32, desert_y as i32))
+        );
+        let desert_off = desert_y * stride + desert_x * 4;
+        let mut probe_bytes = dirty_bytes.clone();
+        probe_bytes[desert_off..desert_off + 4].copy_from_slice(&[11, 22, 33, 44]);
+
+        let flake_b = [Flake::basic(326.0, 184.0, 4.0, 1, 230)];
+        let frame_b = Frame {
+            flakes: &flake_b,
+            frost_vignette: 0.30,
+            ui_scale: 1.0,
+            ..Frame::empty()
+        };
+
+        let mut dirty_probe = dirty;
+        let _ = raster.draw_dirty(
+            frame_b,
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut probe_bytes,
+            },
+            &mut dirty_probe,
+        );
+        assert_eq!(
+            &probe_bytes[desert_off..desert_off + 4],
+            &[11, 22, 33, 44],
+            "draw_dirty must not clear or overwrite center desert pixels outside last_bounds + last_frost_rects"
+        );
+
+        let _ = raster.draw_dirty(
+            frame_b,
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut dirty_bytes,
+            },
+            &mut dirty,
+        );
+        raster.draw(
+            frame_b,
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut full_bytes,
+            },
+        );
+        assert_eq!(dirty_bytes, full_bytes);
+        let bounds_b = dirty.last_bounds.expect("flake must set dynamic bounds");
+        assert!(bounds_b.width() <= 16 && bounds_b.height() <= 16);
+    }
+
+    #[test]
+    fn mid_and_near_flakes_render_subtle_cool_micro_shadow_while_preserving_premul() {
+        use wf_core::DepthLayer;
+
+        let mut raster = SoftwareRasterizer::new();
+        let screen = Rect::new(0, 0, 32, 32);
+        let stride = 32 * 4;
+        let mut near_bytes = vec![0u8; 32 * stride];
+        let mut far_bytes = vec![0u8; 32 * stride];
+
+        // Use sprite 0 (soft orb) at integer center (16, 16) with radius 2.5 -> bounds [13.5, 18.5).
+        // Shadow shifts (+1, +1) into row/col 19 where the orb itself has zero mask alpha.
+        let near_flake = Flake {
+            x: 16.0,
+            y: 16.0,
+            radius: 2.5,
+            sprite: 0,
+            alpha: 255,
+            depth: DepthLayer::Near,
+            rotation_rad: 0.0,
+            flutter_phase_rad: 0.0,
+        };
+        let far_flake = Flake {
+            depth: DepthLayer::Far,
+            ..near_flake
+        };
+
+        raster.draw(
+            Frame {
+                flakes: &[near_flake],
+                ..Frame::empty()
+            },
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut near_bytes,
+            },
+        );
+        raster.draw(
+            Frame {
+                flakes: &[far_flake],
+                ..Frame::empty()
+            },
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut far_bytes,
+            },
+        );
+
+        assert_premul_invariant(&near_bytes);
+        assert_premul_invariant(&far_bytes);
+
+        // Pixel (17, 18) is outside the [13.5, 18.5) orb vertical span, touched only by (+1,+1) shadow from (16, 17).
+        let shadow_off = 18 * stride + 17 * 4;
+        let far_px = &far_bytes[shadow_off..shadow_off + 4];
+        let near_px = &near_bytes[shadow_off..shadow_off + 4];
+        assert_eq!(far_px[3], 0);
+        assert!(near_px[3] > 0 && near_px[0] >= near_px[2]);
     }
 }
