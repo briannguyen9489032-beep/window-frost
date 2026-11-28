@@ -48,7 +48,7 @@ impl SoftwareRasterizer {
             // Taper ends gently over up to 5 px while keeping wide spans flat-topped.
             let edge_px = ((world_x - drift.x0).min(drift.x1 - 1 - world_x) + 1) as f32;
             let shoulder = (edge_px / 5.0).clamp(0.35, 1.0);
-            let col_h = ((max_h as f32) * shoulder).ceil() as i32;
+            let col_h = (((max_h as f32) * shoulder).ceil() as i32).min(max_h);
 
             let y_start = (base_y - col_h).max(0);
             let y_end = base_y.min(target_h);
@@ -139,8 +139,13 @@ impl Rasterizer for SoftwareRasterizer {
         }
         let width = target.screen.width() as usize;
         let height = target.screen.height() as usize;
-        let row_bytes = width * 4;
-        if target.stride < row_bytes || target.bytes.len() < height * target.stride {
+        let Some(row_bytes) = width.checked_mul(4) else {
+            return;
+        };
+        let Some(required_bytes) = height.checked_mul(target.stride) else {
+            return;
+        };
+        if target.stride < row_bytes || target.bytes.len() < required_bytes {
             return;
         }
 
@@ -357,5 +362,117 @@ mod tests {
         );
 
         assert!(bytes.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn invalid_buffer_size_and_stride_overflow_fail_closed() {
+        let mut raster = SoftwareRasterizer::new();
+
+        // Exact Codex repro: 1x2 target with stride = usize::MAX / 2 + 1 and 4-byte buffer.
+        let mut tiny = [0xAAu8; 4];
+        raster.draw(
+            Frame {
+                flakes: &[],
+                drifts: &[],
+            },
+            BgraTarget {
+                screen: Rect::new(0, 0, 1, 2),
+                stride: usize::MAX / 2 + 1,
+                bytes: &mut tiny,
+            },
+        );
+        assert_eq!(tiny, [0xAA; 4]);
+
+        // Stride smaller than row_bytes fails closed.
+        let mut under_stride = [0xBBu8; 16];
+        raster.draw(
+            Frame {
+                flakes: &[],
+                drifts: &[],
+            },
+            BgraTarget {
+                screen: Rect::new(0, 0, 4, 1),
+                stride: 8,
+                bytes: &mut under_stride,
+            },
+        );
+        assert_eq!(under_stride, [0xBB; 16]);
+
+        // Undersized byte slice fails closed.
+        let mut short_buf = [0xCCu8; 12];
+        raster.draw(
+            Frame {
+                flakes: &[],
+                drifts: &[],
+            },
+            BgraTarget {
+                screen: Rect::new(0, 0, 2, 2),
+                stride: 8,
+                bytes: &mut short_buf,
+            },
+        );
+        assert_eq!(short_buf, [0xCC; 12]);
+    }
+
+    #[test]
+    fn clamped_drift_paints_zero_alpha_inside_foreground_rects() {
+        let mut raster = SoftwareRasterizer::new();
+        let screen = Rect::new(0, 0, 120, 80);
+        let stride = 120 * 4;
+        let mut bytes = vec![0u8; 80 * stride];
+
+        // Clamped rear drifts along y=60 for foreground rects ending at y=59 (max_h=1) and y=50 (max_h=10).
+        let drifts = [
+            DriftSegment {
+                owner: WindowId(1),
+                x0: 40,
+                x1: 80,
+                y: 60,
+                height: 1,
+            },
+            DriftSegment {
+                owner: WindowId(1),
+                x0: 80,
+                x1: 120,
+                y: 60,
+                height: 10,
+            },
+        ];
+
+        raster.draw(
+            Frame {
+                flakes: &[],
+                drifts: &drifts,
+            },
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut bytes,
+            },
+        );
+
+        assert_premul_invariant(&bytes);
+
+        // Foreground [0, 40) x [0, 60) has zero alpha.
+        for y in 0..60 {
+            for x in 0..40 {
+                assert_eq!(bytes[y * stride + x * 4 + 3], 0);
+            }
+        }
+        // Foreground [40, 80) x [0, 59) has zero alpha; row 59 has drift alpha.
+        for y in 0..59 {
+            for x in 40..80 {
+                assert_eq!(bytes[y * stride + x * 4 + 3], 0);
+            }
+        }
+        assert!(bytes[59 * stride + 60 * 4 + 3] > 0);
+
+        // Foreground [80, 120) x [0, 50) has zero alpha; row 50..60 has drift alpha.
+        for y in 0..50 {
+            for x in 80..120 {
+                assert_eq!(bytes[y * stride + x * 4 + 3], 0);
+            }
+        }
+        assert!(bytes[55 * stride + 100 * 4 + 3] > 0);
     }
 }

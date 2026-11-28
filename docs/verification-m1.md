@@ -8,9 +8,9 @@ Per ArtCraft Craft Contrib RFC-0052's verified-surface rule ([issue #24](https:/
 |---|---|---|---|
 | `cargo fmt --all --check` | Workspace formatting | PASS | Exited 0 after final Batch 1 edits |
 | `cargo clippy --workspace --all-targets -- -D warnings` | Static lints across `wf-core`, `wf-sim`, `wf-render` | PASS | Exited 0 with zero warnings |
-| `cargo test --workspace` (`wf-core`) | `Rect` width/height, empty/inverted rects, negative coords, half-open `contains`, `intersect` | PASS | 3 passed, 0 failed |
-| `cargo test --workspace` (`wf-sim`) | Z-order partial/full/swapped occlusion, occluder-only windows, monitor gaps & negative x, swept hit + right-endpoint exclusion + frontmost tie-break, move/resize single detach & aging out, vanished owner purge & fresh ID isolation, newly covered cell purge, paused zero-RNG & resume reconciliation | PASS | 9 passed, 0 failed |
-| `cargo test --workspace` (`wf-render`) | Negative-origin BGRA offset, premultiplied alpha invariant for flakes/drifts, out-of-bounds/clipped rendering & padding preservation, buffer clear | PASS | 4 passed, 0 failed |
+| `cargo test --workspace` (`wf-core`) | `Rect` width/height, empty/inverted rects, negative coords, half-open `contains`, `intersect` | PASS | 3 passed, 0 failed (debug & release `--locked`) |
+| `cargo test --workspace` (`wf-sim`) | Z-order partial/full/swapped occlusion, occluder-only windows, monitor gaps & negative x, upward drift clipping under higher-z windows, monitor-top clearance & vertical seam preservation, swept hit + right-endpoint exclusion + frontmost tie-break, move/resize single detach & aging out, vanished owner purge & fresh ID isolation, newly covered cell purge, paused zero-RNG & resume reconciliation | PASS | 11 passed, 0 failed (debug & release `--locked`) |
+| `cargo test --workspace` (`wf-render`) | Negative-origin BGRA offset, premultiplied alpha invariant for flakes/drifts, out-of-bounds/clipped rendering & padding preservation, buffer clear, stride/buffer overflow fail-closed, clamped drift zero-alpha inside foreground rects | PASS | 6 passed, 0 failed (debug & release `--locked`) |
 
 ## Actual Windows 11 Desktop Observations
 

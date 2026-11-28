@@ -1,8 +1,13 @@
-//! Front-to-back top-edge occlusion solver clipped to physical monitor spans.
+//! Front-to-back top-edge occlusion solver clipped to physical monitor spans
+//! and upward vertical drift clearance beneath monitors and higher-z windows.
 
 use wf_core::{Scene, WindowId};
 
-/// Exposed horizontal span `[x0, x1)` along a window's top edge `y`.
+/// Default maximum upward snow drift height in physical pixels.
+pub const DEFAULT_MAX_DRIFT_HEIGHT: u8 = 18;
+
+/// Exposed horizontal span `[x0, x1)` along a window's top edge `y`,
+/// bounded upward by `max_height` drawable rows `[y - max_height, y)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExposedLedge {
     pub owner: WindowId,
@@ -10,12 +15,23 @@ pub struct ExposedLedge {
     pub x0: i32,
     pub x1: i32,
     pub y: i32,
+    pub max_height: u8,
 }
 
-/// Computes all unoccluded top-edge segments for settleable surfaces on visible monitors.
+/// Computes all unoccluded top-edge segments using [`DEFAULT_MAX_DRIFT_HEIGHT`].
 pub fn compute_exposed_ledges(scene: &Scene) -> Vec<ExposedLedge> {
-    let mut ledges = Vec::new();
-    let mut spans: Vec<(i32, i32)> = Vec::new();
+    compute_exposed_ledges_with_limit(scene, DEFAULT_MAX_DRIFT_HEIGHT)
+}
+
+/// Computes all unoccluded top-edge segments bounded by `max_drift_height`.
+pub fn compute_exposed_ledges_with_limit(scene: &Scene, max_drift_height: u8) -> Vec<ExposedLedge> {
+    if max_drift_height == 0 {
+        return Vec::new();
+    }
+
+    let mut ledges: Vec<ExposedLedge> = Vec::new();
+    let mut x_cuts: Vec<i32> = Vec::new();
+    let mut y_spans: Vec<(i32, i32)> = Vec::new();
 
     for (z_index, surface) in scene.surfaces.iter().enumerate() {
         if !surface.can_settle || surface.rect.is_empty() {
@@ -23,85 +39,127 @@ pub fn compute_exposed_ledges(scene: &Scene) -> Vec<ExposedLedge> {
         }
 
         let y = surface.rect.top;
-        spans.clear();
+        let left = surface.rect.left;
+        let right = surface.rect.right;
+        let min_y = y.saturating_sub(i32::from(max_drift_height));
 
-        // Clip the window's top edge to monitors that actually cover `y`.
+        x_cuts.clear();
+        x_cuts.push(left);
+        x_cuts.push(right);
+
         for monitor in &scene.monitors {
-            if monitor.is_empty() || y < monitor.top || y >= monitor.bottom {
+            if monitor.is_empty() || monitor.bottom <= min_y || monitor.top >= y {
                 continue;
             }
-            let x0 = surface.rect.left.max(monitor.left);
-            let x1 = surface.rect.right.min(monitor.right);
-            if x0 < x1 {
-                spans.push((x0, x1));
-            }
+            x_cuts.push(monitor.left.clamp(left, right));
+            x_cuts.push(monitor.right.clamp(left, right));
         }
 
-        merge_sorted_spans(&mut spans);
-        if spans.is_empty() {
-            continue;
-        }
-
-        // Subtract every front surface (including non-settleable occluders) covering `y`.
         for front in &scene.surfaces[..z_index] {
-            if front.rect.is_empty() || y < front.rect.top || y >= front.rect.bottom {
+            if front.rect.is_empty() || front.rect.top > y || front.rect.bottom <= min_y {
                 continue;
             }
-            subtract_span(&mut spans, front.rect.left, front.rect.right);
-            if spans.is_empty() {
-                break;
-            }
+            x_cuts.push(front.rect.left.clamp(left, right));
+            x_cuts.push(front.rect.right.clamp(left, right));
         }
 
-        for &(x0, x1) in &spans {
-            ledges.push(ExposedLedge {
-                owner: surface.id,
-                z_index,
-                x0,
-                x1,
-                y,
-            });
+        x_cuts.sort_unstable();
+        x_cuts.dedup();
+
+        for pair in x_cuts.windows(2) {
+            let ax = pair[0];
+            let bx = pair[1];
+            if ax >= bx {
+                continue;
+            }
+
+            let mut clearance =
+                monitor_vertical_clearance(&scene.monitors, ax, y, max_drift_height, &mut y_spans);
+            if clearance == 0 {
+                continue;
+            }
+
+            for front in &scene.surfaces[..z_index] {
+                if front.rect.is_empty() || ax < front.rect.left || ax >= front.rect.right {
+                    continue;
+                }
+                if front.rect.top <= y && front.rect.bottom >= y {
+                    clearance = 0;
+                    break;
+                }
+                if front.rect.bottom < y {
+                    let gap = (y - front.rect.bottom).min(i32::from(u8::MAX)) as u8;
+                    clearance = clearance.min(gap);
+                }
+            }
+
+            if clearance == 0 {
+                continue;
+            }
+
+            if let Some(prev) = ledges.last_mut()
+                && prev.owner == surface.id
+                && prev.z_index == z_index
+                && prev.y == y
+                && prev.x1 == ax
+                && prev.max_height == clearance
+            {
+                prev.x1 = bx;
+            } else {
+                ledges.push(ExposedLedge {
+                    owner: surface.id,
+                    z_index,
+                    x0: ax,
+                    x1: bx,
+                    y,
+                    max_height: clearance,
+                });
+            }
         }
     }
 
     ledges
 }
 
-fn merge_sorted_spans(spans: &mut Vec<(i32, i32)>) {
-    if spans.len() <= 1 {
-        return;
+fn monitor_vertical_clearance(
+    monitors: &[wf_core::Rect],
+    x: i32,
+    y: i32,
+    max_drift_height: u8,
+    y_spans: &mut Vec<(i32, i32)>,
+) -> u8 {
+    y_spans.clear();
+    for monitor in monitors {
+        if !monitor.is_empty() && x >= monitor.left && x < monitor.right {
+            y_spans.push((monitor.top, monitor.bottom));
+        }
     }
-    spans.sort_unstable_by_key(|&(x0, x1)| (x0, x1));
+    if y_spans.is_empty() {
+        return 0;
+    }
+
+    y_spans.sort_unstable_by_key(|&(top, bottom)| (top, bottom));
     let mut write = 0;
-    for read in 1..spans.len() {
-        let (x0, x1) = spans[read];
-        if x0 <= spans[write].1 {
-            spans[write].1 = spans[write].1.max(x1);
+    for read in 1..y_spans.len() {
+        let (top, bottom) = y_spans[read];
+        // Merge overlapping or touching vertical monitor spans so stacked seams stay intact.
+        if top <= y_spans[write].1 {
+            y_spans[write].1 = y_spans[write].1.max(bottom);
         } else {
             write += 1;
-            spans[write] = (x0, x1);
+            y_spans[write] = (top, bottom);
         }
     }
-    spans.truncate(write + 1);
-}
+    y_spans.truncate(write + 1);
 
-fn subtract_span(spans: &mut Vec<(i32, i32)>, cut_x0: i32, cut_x1: i32) {
-    if cut_x0 >= cut_x1 || spans.is_empty() {
-        return;
-    }
+    let Some(probe_y) = y.checked_sub(1) else {
+        return 0;
+    };
 
-    let mut out = Vec::with_capacity(spans.len() + 1);
-    for &(x0, x1) in spans.iter() {
-        if cut_x1 <= x0 || cut_x0 >= x1 {
-            out.push((x0, x1));
-        } else {
-            if x0 < cut_x0 {
-                out.push((x0, cut_x0));
-            }
-            if cut_x1 < x1 {
-                out.push((cut_x1, x1));
-            }
+    for &(top, bottom) in y_spans.iter() {
+        if probe_y >= top && probe_y < bottom {
+            return (y - top).clamp(0, i32::from(max_drift_height)) as u8;
         }
     }
-    *spans = out;
+    0
 }

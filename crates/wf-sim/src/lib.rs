@@ -7,7 +7,10 @@ use std::collections::{HashMap, HashSet};
 
 use wf_core::{DriftSegment, Flake, Frame, Rect, Scene, WindowId};
 
-pub use occlusion::{ExposedLedge, compute_exposed_ledges};
+pub use occlusion::{
+    DEFAULT_MAX_DRIFT_HEIGHT, ExposedLedge, compute_exposed_ledges,
+    compute_exposed_ledges_with_limit,
+};
 use rng::SplitMix64;
 
 /// Tunable simulation parameters.
@@ -26,7 +29,7 @@ pub struct SimConfig {
 impl Default for SimConfig {
     fn default() -> Self {
         Self {
-            max_drift_height: 18,
+            max_drift_height: DEFAULT_MAX_DRIFT_HEIGHT,
             flakes_per_megapixel: 75.0,
             min_flakes: 60,
             max_flakes: 400,
@@ -206,22 +209,24 @@ impl Simulation {
             }
         }
 
-        self.exposed_ledges = compute_exposed_ledges(&scene);
+        self.exposed_ledges =
+            compute_exposed_ledges_with_limit(&scene, self.config.max_drift_height);
 
-        // Immediately purge any accumulated cells that are now covered or off-monitor.
+        // Immediately purge any accumulated cells that are now covered, off-monitor,
+        // or taller than the upward clearance below a higher-z window or monitor top.
         for (&id, owner) in &mut self.owners {
             for (i, cell) in owner.cells.iter_mut().enumerate() {
                 if *cell == 0 {
                     continue;
                 }
                 let x = owner.rect.left + i as i32;
-                let still_exposed = self
+                let max_allowed = self
                     .exposed_ledges
                     .iter()
-                    .any(|ledge| ledge.owner == id && x >= ledge.x0 && x < ledge.x1);
-                if !still_exposed {
-                    *cell = 0;
-                }
+                    .find(|ledge| ledge.owner == id && x >= ledge.x0 && x < ledge.x1)
+                    .map(|ledge| ledge.max_height)
+                    .unwrap_or(0);
+                *cell = (*cell).min(max_allowed);
             }
         }
 
@@ -403,13 +408,14 @@ impl Simulation {
 
         for (owner_id, ledge_idx, hit_x, _) in hits {
             let ledge = self.exposed_ledges[ledge_idx];
+            let cap = max_height.min(ledge.max_height);
             if let Some(owner) = self.owners.get_mut(&owner_id) {
-                deposit_cell(owner, hit_x, 2, max_height);
+                deposit_cell(owner, hit_x, 2, cap);
                 if hit_x > ledge.x0 {
-                    deposit_cell(owner, hit_x - 1, 1, max_height);
+                    deposit_cell(owner, hit_x - 1, 1, cap);
                 }
                 if hit_x + 1 < ledge.x1 {
-                    deposit_cell(owner, hit_x + 1, 1, max_height);
+                    deposit_cell(owner, hit_x + 1, 1, cap);
                 }
             }
         }
@@ -638,6 +644,7 @@ mod tests {
                     x0: 30,
                     x1: 70,
                     y: 10,
+                    max_height: 10,
                 },
                 ExposedLedge {
                     owner: WindowId(2),
@@ -645,6 +652,7 @@ mod tests {
                     x0: 0,
                     x1: 30,
                     y: 40,
+                    max_height: DEFAULT_MAX_DRIFT_HEIGHT,
                 },
                 ExposedLedge {
                     owner: WindowId(2),
@@ -652,6 +660,7 @@ mod tests {
                     x0: 70,
                     x1: 100,
                     y: 40,
+                    max_height: DEFAULT_MAX_DRIFT_HEIGHT,
                 },
             ]
         );
@@ -683,6 +692,7 @@ mod tests {
                 x0: 0,
                 x1: 100,
                 y: 10,
+                max_height: 10,
             }]
         );
 
@@ -700,6 +710,7 @@ mod tests {
                     x0: 10,
                     x1: 90,
                     y: 40,
+                    max_height: DEFAULT_MAX_DRIFT_HEIGHT,
                 },
                 ExposedLedge {
                     owner: WindowId(1),
@@ -707,6 +718,7 @@ mod tests {
                     x0: 0,
                     x1: 100,
                     y: 10,
+                    max_height: 10,
                 },
             ]
         );
@@ -738,6 +750,7 @@ mod tests {
                     x0: 0,
                     x1: 20,
                     y: 40,
+                    max_height: DEFAULT_MAX_DRIFT_HEIGHT,
                 },
                 ExposedLedge {
                     owner: WindowId(11),
@@ -745,6 +758,7 @@ mod tests {
                     x0: 60,
                     x1: 100,
                     y: 40,
+                    max_height: DEFAULT_MAX_DRIFT_HEIGHT,
                 },
             ]
         );
@@ -773,6 +787,7 @@ mod tests {
                     x0: -100,
                     x1: 0,
                     y: 50,
+                    max_height: DEFAULT_MAX_DRIFT_HEIGHT,
                 },
                 ExposedLedge {
                     owner: WindowId(5),
@@ -780,6 +795,7 @@ mod tests {
                     x0: 200,
                     x1: 300,
                     y: 50,
+                    max_height: DEFAULT_MAX_DRIFT_HEIGHT,
                 },
             ]
         );
@@ -1013,5 +1029,144 @@ mod tests {
         sim.set_paused(false);
         sim.step(1.0 / 60.0);
         assert!(sim.frame().drifts.is_empty());
+    }
+
+    #[test]
+    fn occlusion_clips_upward_drift_against_higher_z_windows() {
+        let mut sim = Simulation::with_config(33, static_sim_config());
+        let back = WindowSurface {
+            id: WindowId(1),
+            rect: Rect::new(0, 60, 120, 200),
+            can_settle: true,
+        };
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![back],
+        });
+
+        // Build height >= 12 around x=20, x=55, x=90.
+        for _ in 0..6 {
+            sim.spawn_ambient_flake(test_flake(20.0, 55.0), 0.0, 120.0);
+            sim.spawn_ambient_flake(test_flake(55.0, 55.0), 0.0, 120.0);
+            sim.spawn_ambient_flake(test_flake(90.0, 55.0), 0.0, 120.0);
+        }
+        sim.step(0.1);
+        assert!(sim.owner_drift_mass(WindowId(1)) >= 36);
+
+        // Place higher-z foreground windows ending at bottom=60, 59, and 50.
+        let fg_60 = WindowSurface {
+            id: WindowId(2),
+            rect: Rect::new(0, 0, 40, 60),
+            can_settle: false,
+        };
+        let fg_59 = WindowSurface {
+            id: WindowId(3),
+            rect: Rect::new(40, 0, 80, 59),
+            can_settle: false,
+        };
+        let fg_50 = WindowSurface {
+            id: WindowId(4),
+            rect: Rect::new(80, 0, 120, 50),
+            can_settle: false,
+        };
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![fg_60, fg_59, fg_50, back],
+        });
+
+        for seg in sim.frame().drifts {
+            if seg.x0 < 40 {
+                panic!("expected zero drift under bottom=60 foreground, got {seg:?}");
+            } else if seg.x0 < 80 {
+                assert!(
+                    seg.height <= 1,
+                    "expected height <= 1 under bottom=59, got {seg:?}"
+                );
+            } else {
+                assert!(
+                    seg.height <= 10,
+                    "expected height <= 10 under bottom=50, got {seg:?}"
+                );
+            }
+        }
+
+        // Additional flakes cannot exceed the clamped clearance caps.
+        for _ in 0..8 {
+            sim.spawn_ambient_flake(test_flake(55.0, 55.0), 0.0, 120.0);
+            sim.spawn_ambient_flake(test_flake(90.0, 55.0), 0.0, 120.0);
+        }
+        sim.step(0.1);
+        for seg in sim.frame().drifts {
+            assert!(seg.x0 >= 40);
+            if seg.x0 < 80 {
+                assert!(seg.height <= 1);
+            } else {
+                assert!(seg.height <= 10);
+            }
+        }
+    }
+
+    #[test]
+    fn occlusion_rejects_monitor_top_without_upper_monitor_and_preserves_vertical_seam() {
+        let single_monitor = vec![monitor_1080p()];
+        let at_top = WindowSurface {
+            id: WindowId(1),
+            rect: Rect::new(100, 0, 300, 200),
+            can_settle: true,
+        };
+        let scene_top = Scene {
+            monitors: single_monitor.clone(),
+            surfaces: vec![at_top],
+        };
+        assert!(compute_exposed_ledges(&scene_top).is_empty());
+
+        let mut sim = Simulation::with_config(44, static_sim_config());
+        sim.apply_scene(scene_top);
+        sim.spawn_ambient_flake(test_flake(200.0, -5.0), 0.0, 120.0);
+        sim.step(0.1);
+        assert_eq!(sim.owner_drift_mass(WindowId(1)), 0);
+
+        // Window 4 px below monitor top gets clamped clearance of 4.
+        let near_top = WindowSurface {
+            id: WindowId(2),
+            rect: Rect::new(100, 4, 300, 200),
+            can_settle: true,
+        };
+        assert_eq!(
+            compute_exposed_ledges(&Scene {
+                monitors: single_monitor,
+                surfaces: vec![near_top],
+            }),
+            vec![ExposedLedge {
+                owner: WindowId(2),
+                z_index: 0,
+                x0: 100,
+                x1: 300,
+                y: 4,
+                max_height: 4,
+            }]
+        );
+
+        // Stacked monitors sharing y=0 seam preserve full vertical clearance across the seam.
+        let stacked = vec![Rect::new(0, -1080, 1920, 0), monitor_1080p()];
+        let scene_seam = Scene {
+            monitors: stacked,
+            surfaces: vec![at_top],
+        };
+        assert_eq!(
+            compute_exposed_ledges(&scene_seam),
+            vec![ExposedLedge {
+                owner: WindowId(1),
+                z_index: 0,
+                x0: 100,
+                x1: 300,
+                y: 0,
+                max_height: DEFAULT_MAX_DRIFT_HEIGHT,
+            }]
+        );
+        sim.apply_scene(scene_seam);
+        sim.spawn_ambient_flake(test_flake(200.0, -5.0), 0.0, 120.0);
+        sim.step(0.1);
+        assert!(sim.owner_drift_mass(WindowId(1)) > 0);
     }
 }
