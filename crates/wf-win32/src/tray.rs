@@ -69,12 +69,12 @@ mod imp {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CREATESTRUCTW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
-        DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, GWLP_USERDATA, GetCursorPos,
-        GetWindowLongPtrW, HICON, ICONINFO, MF_SEPARATOR, MF_STRING, PostMessageW,
-        RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW,
-        TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP, WM_CLOSE,
-        WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_NCCREATE, WM_NULL, WM_QUERYENDSESSION,
-        WNDCLASSEXW, WS_POPUP,
+        DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, EndMenu, GWLP_USERDATA,
+        GetCursorPos, GetWindowLongPtrW, HICON, ICONINFO, MF_SEPARATOR, MF_STRING, PostMessageW,
+        PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
+        SetWindowLongPtrW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP,
+        WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_NCCREATE, WM_NULL,
+        WM_QUERYENDSESSION, WNDCLASSEXW, WS_POPUP,
     };
     use windows::core::{PCWSTR, w};
 
@@ -286,13 +286,43 @@ mod imp {
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
             WM_CLOSE => {
-                cell.borrow_mut().commands.push(TrayCommand::Quit);
+                let menu_open = {
+                    let mut st = cell.borrow_mut();
+                    st.commands.push(TrayCommand::Quit);
+                    st.menu_open
+                };
+                if menu_open {
+                    unsafe {
+                        let _ = EndMenu();
+                    }
+                }
+                unsafe { PostQuitMessage(0) };
                 LRESULT(0)
             }
             WM_QUERYENDSESSION => LRESULT(1),
             WM_ENDSESSION => {
                 if wparam.0 != 0 {
-                    cell.borrow_mut().commands.push(TrayCommand::Quit);
+                    let menu_open = {
+                        let mut st = cell.borrow_mut();
+                        st.commands.push(TrayCommand::Quit);
+                        st.needs_reregister = false;
+                        st.menu_open
+                    };
+                    if menu_open {
+                        unsafe {
+                            let _ = EndMenu();
+                        }
+                    }
+                    let nid = NOTIFYICONDATAW {
+                        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+                        hWnd: hwnd,
+                        uID: TRAY_ICON_ID,
+                        ..Default::default()
+                    };
+                    unsafe {
+                        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                        PostQuitMessage(0);
+                    }
                 }
                 LRESULT(0)
             }

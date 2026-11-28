@@ -52,6 +52,36 @@ impl DestroyedQueue {
     }
 }
 
+/// Routes `EVENT_OBJECT_DESTROY` notifications to the owning `HWINEVENTHOOK`.
+#[derive(Debug, Default)]
+pub(crate) struct HookDestroyedRouter {
+    queues: HashMap<isize, DestroyedQueue>,
+}
+
+impl HookDestroyedRouter {
+    pub fn register(&mut self, hook_key: isize) {
+        if hook_key != 0 {
+            self.queues.entry(hook_key).or_default();
+        }
+    }
+
+    pub fn unregister(&mut self, hook_key: isize) {
+        self.queues.remove(&hook_key);
+    }
+
+    pub fn record(&mut self, hook_key: isize, hwnd: isize) {
+        if let Some(queue) = self.queues.get_mut(&hook_key) {
+            queue.record(hwnd);
+        }
+    }
+
+    pub fn drain_into(&mut self, hook_key: isize, identities: &mut IdentityTable) {
+        if let Some(queue) = self.queues.get_mut(&hook_key) {
+            queue.drain_into(identities);
+        }
+    }
+}
+
 /// Opacity classification of a top-level window for settling and fullscreen suppression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LayeredVisibility {
@@ -215,8 +245,8 @@ mod imp {
     };
 
     use super::{
-        DestroyedQueue, IdentityTable, LayeredVisibility, WindowIdentity, classify_layered_window,
-        filter_fullscreen_monitors, is_true_fullscreen_candidate,
+        HookDestroyedRouter, IdentityTable, LayeredVisibility, WindowIdentity,
+        classify_layered_window, filter_fullscreen_monitors, is_true_fullscreen_candidate,
     };
     use crate::error::Win32Error;
     use crate::monitors::enumerate_monitors;
@@ -224,10 +254,10 @@ mod imp {
     const MAX_TRAVERSAL_STEPS: usize = 4096;
     const MAX_TRAVERSAL_RETRIES: usize = 3;
 
-    static DESTROYED_HWNDS: OnceLock<Mutex<DestroyedQueue>> = OnceLock::new();
+    static DESTROYED_ROUTER: OnceLock<Mutex<HookDestroyedRouter>> = OnceLock::new();
 
-    fn destroyed_queue() -> &'static Mutex<DestroyedQueue> {
-        DESTROYED_HWNDS.get_or_init(|| Mutex::new(DestroyedQueue::default()))
+    fn destroyed_router() -> &'static Mutex<HookDestroyedRouter> {
+        DESTROYED_ROUTER.get_or_init(|| Mutex::new(HookDestroyedRouter::default()))
     }
 
     fn read_layered_attrs(hwnd: HWND, ex_style: u32) -> Option<(u8, u32)> {
@@ -246,7 +276,7 @@ mod imp {
     }
 
     unsafe extern "system" fn on_object_destroy(
-        _hook: HWINEVENTHOOK,
+        hook: HWINEVENTHOOK,
         event: u32,
         hwnd: HWND,
         id_object: i32,
@@ -257,10 +287,11 @@ mod imp {
         if event == EVENT_OBJECT_DESTROY
             && id_object == OBJID_WINDOW.0
             && id_child == 0
+            && !hook.0.is_null()
             && !hwnd.0.is_null()
-            && let Ok(mut queue) = destroyed_queue().lock()
+            && let Ok(mut router) = destroyed_router().lock()
         {
-            queue.record(hwnd.0 as isize);
+            router.record(hook.0 as isize, hwnd.0 as isize);
         }
     }
 
@@ -289,6 +320,9 @@ mod imp {
             if destroy_hook.0.is_null() {
                 return Err(Win32Error::last_error("SetWinEventHook failed"));
             }
+            if let Ok(mut router) = destroyed_router().lock() {
+                router.register(destroy_hook.0 as isize);
+            }
             Ok(Self {
                 self_pid,
                 identities: IdentityTable::default(),
@@ -297,8 +331,8 @@ mod imp {
         }
 
         fn drain_destroyed(&mut self) {
-            if let Ok(mut queue) = destroyed_queue().lock() {
-                queue.drain_into(&mut self.identities);
+            if let Ok(mut router) = destroyed_router().lock() {
+                router.drain_into(self.destroy_hook.0 as isize, &mut self.identities);
             }
         }
 
@@ -526,8 +560,12 @@ mod imp {
     impl Drop for DesktopTracker {
         fn drop(&mut self) {
             if !self.destroy_hook.0.is_null() {
+                let hook_key = self.destroy_hook.0 as isize;
                 unsafe {
                     let _ = UnhookWinEvent(self.destroy_hook);
+                }
+                if let Ok(mut router) = destroyed_router().lock() {
+                    router.unregister(hook_key);
                 }
                 self.destroy_hook = HWINEVENTHOOK(std::ptr::null_mut());
             }

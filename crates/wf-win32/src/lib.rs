@@ -75,10 +75,10 @@ mod tests {
 
     use wf_core::WindowId;
 
-    use crate::monitors::canonicalize_monitors;
+    use crate::monitors::{canonicalize_monitors, is_real_display_adapter};
     use crate::tracker::{
-        DestroyedQueue, IdentityTable, LayeredVisibility, MAX_DESTROYED_QUEUE, WindowIdentity,
-        classify_layered_window,
+        DestroyedQueue, HookDestroyedRouter, IdentityTable, LayeredVisibility, MAX_DESTROYED_QUEUE,
+        WindowIdentity, classify_layered_window,
     };
 
     #[test]
@@ -313,6 +313,50 @@ mod tests {
         assert_eq!(sorted, vec![left, primary]);
 
         assert!(canonicalize_monitors(vec![empty]).is_err());
+    }
+
+    #[test]
+    fn hook_destroyed_router_isolates_multiple_trackers() {
+        let mut router = HookDestroyedRouter::default();
+        router.register(101);
+        router.register(202);
+
+        let a = WindowIdentity {
+            hwnd: 5000,
+            pid: 10,
+            tid: 1,
+        };
+        let b = WindowIdentity {
+            hwnd: 5000,
+            pid: 10,
+            tid: 1,
+        };
+
+        let mut table_one = IdentityTable::default();
+        let mut table_two = IdentityTable::default();
+        let id_one_before = table_one.id_for(a);
+        let id_two_before = table_two.id_for(b);
+
+        router.record(101, 5000);
+        // Draining tracker 202 must NOT consume notifications delivered to hook 101.
+        router.drain_into(202, &mut table_two);
+        assert_eq!(table_two.id_for(b), id_two_before);
+
+        router.drain_into(101, &mut table_one);
+        assert!(table_one.id_for(a) > id_one_before);
+
+        router.unregister(101);
+        router.unregister(202);
+    }
+
+    #[test]
+    fn real_display_adapter_filter_rejects_mirror_and_unattached_devices() {
+        const ATTACHED: u32 = 0x0000_0001;
+        const MIRROR: u32 = 0x0000_0008;
+
+        assert!(is_real_display_adapter(ATTACHED));
+        assert!(!is_real_display_adapter(0));
+        assert!(!is_real_display_adapter(ATTACHED | MIRROR));
     }
 
     #[cfg(windows)]

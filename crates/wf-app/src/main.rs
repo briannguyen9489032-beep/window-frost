@@ -148,29 +148,35 @@ fn handle_display_change<S: SceneSource, O: OverlaySurface>(
     surface: &mut O,
     last_monitors: &mut Vec<Rect>,
     mode: RunMode,
-    overlay_dirty: bool,
+    pending_display_dirty: &mut bool,
     consecutive_errors: &mut u32,
 ) -> Result<(), String> {
-    let should_rebuild = match tracker.snapshot() {
-        Ok(fresh) => {
-            let layout_changed = fresh.monitors != *last_monitors;
-            *last_monitors = fresh.monitors.clone();
-            sim.apply_scene(fresh);
-            layout_changed || overlay_dirty
-        }
-        Err(_) => overlay_dirty,
+    let Ok(fresh) = tracker.snapshot() else {
+        *pending_display_dirty = true;
+        return Ok(());
     };
 
-    if should_rebuild {
-        surface.invalidate_all();
-        if mode == RunMode::Running {
-            let _ = sync_and_present_with_recovery(
-                surface,
-                last_monitors,
-                sim.frame(),
-                consecutive_errors,
-            )?;
-        }
+    let layout_changed = fresh.monitors != *last_monitors;
+    let needs_rebuild = layout_changed || *pending_display_dirty;
+    *last_monitors = fresh.monitors.clone();
+    sim.apply_scene(fresh);
+
+    if !needs_rebuild {
+        *pending_display_dirty = false;
+        return Ok(());
+    }
+
+    surface.invalidate_all();
+    if mode == RunMode::Running {
+        let rebuilt = sync_and_present_with_recovery(
+            surface,
+            last_monitors,
+            sim.frame(),
+            consecutive_errors,
+        )?;
+        *pending_display_dirty = !rebuilt;
+    } else {
+        *pending_display_dirty = false;
     }
     Ok(())
 }
@@ -263,7 +269,9 @@ fn initial_seed() -> u64 {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let _ = wf_win32::init_dpi_awareness();
+    if !wf_win32::init_dpi_awareness() {
+        return Err("Per-Monitor DPI awareness initialization failed".into());
+    }
 
     let Some(_instance_guard) = SingleInstanceGuard::acquire("Local\\WindowFrostSingleInstance")?
     else {
@@ -297,6 +305,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut mode = RunMode::Running;
     let mut pacer = FramePacer::new(Instant::now());
+    let mut pending_display_dirty = false;
 
     loop {
         tray.maintain();
@@ -304,7 +313,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let display_dirty = presenter.take_display_dirty();
         let menu_ran = tray.take_menu_activity();
         let had_activity = !commands.is_empty() || display_dirty || menu_ran;
-        let mut display_change_requested = display_dirty;
+        if display_dirty {
+            pending_display_dirty = true;
+        }
+        let mut display_change_requested = pending_display_dirty;
 
         for cmd in commands {
             match cmd {
@@ -345,7 +357,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 &mut surface,
                 &mut last_monitors,
                 mode,
-                display_dirty,
+                &mut pending_display_dirty,
                 &mut consecutive_present_errors,
             )
             .map_err(std::io::Error::other)?;
@@ -392,15 +404,37 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         pace_after_commands(&mut pacer, had_activity, loop_now);
 
         if pacer.due_snapshot(loop_now) {
-            match tracker.snapshot() {
-                Ok(scene) => {
-                    last_monitors = scene.monitors.clone();
-                    sim.apply_scene(scene);
-                    pacer.mark_snapshot(loop_now, true);
-                }
-                Err(_) => {
-                    // Retain last good scene on transient incomplete z-order walk.
-                    pacer.mark_snapshot(loop_now, false);
+            if pending_display_dirty {
+                let mut surface = Win32Surface {
+                    presenter: &mut presenter,
+                    rasterizer: &mut rasterizer,
+                };
+                handle_display_change(
+                    &mut tracker,
+                    &mut sim,
+                    &mut surface,
+                    &mut last_monitors,
+                    mode,
+                    &mut pending_display_dirty,
+                    &mut consecutive_present_errors,
+                )
+                .map_err(std::io::Error::other)?;
+                pacer.mark_snapshot(loop_now, !pending_display_dirty);
+            } else {
+                match tracker.snapshot() {
+                    Ok(scene) => {
+                        let layout_changed = scene.monitors != last_monitors;
+                        last_monitors = scene.monitors.clone();
+                        sim.apply_scene(scene);
+                        if layout_changed {
+                            presenter.invalidate_all();
+                        }
+                        pacer.mark_snapshot(loop_now, true);
+                    }
+                    Err(_) => {
+                        // Retain last good scene on transient incomplete z-order walk.
+                        pacer.mark_snapshot(loop_now, false);
+                    }
                 }
             }
         }
@@ -706,32 +740,88 @@ mod tests {
         let mut surface = MockSurface::new();
         let mut last_monitors = vec![m1];
         let mut errors = 0u32;
+        let mut pending_dirty = false;
 
-        // Unchanged monitor layout with overlay_dirty=false skips invalidation/present.
+        // Unchanged monitor layout with pending_dirty=false skips invalidation/present.
         handle_display_change(
             &mut tracker,
             &mut sim,
             &mut surface,
             &mut last_monitors,
             RunMode::Running,
-            false,
+            &mut pending_dirty,
             &mut errors,
         )
         .expect("unchanged display event should succeed");
+        assert!(!pending_dirty);
         assert_eq!(surface.invalidations, 0);
         assert!(surface.synced.is_empty());
 
-        // Changed monitor layout with overlay_dirty=true invalidates and rebuilds once.
+        // Changed monitor layout with pending_dirty=true invalidates and rebuilds once.
+        pending_dirty = true;
         handle_display_change(
             &mut tracker,
             &mut sim,
             &mut surface,
             &mut last_monitors,
             RunMode::Running,
-            true,
+            &mut pending_dirty,
             &mut errors,
         )
         .expect("changed display event should succeed");
+        assert!(!pending_dirty);
+        assert_eq!(last_monitors, vec![m2]);
+        assert_eq!(surface.invalidations, 1);
+        assert_eq!(surface.synced, vec![vec![m2]]);
+        assert_eq!(surface.presented_drifts.len(), 1);
+    }
+
+    #[test]
+    fn failed_display_snapshot_retains_overlays_and_pending_dirty_until_recovery() {
+        let m1 = Rect::new(0, 0, 1920, 1080);
+        let m2 = Rect::new(0, 0, 2560, 1440);
+        let mut sim = Simulation::new(42);
+        let mut tracker = ScriptedSceneSource {
+            responses: VecDeque::from([
+                Err("transient topology error"),
+                Ok(Scene {
+                    monitors: vec![m2],
+                    surfaces: vec![],
+                }),
+            ]),
+        };
+        let mut surface = MockSurface::new();
+        let mut last_monitors = vec![m1];
+        let mut pending_dirty = true;
+        let mut errors = 0u32;
+
+        handle_display_change(
+            &mut tracker,
+            &mut sim,
+            &mut surface,
+            &mut last_monitors,
+            RunMode::Running,
+            &mut pending_dirty,
+            &mut errors,
+        )
+        .expect("failed topology snapshot should not abort loop");
+        assert!(pending_dirty);
+        assert_eq!(last_monitors, vec![m1]);
+        assert_eq!(surface.invalidations, 0);
+        assert!(surface.synced.is_empty());
+        assert!(surface.presented_drifts.is_empty());
+
+        handle_display_change(
+            &mut tracker,
+            &mut sim,
+            &mut surface,
+            &mut last_monitors,
+            RunMode::Running,
+            &mut pending_dirty,
+            &mut errors,
+        )
+        .expect("recovered topology snapshot should rebuild once");
+        assert!(!pending_dirty);
         assert_eq!(last_monitors, vec![m2]);
         assert_eq!(surface.invalidations, 1);
         assert_eq!(surface.synced, vec![vec![m2]]);
