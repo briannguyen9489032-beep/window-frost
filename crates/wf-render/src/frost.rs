@@ -2,24 +2,50 @@
 
 use wf_core::{BgraTarget, Rect, WinterTheme};
 
-type FrostCacheKey = (i32, i32, u32, u32, WinterTheme);
+/// Maximum number of `(dimensions, ui_scale, theme)` corner-frost tile sets kept in LRU cache.
+pub const MAX_FROST_CACHE_ENTRIES: usize = 8;
 
-/// Cached pre-rendered premultiplied BGRA corner frost tiles keyed by target dimensions,
-/// frost intensity, UI scale, and winter theme.
-#[derive(Debug, Clone, Default)]
-pub struct CornerFrostCache {
-    key: Option<FrostCacheKey>,
+type FrostCacheKey = (i32, i32, u32, WinterTheme);
+
+#[derive(Debug, Clone)]
+struct FrostCacheEntry {
+    key: FrostCacheKey,
     rects: [Rect; 4],
     tiles: [Vec<u8>; 4],
 }
 
+/// Bounded 8-entry LRU cache of pre-rendered straight-BGRA corner frost base tiles keyed by
+/// target dimensions, UI scale, and winter theme (decoupled from frost intensity).
+#[derive(Debug, Clone, Default)]
+pub struct CornerFrostCache {
+    entries: Vec<FrostCacheEntry>,
+}
+
+impl CornerFrostCache {
+    /// Returns the number of cached entries currently held.
+    pub fn cache_len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if the cache currently contains an entry for `(target_w, target_h, ui_scale, theme)`.
+    pub fn cache_contains_key(
+        &self,
+        target_w: i32,
+        target_h: i32,
+        ui_scale: f32,
+        theme: WinterTheme,
+    ) -> bool {
+        let key: FrostCacheKey = (target_w, target_h, ui_scale.to_bits(), theme);
+        self.entries.iter().any(|entry| entry.key == key)
+    }
+}
+
 #[derive(Clone, Copy)]
-struct CornerSampleParams {
+struct CornerBaseParams {
     corner_idx: usize,
     ex: f64,
     ey: f64,
     scale: f64,
-    intensity: f64,
     theme: WinterTheme,
 }
 
@@ -52,18 +78,17 @@ fn validate_target(target: &BgraTarget<'_>) -> Option<(i32, i32)> {
 /// Computes the four screen-space corner frost bounding rectangles
 /// `[top_left, top_right, bottom_left, bottom_right]` for `screen`.
 ///
-/// Each corner is bounded to at most 22% of the screen width and height (and capped by
-/// `240 * ui_scale * (0.5 + 0.5 * intensity)`), keeping at least ~80% of the central desktop
-/// completely clear. Returns four empty rectangles when `screen` is empty, `intensity <= 0.005`,
-/// or any scalar parameter is non-finite.
+/// Each corner is fixed per `(screen, ui_scale)` whenever `intensity > 0.005`, bounded to at
+/// most 22% of the screen width and height (and capped by `220 * ui_scale`), keeping at least
+/// ~80% of the central desktop completely clear. Returns four empty rectangles when `screen` is
+/// empty, `intensity <= 0.005`, or any scalar parameter is non-finite.
 pub fn corner_frost_rects(screen: Rect, intensity: f32, ui_scale: f32) -> [Rect; 4] {
     if screen.is_empty() || !intensity.is_finite() || !ui_scale.is_finite() || intensity <= 0.005 {
         return [Rect::default(); 4];
     }
 
     let scale = f64::from(ui_scale).clamp(0.75, 2.5);
-    let t = f64::from(intensity).clamp(0.0, 1.0);
-    let cap = 240.0 * scale * (0.5 + 0.5 * t);
+    let cap = 220.0 * scale;
 
     let max_extent_x = ((f64::from(screen.width()) * 0.22).min(cap)).round() as i32;
     let max_extent_y = ((f64::from(screen.height()) * 0.22).min(cap)).round() as i32;
@@ -129,11 +154,11 @@ fn corner_theme_rgb(
         WinterTheme::HolidaySparkle => {
             let mist = [220.0, 238.0, 255.0];
             let wave = (dx * 0.37 + dy * 0.53).sin() * (dx * 0.29 - dy * 0.41).cos();
-            let rime = if rime_strength > 0.22 && wave > 0.62 {
+            let rime = if rime_strength > 0.16 && wave > 0.46 {
                 if (glint_hash & 1) == 0 {
-                    [255.0, 222.0, 146.0] // warm gold crystal glint
+                    [255.0, 214.0, 118.0] // warm gold crystal glint
                 } else {
-                    [255.0, 194.0, 216.0] // soft rose crystal glint
+                    [255.0, 178.0, 208.0] // warm rose crystal glint
                 }
             } else {
                 [250.0, 253.0, 255.0]
@@ -156,10 +181,10 @@ fn corner_dx_dy(corner_idx: usize, tx: i32, ty: i32, tile_w: i32, tile_h: i32) -
     (dx, dy)
 }
 
-/// Samples a single premultiplied `[B, G, R, A]` pixel for organic frosted-window mist
-/// and soft curved crystalline ice-rime patches clinging gently to a screen corner.
+/// Samples a single straight `[B, G, R, base_a]` pixel at full base density (`intensity = 1.0`)
+/// for organic frosted-window mist and delicate curved branching ice-fern tufts.
 #[inline]
-fn sample_corner_pixel_premul(params: &CornerSampleParams, dx: f64, dy: f64) -> [u8; 4] {
+fn sample_corner_pixel_base(params: &CornerBaseParams, dx: f64, dy: f64) -> [u8; 4] {
     let u = (dx / params.ex).clamp(0.0, 1.0);
     let v = (dy / params.ey).clamp(0.0, 1.0);
 
@@ -174,30 +199,47 @@ fn sample_corner_pixel_premul(params: &CornerSampleParams, dx: f64, dy: f64) -> 
     let corner_phase = (params.corner_idx as f64) * 0.63;
 
     // Smooth layered frosted-glass mist fading gracefully inward and hugging both edges.
-    let corner_mist = radial_fade.powf(2.1) * 0.34;
-    let edge_hug = ((1.0 - u).powf(3.8) * (1.0 - v).powf(1.4)
-        + (1.0 - v).powf(3.8) * (1.0 - u).powf(1.4))
+    let corner_mist = radial_fade.powf(1.75) * 0.48;
+    let edge_hug = ((1.0 - u).powf(3.2) * (1.0 - v).powf(1.3)
+        + (1.0 - v).powf(3.2) * (1.0 - u).powf(1.3))
     .min(1.0)
-        * radial_fade.powf(1.2)
-        * 0.16;
+        * radial_fade.powf(1.05)
+        * 0.24;
     let mist = corner_mist + edge_hug;
 
-    // Organic curved rime patches and feathery frost tufts in warped 2D space (zero radial spokes).
+    // Delicate curved branching ice-fern tufts in strictly warped 2D space (zero radial spokes).
     let sx = dx / scale;
     let sy = dy / scale;
-    let wx = sx * 0.036 + sy * 0.024 + 1.4 * (sy * 0.029 + corner_phase).sin();
-    let wy = sy * 0.038 - sx * 0.022 + 1.4 * (sx * 0.027 - corner_phase).cos();
+    let wx = sx * 0.032 + sy * 0.021 + 1.65 * (sy * 0.026 + corner_phase).sin();
+    let wy = sy * 0.034 - sx * 0.020 + 1.65 * (sx * 0.025 - corner_phase).cos();
+    let bx = wx * 1.85 + 0.65 * (wy * 2.1 + corner_phase * 1.3).sin();
+    let by = wy * 1.85 - 0.65 * (wx * 2.2 - corner_phase * 0.9).cos();
+
+    let stem_a = (1.0 - (wx * 1.65 + (wy * 1.35).sin() * 0.85).sin().abs()).powf(4.5);
+    let stem_b = (1.0
+        - (wy * 1.75 - (wx * 1.25).cos() * 0.85 + corner_phase)
+            .sin()
+            .abs())
+    .powf(4.5);
+    let main_frond = stem_a.max(stem_b);
+
+    let branch_a = (1.0 - (bx * 2.7 + by * 1.9).sin().abs()).powf(5.5);
+    let branch_b = (1.0 - (bx * 2.1 - by * 2.8 + 0.7).cos().abs()).powf(5.5);
+    let side_fronds = branch_a.max(branch_b) * (0.35 + 0.65 * main_frond);
+
     let rime_cloud = (0.5 + 0.5 * (wx + (wy * 0.9).sin()).sin())
         * (0.5 + 0.5 * (wy * 1.15 - (wx * 0.85).cos()).cos());
-    let fine_tuft = (0.5 + 0.5 * (wx * 2.3 - wy * 1.9 + corner_phase).sin()).powf(1.8);
-    let rime_envelope = (1.0 - (r_norm / 0.84).clamp(0.0, 1.0)).powf(1.55);
-    let soft_rime = (rime_cloud.powf(1.35) * 0.55 + rime_cloud * fine_tuft * 0.45) * rime_envelope;
+    let fern_tuft =
+        (main_frond * 0.62 + side_fronds * 0.48 + rime_cloud.powf(1.25) * 0.42).min(1.0);
 
-    let inner_glow = radial_fade.powf(2.6) * 0.28;
-    let rime_strength = (soft_rime * 0.82 + inner_glow) * radial_fade.powf(0.45);
-    let alpha_f = (mist + rime_strength * 0.46).clamp(0.0, 0.85) * params.intensity;
-    let src_a = (alpha_f * 255.0).round().clamp(0.0, 255.0) as u8;
-    if src_a == 0 {
+    let rime_envelope = (1.0 - (r_norm / 0.92).clamp(0.0, 1.0)).powf(1.25);
+    let soft_rime = fern_tuft * rime_envelope;
+
+    let inner_glow = radial_fade.powf(2.2) * 0.36;
+    let rime_strength = (soft_rime * 1.05 + inner_glow) * radial_fade.powf(0.38);
+    let alpha_f = (mist + rime_strength * 0.62).clamp(0.0, 0.94);
+    let base_a = (alpha_f * 255.0).round().clamp(0.0, 255.0) as u8;
+    if base_a == 0 {
         return [0, 0, 0, 0];
     }
 
@@ -219,11 +261,29 @@ fn sample_corner_pixel_premul(params: &CornerSampleParams, dx: f64, dy: f64) -> 
     let g = rgb[1].round().clamp(0.0, 255.0) as u8;
     let b = rgb[2].round().clamp(0.0, 255.0) as u8;
 
+    [b, g, r, base_a]
+}
+
+#[inline]
+fn intensity_to_u16(intensity: f32) -> u16 {
+    (intensity.clamp(0.0, 1.0) * 255.0).round() as u16
+}
+
+#[inline]
+fn composite_straight_pixel(dst: &mut [u8], straight: [u8; 4], intensity_u16: u16) {
+    let base_a = straight[3];
+    if base_a == 0 {
+        return;
+    }
+    let src_a = ((u16::from(base_a) * intensity_u16 + 127) / 255) as u8;
+    if src_a == 0 {
+        return;
+    }
     let a_u16 = u16::from(src_a);
-    let pb = ((u16::from(b) * a_u16 + 127) / 255) as u8;
-    let pg = ((u16::from(g) * a_u16 + 127) / 255) as u8;
-    let pr = ((u16::from(r) * a_u16 + 127) / 255) as u8;
-    [pb, pg, pr, src_a]
+    let pb = ((u16::from(straight[0]) * a_u16 + 127) / 255) as u8;
+    let pg = ((u16::from(straight[1]) * a_u16 + 127) / 255) as u8;
+    let pr = ((u16::from(straight[2]) * a_u16 + 127) / 255) as u8;
+    blend_premul_src_over(dst, pb, pg, pr, src_a);
 }
 
 /// Composites a pre-premultiplied `[pb, pg, pr, src_a]` pixel over `dst` using integer
@@ -260,7 +320,7 @@ pub fn draw_corner_frost(
     let local_screen = Rect::new(0, 0, target_w, target_h);
     let rects = corner_frost_rects(local_screen, intensity, ui_scale);
     let scale = f64::from(ui_scale).clamp(0.75, 2.5);
-    let intensity_f = f64::from(intensity).clamp(0.0, 1.0);
+    let intensity_u16 = intensity_to_u16(intensity);
 
     for (corner_idx, rect) in rects.iter().enumerate() {
         if rect.is_empty() {
@@ -272,12 +332,11 @@ pub fn draw_corner_frost(
             continue;
         }
 
-        let params = CornerSampleParams {
+        let params = CornerBaseParams {
             corner_idx,
             ex: f64::from(tile_w),
             ey: f64::from(tile_h),
             scale,
-            intensity: intensity_f,
             theme,
         };
         let lx0 = rect.left as usize;
@@ -287,20 +346,22 @@ pub fn draw_corner_frost(
             let row_offset = (ly0 + ty as usize) * target.stride + lx0 * 4;
             for tx in 0..tile_w {
                 let (dx, dy) = corner_dx_dy(corner_idx, tx, ty, tile_w, tile_h);
-                let [pb, pg, pr, src_a] = sample_corner_pixel_premul(&params, dx, dy);
-                if src_a == 0 {
-                    continue;
-                }
+                let straight = sample_corner_pixel_base(&params, dx, dy);
                 let offset = row_offset + (tx as usize) * 4;
-                blend_premul_src_over(&mut target.bytes[offset..offset + 4], pb, pg, pr, src_a);
+                composite_straight_pixel(
+                    &mut target.bytes[offset..offset + 4],
+                    straight,
+                    intensity_u16,
+                );
             }
         }
     }
 }
 
 /// Renders organic corner frost using [`CornerFrostCache`] so repeated frames with unchanged
-/// dimensions, intensity, UI scale, and theme composite cached premultiplied BGRA tiles with
-/// pure integer source-over math. Produces bit-for-bit identical output to [`draw_corner_frost`].
+/// dimensions, UI scale, and theme composite cached straight-BGRA base tiles scaled by
+/// `intensity` with pure integer math. Produces bit-for-bit identical output to
+/// [`draw_corner_frost`].
 pub fn draw_corner_frost_cached(
     target: &mut BgraTarget<'_>,
     intensity: f32,
@@ -315,65 +376,66 @@ pub fn draw_corner_frost_cached(
         return;
     };
 
-    let key: FrostCacheKey = (
-        target_w,
-        target_h,
-        intensity.to_bits(),
-        ui_scale.to_bits(),
-        theme,
-    );
-
-    if cache.key != Some(key) {
+    let key: FrostCacheKey = (target_w, target_h, ui_scale.to_bits(), theme);
+    let entry_idx = if let Some(pos) = cache.entries.iter().position(|e| e.key == key) {
+        if pos + 1 < cache.entries.len() {
+            cache.entries[pos..].rotate_left(1);
+        }
+        cache.entries.len() - 1
+    } else {
         let local_screen = Rect::new(0, 0, target_w, target_h);
-        cache.rects = corner_frost_rects(local_screen, intensity, ui_scale);
+        let rects = corner_frost_rects(local_screen, 1.0, ui_scale);
         let scale = f64::from(ui_scale).clamp(0.75, 2.5);
-        let intensity_f = f64::from(intensity).clamp(0.0, 1.0);
+        let mut tiles: [Vec<u8>; 4] = Default::default();
 
-        for (corner_idx, rect) in cache.rects.iter().enumerate() {
+        for (corner_idx, rect) in rects.iter().enumerate() {
             if rect.is_empty() {
-                cache.tiles[corner_idx].clear();
                 continue;
             }
             let tile_w = rect.width();
             let tile_h = rect.height();
             if tile_w <= 0 || tile_h <= 0 {
-                cache.tiles[corner_idx].clear();
                 continue;
             }
 
-            let params = CornerSampleParams {
+            let params = CornerBaseParams {
                 corner_idx,
                 ex: f64::from(tile_w),
                 ey: f64::from(tile_h),
                 scale,
-                intensity: intensity_f,
                 theme,
             };
-            let tile = &mut cache.tiles[corner_idx];
-            tile.clear();
+            let tile = &mut tiles[corner_idx];
             tile.resize((tile_w as usize) * (tile_h as usize) * 4, 0);
 
             for ty in 0..tile_h {
                 let tile_row = (ty as usize) * (tile_w as usize) * 4;
                 for tx in 0..tile_w {
                     let (dx, dy) = corner_dx_dy(corner_idx, tx, ty, tile_w, tile_h);
-                    let px = sample_corner_pixel_premul(&params, dx, dy);
+                    let px = sample_corner_pixel_base(&params, dx, dy);
                     let off = tile_row + (tx as usize) * 4;
                     tile[off..off + 4].copy_from_slice(&px);
                 }
             }
         }
 
-        cache.key = Some(key);
-    }
+        if cache.entries.len() >= MAX_FROST_CACHE_ENTRIES {
+            cache.entries.remove(0);
+        }
+        cache.entries.push(FrostCacheEntry { key, rects, tiles });
+        cache.entries.len() - 1
+    };
 
-    for (corner_idx, rect) in cache.rects.iter().enumerate() {
+    let intensity_u16 = intensity_to_u16(intensity);
+    let entry = &cache.entries[entry_idx];
+
+    for (corner_idx, rect) in entry.rects.iter().enumerate() {
         if rect.is_empty() {
             continue;
         }
         let tile_w = rect.width() as usize;
         let tile_h = rect.height() as usize;
-        let tile = &cache.tiles[corner_idx];
+        let tile = &entry.tiles[corner_idx];
         if tile.len() < tile_w * tile_h * 4 {
             continue;
         }
@@ -385,15 +447,18 @@ pub fn draw_corner_frost_cached(
             let tile_row = ty * tile_w * 4;
             for tx in 0..tile_w {
                 let tile_off = tile_row + tx * 4;
-                let src_a = tile[tile_off + 3];
-                if src_a == 0 {
-                    continue;
-                }
-                let pb = tile[tile_off];
-                let pg = tile[tile_off + 1];
-                let pr = tile[tile_off + 2];
+                let straight = [
+                    tile[tile_off],
+                    tile[tile_off + 1],
+                    tile[tile_off + 2],
+                    tile[tile_off + 3],
+                ];
                 let dst_off = row_offset + tx * 4;
-                blend_premul_src_over(&mut target.bytes[dst_off..dst_off + 4], pb, pg, pr, src_a);
+                composite_straight_pixel(
+                    &mut target.bytes[dst_off..dst_off + 4],
+                    straight,
+                    intensity_u16,
+                );
             }
         }
     }
@@ -590,7 +655,7 @@ mod tests {
     #[test]
     fn corner_frost_cache_matches_stateless_bit_for_bit_on_miss_and_hit() {
         let mut cache = CornerFrostCache::default();
-        assert!(cache.key.is_none());
+        assert_eq!(cache.cache_len(), 0);
 
         let make_preseeded_buffer = |w: usize, h: usize, stride: usize| -> Vec<u8> {
             let mut buf = vec![0x5Au8; h * stride];
@@ -666,17 +731,8 @@ mod tests {
             1.0,
             WinterTheme::ClassicFrost,
         );
-        let first_key = cache.key;
-        assert_eq!(
-            first_key,
-            Some((
-                320,
-                200,
-                0.75f32.to_bits(),
-                1.0f32.to_bits(),
-                WinterTheme::ClassicFrost
-            ))
-        );
+        assert_eq!(cache.cache_len(), 1);
+        assert!(cache.cache_contains_key(320, 200, 1.0, WinterTheme::ClassicFrost));
 
         // 2) Cache hit (same dimensions, intensity, ui_scale, theme)
         assert_cached_eq_stateless(
@@ -687,7 +743,7 @@ mod tests {
             1.0,
             WinterTheme::ClassicFrost,
         );
-        assert_eq!(cache.key, first_key);
+        assert_eq!(cache.cache_len(), 1);
 
         // 3) Cache hit with negative-origin screen of identical width/height and different row padding
         let neg_screen_same_size = Rect::new(-1920, -1080, -1600, -880); // 320x200
@@ -699,9 +755,20 @@ mod tests {
             1.0,
             WinterTheme::ClassicFrost,
         );
-        assert_eq!(cache.key, first_key);
+        assert_eq!(cache.cache_len(), 1);
 
-        // 4) Cache key changes: theme, intensity, ui_scale, dimensions
+        // 4) Intensity-only change reuses the same cached geometry/base tile entry
+        assert_cached_eq_stateless(
+            &mut cache,
+            neg_screen_same_size,
+            24,
+            0.25,
+            1.0,
+            WinterTheme::ClassicFrost,
+        );
+        assert_eq!(cache.cache_len(), 1);
+
+        // 5) Cache key changes: theme, ui_scale, dimensions
         assert_cached_eq_stateless(
             &mut cache,
             neg_screen_same_size,
@@ -710,9 +777,9 @@ mod tests {
             1.0,
             WinterTheme::HolidaySparkle,
         );
-        assert_ne!(cache.key, first_key);
+        assert_eq!(cache.cache_len(), 2);
+        assert!(cache.cache_contains_key(320, 200, 1.0, WinterTheme::HolidaySparkle));
 
-        let sparkle_key = cache.key;
         assert_cached_eq_stateless(
             &mut cache,
             neg_screen_same_size,
@@ -721,7 +788,8 @@ mod tests {
             1.25,
             WinterTheme::HolidaySparkle,
         );
-        assert_ne!(cache.key, sparkle_key);
+        assert_eq!(cache.cache_len(), 3);
+        assert!(cache.cache_contains_key(320, 200, 1.25, WinterTheme::HolidaySparkle));
 
         let resized_screen = Rect::new(-800, -600, -544, -420); // 256x180
         assert_cached_eq_stateless(
@@ -732,15 +800,220 @@ mod tests {
             1.25,
             WinterTheme::ArcticAurora,
         );
-        assert_eq!(
-            cache.key,
-            Some((
-                256,
-                180,
-                0.50f32.to_bits(),
-                1.25f32.to_bits(),
-                WinterTheme::ArcticAurora
-            ))
+        assert_eq!(cache.cache_len(), 4);
+        assert!(cache.cache_contains_key(256, 180, 1.25, WinterTheme::ArcticAurora));
+    }
+
+    #[test]
+    fn varying_intensity_reuses_single_cache_entry_and_matches_stateless() {
+        let mut cache = CornerFrostCache::default();
+        let screen = Rect::new(0, 0, 640, 360);
+        let stride = 640 * 4;
+        let expected_rects = corner_frost_rects(screen, 0.35, 1.0);
+        assert_eq!(corner_frost_rects(screen, 0.1, 1.0), expected_rects);
+        assert_eq!(corner_frost_rects(screen, 0.8, 1.0), expected_rects);
+
+        let mut stateless = vec![0u8; 360 * stride];
+        let mut cached = vec![0u8; 360 * stride];
+
+        for intensity in [0.1_f32, 0.35_f32, 0.8_f32] {
+            stateless.fill(0);
+            cached.fill(0);
+
+            draw_corner_frost(
+                &mut BgraTarget {
+                    screen,
+                    stride,
+                    bytes: &mut stateless,
+                },
+                intensity,
+                1.0,
+                WinterTheme::ClassicFrost,
+            );
+            draw_corner_frost_cached(
+                &mut BgraTarget {
+                    screen,
+                    stride,
+                    bytes: &mut cached,
+                },
+                intensity,
+                1.0,
+                WinterTheme::ClassicFrost,
+                &mut cache,
+            );
+
+            assert_eq!(cached, stateless);
+            assert_premul_invariant(&cached);
+            assert_eq!(cache.cache_len(), 1);
+            assert!(cache.cache_contains_key(640, 360, 1.0, WinterTheme::ClassicFrost));
+        }
+    }
+
+    #[test]
+    fn multi_monitor_4k_and_1080p_alternating_renders_preserve_both_cache_entries() {
+        let mut cache = CornerFrostCache::default();
+        let screen_4k = Rect::new(0, 0, 3840, 2160);
+        let stride_4k = 3840 * 4;
+        let mut buf_4k_cached = vec![0u8; 2160 * stride_4k];
+        let mut buf_4k_stateless = vec![0u8; 2160 * stride_4k];
+
+        let screen_1080p = Rect::new(3840, 0, 5760, 1080); // 1920x1080
+        let stride_1080p = 1920 * 4;
+        let mut buf_1080p_cached = vec![0u8; 1080 * stride_1080p];
+        let mut buf_1080p_stateless = vec![0u8; 1080 * stride_1080p];
+
+        for round in 0..4 {
+            let intensity = if round % 2 == 0 { 0.30 } else { 0.55 };
+
+            buf_4k_cached.fill(0);
+            buf_4k_stateless.fill(0);
+            draw_corner_frost(
+                &mut BgraTarget {
+                    screen: screen_4k,
+                    stride: stride_4k,
+                    bytes: &mut buf_4k_stateless,
+                },
+                intensity,
+                1.5,
+                WinterTheme::ClassicFrost,
+            );
+            draw_corner_frost_cached(
+                &mut BgraTarget {
+                    screen: screen_4k,
+                    stride: stride_4k,
+                    bytes: &mut buf_4k_cached,
+                },
+                intensity,
+                1.5,
+                WinterTheme::ClassicFrost,
+                &mut cache,
+            );
+            assert_eq!(buf_4k_cached, buf_4k_stateless);
+
+            buf_1080p_cached.fill(0);
+            buf_1080p_stateless.fill(0);
+            draw_corner_frost(
+                &mut BgraTarget {
+                    screen: screen_1080p,
+                    stride: stride_1080p,
+                    bytes: &mut buf_1080p_stateless,
+                },
+                intensity,
+                1.0,
+                WinterTheme::ClassicFrost,
+            );
+            draw_corner_frost_cached(
+                &mut BgraTarget {
+                    screen: screen_1080p,
+                    stride: stride_1080p,
+                    bytes: &mut buf_1080p_cached,
+                },
+                intensity,
+                1.0,
+                WinterTheme::ClassicFrost,
+                &mut cache,
+            );
+            assert_eq!(buf_1080p_cached, buf_1080p_stateless);
+
+            assert_eq!(cache.cache_len(), 2);
+            assert!(cache.cache_contains_key(3840, 2160, 1.5, WinterTheme::ClassicFrost));
+            assert!(cache.cache_contains_key(1920, 1080, 1.0, WinterTheme::ClassicFrost));
+        }
+    }
+
+    #[test]
+    fn corner_frost_cache_evicts_lru_beyond_eight_entries() {
+        use super::MAX_FROST_CACHE_ENTRIES;
+
+        let mut cache = CornerFrostCache::default();
+        let mut buf = vec![0u8; 64 * 64 * 4];
+        let mut render_size = |cache: &mut CornerFrostCache, w: i32| {
+            let screen = Rect::new(0, 0, w, 64);
+            let stride = (w as usize) * 4;
+            buf.resize(64 * stride, 0);
+            buf.fill(0);
+            draw_corner_frost_cached(
+                &mut BgraTarget {
+                    screen,
+                    stride,
+                    bytes: &mut buf,
+                },
+                0.30,
+                1.0,
+                WinterTheme::ClassicFrost,
+                cache,
+            );
+        };
+
+        for i in 0..MAX_FROST_CACHE_ENTRIES {
+            render_size(&mut cache, 100 + i as i32);
+        }
+        assert_eq!(cache.cache_len(), MAX_FROST_CACHE_ENTRIES);
+
+        // Promote entry 0 (width 100) to MRU so entry 1 (width 101) becomes LRU.
+        render_size(&mut cache, 100);
+        assert_eq!(cache.cache_len(), MAX_FROST_CACHE_ENTRIES);
+
+        // Inserting a 9th distinct entry must evict width 101 while keeping width 100.
+        render_size(&mut cache, 200);
+        assert_eq!(cache.cache_len(), MAX_FROST_CACHE_ENTRIES);
+        assert!(cache.cache_contains_key(100, 64, 1.0, WinterTheme::ClassicFrost));
+        assert!(!cache.cache_contains_key(101, 64, 1.0, WinterTheme::ClassicFrost));
+        assert!(cache.cache_contains_key(200, 64, 1.0, WinterTheme::ClassicFrost));
+    }
+
+    #[test]
+    fn default_intensity_renders_visible_fern_rime_and_holiday_glints() {
+        let screen = Rect::new(0, 0, 400, 300);
+        let stride = 400 * 4;
+        let mut classic = vec![0u8; 300 * stride];
+        let mut holiday = vec![0u8; 300 * stride];
+
+        draw_corner_frost(
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut classic,
+            },
+            0.30,
+            1.0,
+            WinterTheme::ClassicFrost,
+        );
+        draw_corner_frost(
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut holiday,
+            },
+            0.30,
+            1.0,
+            WinterTheme::HolidaySparkle,
+        );
+
+        assert_premul_invariant(&classic);
+        assert_premul_invariant(&holiday);
+
+        let max_alpha = classic
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| px[3])
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_alpha >= 48,
+            "expected clearly visible corner frost at default 0.30 intensity, got max_alpha={max_alpha}"
+        );
+
+        // HolidaySparkle includes warm gold/rose glints (R > B) unlike cool ClassicFrost (B >= R).
+        let has_warm_glint = holiday
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[3] > 0 && px[2] > px[0]);
+        assert!(
+            has_warm_glint,
+            "expected warm gold/rose glints on HolidaySparkle corner rime tufts"
         );
     }
 }

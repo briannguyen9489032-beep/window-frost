@@ -54,11 +54,10 @@ pub(crate) fn flake_tint_bgr(theme: WinterTheme, depth: DepthLayer, sprite: u8) 
             DepthLayer::Mid => (238, 248, 255),
             DepthLayer::Near => (246, 252, 255),
         },
-        WinterTheme::HolidaySparkle => match (depth, sprite % 4) {
-            (DepthLayer::Near, 1) => (196, 238, 255), // warm champagne-gold crystal glint
-            (DepthLayer::Near, 3) => (224, 214, 255), // soft rose-frost crystal glint
-            (DepthLayer::Mid, 1) => (212, 244, 255),
-            (DepthLayer::Mid, 3) => (234, 228, 255),
+        WinterTheme::HolidaySparkle => match (depth, sprite % 7) {
+            (DepthLayer::Mid | DepthLayer::Near, 1) => (116, 214, 255), // warm gold crystal glint
+            (DepthLayer::Mid | DepthLayer::Near, 3) => (174, 150, 255), // crimson-rose crystal glint
+            (DepthLayer::Mid | DepthLayer::Near, 5) => (182, 240, 170), // pine-emerald crystal glint
             (DepthLayer::Far, _) => (255, 244, 236),
             (DepthLayer::Mid, _) => (255, 250, 248),
             (DepthLayer::Near, _) => (255, 254, 253),
@@ -473,5 +472,32 @@ mod tests {
         assert_eq!(sample_sprite_bilinear(&sprites[0], -0.2, 0.5), 0);
         assert_eq!(sample_sprite_bilinear(&sprites[0], 1.2, 0.5), 0);
         assert!(sample_sprite_bilinear(&sprites[0], 0.5, 0.5) > 180);
+    }
+
+    #[test]
+    fn holiday_sparkle_produces_distinct_festive_accent_colors_vs_classic_frost() {
+        use super::flake_tint_bgr;
+        use wf_core::{DepthLayer, WinterTheme};
+
+        let mut accent_tints = Vec::new();
+        let mut classic_tints = Vec::new();
+        for depth in [DepthLayer::Mid, DepthLayer::Near] {
+            for sprite in 0..(SPRITE_COUNT as u8) {
+                let holiday = flake_tint_bgr(WinterTheme::HolidaySparkle, depth, sprite);
+                let classic = flake_tint_bgr(WinterTheme::ClassicFrost, depth, sprite);
+                classic_tints.push(classic);
+                if holiday != (255, 250, 248) && holiday != (255, 254, 253) {
+                    accent_tints.push(holiday);
+                    assert_ne!(holiday, classic);
+                }
+            }
+        }
+
+        // Warm gold, crimson-rose, and pine-emerald accents are all present alongside white crystals.
+        assert!(accent_tints.contains(&(116, 214, 255)));
+        assert!(accent_tints.contains(&(174, 150, 255)));
+        assert!(accent_tints.contains(&(182, 240, 170)));
+        assert!(accent_tints.len() >= 6);
+        assert!(classic_tints.iter().all(|&(b, _, r)| b >= r));
     }
 }

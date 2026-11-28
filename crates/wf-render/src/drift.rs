@@ -5,8 +5,8 @@ use wf_core::{BgraTarget, DriftSegment, WinterTheme};
 
 const COLOR_CREST: [f64; 3] = [255.0, 255.0, 255.0]; // #FFFFFF
 const COLOR_UPPER: [f64; 3] = [244.0, 250.0, 255.0]; // #F4FAFF
-const COLOR_LOWER: [f64; 3] = [194.0, 219.0, 245.0]; // #C2DBF5
-const COLOR_BASE: [f64; 3] = [150.0, 184.0, 220.0]; // #96B8DC
+const COLOR_LOWER: [f64; 3] = [176.0, 206.0, 240.0]; // #B0CEF0
+const COLOR_BASE: [f64; 3] = [124.0, 164.0, 212.0]; // #7CA4D4
 
 struct DriftPalette {
     crest: [f64; 3],
@@ -115,7 +115,7 @@ fn validate_target(target: &BgraTarget<'_>) -> Option<(i64, i64)> {
 /// Renders a sculpted 3D snow drift strictly within `[y - heights[i], y)` clipped to `target.screen`
 /// using [`WinterTheme::ClassicFrost`].
 ///
-/// Smooths each column with a 9-tap pillow kernel clamped `<= heights[i]`, anti-aliases the top
+/// Smooths each column with an 11-tap pillow kernel clamped `<= heights[i]`, anti-aliases the top
 /// crest, applies a 4-stop winter shading gradient down to the bottom 2 contact rows, and adds
 /// subtle deterministic crystal glints on thicker crests (`heights[i] >= 6`).
 pub fn draw_sculpted_drift(drift: &DriftSegment, heights: &[u8], target: &mut BgraTarget<'_>) {
@@ -163,6 +163,7 @@ pub fn draw_sculpted_drift_with_theme(
             continue;
         }
 
+        let h_m5 = f64::from(heights[col_idx.saturating_sub(5)]);
         let h_m4 = f64::from(heights[col_idx.saturating_sub(4)]);
         let h_m3 = f64::from(heights[col_idx.saturating_sub(3)]);
         let h_m2 = f64::from(heights[col_idx.saturating_sub(2)]);
@@ -172,15 +173,18 @@ pub fn draw_sculpted_drift_with_theme(
         let h_p2 = f64::from(heights[(col_idx + 2).min(last_col)]);
         let h_p3 = f64::from(heights[(col_idx + 3).min(last_col)]);
         let h_p4 = f64::from(heights[(col_idx + 4).min(last_col)]);
-        let smooth_h = (0.02 * h_m4
+        let h_p5 = f64::from(heights[(col_idx + 5).min(last_col)]);
+        let smooth_h = (0.015 * h_m5
+            + 0.025 * h_m4
             + 0.04 * h_m3
             + 0.06 * h_m2
-            + 0.10 * h_m1
+            + 0.08 * h_m1
             + 0.56 * center_h
-            + 0.10 * h_p1
+            + 0.08 * h_p1
             + 0.06 * h_p2
             + 0.04 * h_p3
-            + 0.02 * h_p4)
+            + 0.025 * h_p4
+            + 0.015 * h_p5)
             .clamp(0.0, center_h);
         if smooth_h <= 0.0 {
             continue;
