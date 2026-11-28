@@ -181,6 +181,53 @@ fn handle_display_change<S: SceneSource, O: OverlaySurface>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_scheduled_snapshot<S: SceneSource, O: OverlaySurface>(
+    tracker: &mut S,
+    sim: &mut Simulation,
+    surface: &mut O,
+    last_monitors: &mut Vec<Rect>,
+    pacer: &mut FramePacer,
+    had_activity: bool,
+    now: Instant,
+    pending_display_dirty: &mut bool,
+    consecutive_errors: &mut u32,
+) -> Result<(), String> {
+    pace_after_commands(pacer, had_activity, now);
+    if !pacer.due_snapshot(now) {
+        return Ok(());
+    }
+    if *pending_display_dirty {
+        handle_display_change(
+            tracker,
+            sim,
+            surface,
+            last_monitors,
+            RunMode::Running,
+            pending_display_dirty,
+            consecutive_errors,
+        )?;
+        pacer.mark_snapshot(now, !*pending_display_dirty);
+    } else {
+        match tracker.snapshot() {
+            Ok(scene) => {
+                let layout_changed = scene.monitors != *last_monitors;
+                *last_monitors = scene.monitors.clone();
+                sim.apply_scene(scene);
+                if layout_changed {
+                    surface.invalidate_all();
+                }
+                pacer.mark_snapshot(now, true);
+            }
+            Err(_) => {
+                // Retain last good scene on transient incomplete z-order walk.
+                pacer.mark_snapshot(now, false);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn sync_and_present_with_recovery<O: OverlaySurface>(
     surface: &mut O,
     desired_monitors: &[Rect],
@@ -316,7 +363,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if display_dirty {
             pending_display_dirty = true;
         }
-        let mut display_change_requested = pending_display_dirty;
+        let mut display_change_requested = display_dirty;
 
         for cmd in commands {
             match cmd {
@@ -373,6 +420,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             RunMode::Resuming => {
                 let completed = {
+                    if pending_display_dirty {
+                        presenter.invalidate_all();
+                    }
                     let mut surface = Win32Surface {
                         presenter: &mut presenter,
                         rasterizer: &mut rasterizer,
@@ -387,6 +437,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .map_err(std::io::Error::other)?
                 };
                 if completed {
+                    pending_display_dirty = false;
                     tray.set_paused(false);
                     pacer.reset_after_pause_or_menu(Instant::now());
                     mode = RunMode::Running;
@@ -401,42 +452,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let loop_now = Instant::now();
-        pace_after_commands(&mut pacer, had_activity, loop_now);
-
-        if pacer.due_snapshot(loop_now) {
-            if pending_display_dirty {
-                let mut surface = Win32Surface {
-                    presenter: &mut presenter,
-                    rasterizer: &mut rasterizer,
-                };
-                handle_display_change(
-                    &mut tracker,
-                    &mut sim,
-                    &mut surface,
-                    &mut last_monitors,
-                    mode,
-                    &mut pending_display_dirty,
-                    &mut consecutive_present_errors,
-                )
-                .map_err(std::io::Error::other)?;
-                pacer.mark_snapshot(loop_now, !pending_display_dirty);
-            } else {
-                match tracker.snapshot() {
-                    Ok(scene) => {
-                        let layout_changed = scene.monitors != last_monitors;
-                        last_monitors = scene.monitors.clone();
-                        sim.apply_scene(scene);
-                        if layout_changed {
-                            presenter.invalidate_all();
-                        }
-                        pacer.mark_snapshot(loop_now, true);
-                    }
-                    Err(_) => {
-                        // Retain last good scene on transient incomplete z-order walk.
-                        pacer.mark_snapshot(loop_now, false);
-                    }
-                }
-            }
+        {
+            let mut surface = Win32Surface {
+                presenter: &mut presenter,
+                rasterizer: &mut rasterizer,
+            };
+            run_scheduled_snapshot(
+                &mut tracker,
+                &mut sim,
+                &mut surface,
+                &mut last_monitors,
+                &mut pacer,
+                had_activity,
+                loop_now,
+                &mut pending_display_dirty,
+                &mut consecutive_present_errors,
+            )
+            .map_err(std::io::Error::other)?;
         }
 
         while pacer.pop_sim_step() {
@@ -821,6 +853,111 @@ mod tests {
             &mut errors,
         )
         .expect("recovered topology snapshot should rebuild once");
+        assert!(!pending_dirty);
+        assert_eq!(last_monitors, vec![m2]);
+        assert_eq!(surface.invalidations, 1);
+        assert_eq!(surface.synced, vec![vec![m2]]);
+        assert_eq!(surface.presented_drifts.len(), 1);
+    }
+
+    struct CountingSceneSource {
+        responses: VecDeque<Result<Scene, &'static str>>,
+        calls: usize,
+    }
+
+    impl SceneSource for CountingSceneSource {
+        type Error = &'static str;
+
+        fn snapshot(&mut self) -> Result<Scene, Self::Error> {
+            self.calls += 1;
+            self.responses
+                .pop_front()
+                .unwrap_or(Err("no scripted scene"))
+        }
+    }
+
+    #[test]
+    fn pending_display_retry_follows_single_snapshot_deadline() {
+        let m1 = Rect::new(0, 0, 1920, 1080);
+        let m2 = Rect::new(0, 0, 2560, 1440);
+        let t0 = Instant::now();
+        let mut pacer = FramePacer::new(t0);
+        let mut sim = Simulation::new(42);
+        let mut tracker = CountingSceneSource {
+            responses: VecDeque::from([
+                Err("transient topology error"),
+                Ok(Scene {
+                    monitors: vec![m2],
+                    surfaces: vec![],
+                }),
+            ]),
+            calls: 0,
+        };
+        let mut surface = MockSurface::new();
+        let mut last_monitors = vec![m1];
+        let mut pending_dirty = true;
+        let mut errors = 0u32;
+
+        // Tick 1 at +60ms (even though 50ms deadline had passed): immediate event snapshots ONCE.
+        let t1 = t0 + Duration::from_millis(60);
+        handle_display_change(
+            &mut tracker,
+            &mut sim,
+            &mut surface,
+            &mut last_monitors,
+            RunMode::Running,
+            &mut pending_dirty,
+            &mut errors,
+        )
+        .expect("initial failed display snapshot should not error");
+        run_scheduled_snapshot(
+            &mut tracker,
+            &mut sim,
+            &mut surface,
+            &mut last_monitors,
+            &mut pacer,
+            true,
+            t1,
+            &mut pending_dirty,
+            &mut errors,
+        )
+        .expect("rebased snapshot phase should not error");
+        assert_eq!(tracker.calls, 1);
+        assert!(pending_dirty);
+        assert_eq!(surface.invalidations, 0);
+
+        // Tick 2 at +16ms later: pending_dirty is true, no fresh event, 50ms deadline NOT due -> 0 calls.
+        let t2 = t1 + Duration::from_millis(16);
+        run_scheduled_snapshot(
+            &mut tracker,
+            &mut sim,
+            &mut surface,
+            &mut last_monitors,
+            &mut pacer,
+            false,
+            t2,
+            &mut pending_dirty,
+            &mut errors,
+        )
+        .expect("intermediate frame should wait for 50ms deadline");
+        assert_eq!(tracker.calls, 1);
+        assert!(pending_dirty);
+
+        // Tick 3 at +55ms after t1: single 50ms deadline fires -> retries ONCE and recovers.
+        let t3 = t1 + Duration::from_millis(55);
+        run_scheduled_snapshot(
+            &mut tracker,
+            &mut sim,
+            &mut surface,
+            &mut last_monitors,
+            &mut pacer,
+            false,
+            t3,
+            &mut pending_dirty,
+            &mut errors,
+        )
+        .expect("deadline retry should recover");
+        assert_eq!(tracker.calls, 2);
         assert!(!pending_dirty);
         assert_eq!(last_monitors, vec![m2]);
         assert_eq!(surface.invalidations, 1);

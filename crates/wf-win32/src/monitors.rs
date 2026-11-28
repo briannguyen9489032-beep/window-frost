@@ -1,8 +1,12 @@
 //! Physical monitor enumeration via EnumDisplayMonitors.
 
+use std::collections::HashMap;
+
 use wf_core::Rect;
 
 use crate::error::Win32Error;
+
+const MAX_DISPLAY_ADAPTERS: u32 = 256;
 
 /// Returns `true` for active desktop display adapters and `false` for unattached or mirror pseudo-devices.
 pub(crate) const fn is_real_display_adapter(state_flags: u32) -> bool {
@@ -32,11 +36,36 @@ pub(crate) fn canonicalize_monitors(monitors: Vec<Rect>) -> Result<Vec<Rect>, Wi
     Ok(clean)
 }
 
+/// Reconciles enumerated monitors strictly against display adapter flags so
+/// unmatched devices fail closed and mirror pseudo-monitors are excluded.
+pub(crate) fn reconcile_monitors_with_adapters(
+    entries: Vec<(String, Rect)>,
+    adapter_flags: &HashMap<String, u32>,
+) -> Result<Vec<Rect>, Win32Error> {
+    let mut kept = Vec::with_capacity(entries.len());
+    for (device, rect) in entries {
+        if device.is_empty() {
+            return Err(Win32Error::new(
+                "enumerate_monitors",
+                "monitor reported empty device name",
+            ));
+        }
+        let Some(&flags) = adapter_flags.get(&device) else {
+            return Err(Win32Error::new(
+                "enumerate_monitors",
+                "monitor device missing from display adapter scan",
+            ));
+        };
+        if is_real_display_adapter(flags) {
+            kept.push(rect);
+        }
+    }
+    canonicalize_monitors(kept)
+}
+
 /// Enumerates all active display monitors in signed physical screen coordinates.
 #[cfg(windows)]
 pub fn enumerate_monitors() -> Result<Vec<Rect>, Win32Error> {
-    use std::collections::HashMap;
-
     use windows::Win32::Foundation::{LPARAM, RECT};
     use windows::Win32::Graphics::Gdi::{
         DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR,
@@ -45,12 +74,14 @@ pub fn enumerate_monitors() -> Result<Vec<Rect>, Win32Error> {
     use windows::core::{BOOL, PCWSTR};
 
     let mut adapter_flags: HashMap<String, u32> = HashMap::new();
-    for idx in 0..256u32 {
+    let mut exhausted_adapters = false;
+    for idx in 0..MAX_DISPLAY_ADAPTERS {
         let mut dev = DISPLAY_DEVICEW {
             cb: size_of::<DISPLAY_DEVICEW>() as u32,
             ..Default::default()
         };
         if !unsafe { EnumDisplayDevicesW(PCWSTR::null(), idx, &mut dev, 0).as_bool() } {
+            exhausted_adapters = true;
             break;
         }
         let name = wide_z_lowercase(&dev.DeviceName);
@@ -58,10 +89,23 @@ pub fn enumerate_monitors() -> Result<Vec<Rect>, Win32Error> {
             adapter_flags.insert(name, dev.StateFlags.0);
         }
     }
+    if !exhausted_adapters {
+        let mut extra = DISPLAY_DEVICEW {
+            cb: size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        if unsafe {
+            EnumDisplayDevicesW(PCWSTR::null(), MAX_DISPLAY_ADAPTERS, &mut extra, 0).as_bool()
+        } {
+            return Err(Win32Error::new(
+                "enumerate_monitors",
+                "display adapter count exceeded enumeration bound",
+            ));
+        }
+    }
 
-    struct EnumState<'a> {
-        monitors: Vec<Rect>,
-        adapter_flags: &'a HashMap<String, u32>,
+    struct EnumState {
+        entries: Vec<(String, Rect)>,
         failed: bool,
     }
 
@@ -71,7 +115,7 @@ pub fn enumerate_monitors() -> Result<Vec<Rect>, Win32Error> {
         _rc: *mut RECT,
         data: LPARAM,
     ) -> BOOL {
-        let state = unsafe { &mut *(data.0 as *mut EnumState<'_>) };
+        let state = unsafe { &mut *(data.0 as *mut EnumState) };
         let mut info_ex = MONITORINFOEXW::default();
         info_ex.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
         if !unsafe { GetMonitorInfoW(hmonitor, (&raw mut info_ex).cast::<MONITORINFO>()).as_bool() }
@@ -80,22 +124,16 @@ pub fn enumerate_monitors() -> Result<Vec<Rect>, Win32Error> {
             return BOOL(0);
         }
         let device = wide_z_lowercase(&info_ex.szDevice);
-        if let Some(&flags) = state.adapter_flags.get(&device)
-            && !is_real_display_adapter(flags)
-        {
-            return BOOL(1);
-        }
         let r = info_ex.monitorInfo.rcMonitor;
         let rect = Rect::new(r.left, r.top, r.right, r.bottom);
         if !rect.is_empty() {
-            state.monitors.push(rect);
+            state.entries.push((device, rect));
         }
         BOOL(1)
     }
 
     let mut state = EnumState {
-        monitors: Vec::new(),
-        adapter_flags: &adapter_flags,
+        entries: Vec::new(),
         failed: false,
     };
     let ok = unsafe {
@@ -109,7 +147,7 @@ pub fn enumerate_monitors() -> Result<Vec<Rect>, Win32Error> {
     if !ok.as_bool() || state.failed {
         return Err(Win32Error::last_error("EnumDisplayMonitors failed"));
     }
-    canonicalize_monitors(state.monitors)
+    reconcile_monitors_with_adapters(state.entries, &adapter_flags)
 }
 
 #[cfg(not(windows))]

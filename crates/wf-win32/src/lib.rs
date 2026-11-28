@@ -71,11 +71,13 @@ pub fn pump_messages_until(deadline: Instant) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
 
     use wf_core::WindowId;
 
-    use crate::monitors::{canonicalize_monitors, is_real_display_adapter};
+    use crate::monitors::{
+        canonicalize_monitors, is_real_display_adapter, reconcile_monitors_with_adapters,
+    };
     use crate::tracker::{
         DestroyedQueue, HookDestroyedRouter, IdentityTable, LayeredVisibility, MAX_DESTROYED_QUEUE,
         WindowIdentity, classify_layered_window,
@@ -357,6 +359,38 @@ mod tests {
         assert!(is_real_display_adapter(ATTACHED));
         assert!(!is_real_display_adapter(0));
         assert!(!is_real_display_adapter(ATTACHED | MIRROR));
+    }
+
+    #[test]
+    fn reconcile_monitors_rejects_unmatched_device_and_filters_mirrors() {
+        use wf_core::Rect;
+
+        const ATTACHED: u32 = 0x0000_0001;
+        const MIRROR: u32 = 0x0000_0008;
+
+        let mut adapters = HashMap::new();
+        adapters.insert(r"\\.\display1".to_string(), ATTACHED);
+        adapters.insert(r"\\.\display2".to_string(), ATTACHED | MIRROR);
+
+        let filtered = reconcile_monitors_with_adapters(
+            vec![
+                (r"\\.\display1".to_string(), Rect::new(0, 0, 1920, 1080)),
+                (r"\\.\display2".to_string(), Rect::new(0, 0, 1920, 1080)),
+            ],
+            &adapters,
+        )
+        .expect("real + mirror devices should reconcile cleanly");
+        assert_eq!(filtered, vec![Rect::new(0, 0, 1920, 1080)]);
+
+        // Unmatched device missing from adapter scan must fail closed.
+        let unmatched = reconcile_monitors_with_adapters(
+            vec![
+                (r"\\.\display1".to_string(), Rect::new(0, 0, 1920, 1080)),
+                (r"\\.\display99".to_string(), Rect::new(1920, 0, 3840, 1080)),
+            ],
+            &adapters,
+        );
+        assert!(unmatched.is_err());
     }
 
     #[cfg(windows)]
