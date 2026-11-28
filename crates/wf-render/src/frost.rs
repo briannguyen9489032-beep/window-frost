@@ -35,7 +35,8 @@ impl CornerFrostCache {
         ui_scale: f32,
         theme: WinterTheme,
     ) -> bool {
-        let key: FrostCacheKey = (target_w, target_h, ui_scale.to_bits(), theme);
+        let clamped_scale = ui_scale.clamp(0.75, 2.5);
+        let key: FrostCacheKey = (target_w, target_h, clamped_scale.to_bits(), theme);
         self.entries.iter().any(|entry| entry.key == key)
     }
 }
@@ -376,7 +377,8 @@ pub fn draw_corner_frost_cached(
         return;
     };
 
-    let key: FrostCacheKey = (target_w, target_h, ui_scale.to_bits(), theme);
+    let clamped_scale = ui_scale.clamp(0.75, 2.5);
+    let key: FrostCacheKey = (target_w, target_h, clamped_scale.to_bits(), theme);
     let entry_idx = if let Some(pos) = cache.entries.iter().position(|e| e.key == key) {
         if pos + 1 < cache.entries.len() {
             cache.entries[pos..].rotate_left(1);
@@ -1015,5 +1017,40 @@ mod tests {
             has_warm_glint,
             "expected warm gold/rose glints on HolidaySparkle corner rime tufts"
         );
+    }
+
+    #[test]
+    fn sub_min_ui_scales_reuse_clamped_cache_entry() {
+        let mut cache = CornerFrostCache::default();
+        let screen = Rect::new(0, 0, 200, 160);
+        let stride = 200 * 4;
+        let mut buf_a = vec![0u8; 160 * stride];
+        let mut buf_b = vec![0u8; 160 * stride];
+
+        draw_corner_frost_cached(
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut buf_a,
+            },
+            0.40,
+            0.50,
+            WinterTheme::ClassicFrost,
+            &mut cache,
+        );
+        draw_corner_frost_cached(
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut buf_b,
+            },
+            0.40,
+            0.75,
+            WinterTheme::ClassicFrost,
+            &mut cache,
+        );
+
+        assert_eq!(cache.cache_len(), 1);
+        assert_eq!(buf_a, buf_b);
     }
 }

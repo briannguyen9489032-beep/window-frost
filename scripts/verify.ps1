@@ -271,7 +271,18 @@ function Test-PortablePe {
         if ($null -eq $payloadLoc -or ([int64]$payloadLoc.Offset + [int64]$dataSize) -gt [int64]$payloadLoc.End) {
             throw "Invalid or truncated PE RT_MANIFEST payload RVA 0x$($dataRva.ToString('X')) in $Path"
         }
-        $manifestTexts.Add([System.Text.Encoding]::UTF8.GetString($bytes, $payloadLoc.Offset, [int]$dataSize))
+        $pOff = $payloadLoc.Offset
+        $pLen = [int]$dataSize
+        if ($pLen -ge 2 -and $bytes[$pOff] -eq 0xFF -and $bytes[$pOff + 1] -eq 0xFE) {
+            $decoded = [System.Text.Encoding]::Unicode.GetString($bytes, $pOff + 2, $pLen - 2)
+        } elseif ($pLen -ge 2 -and $bytes[$pOff] -eq 0xFE -and $bytes[$pOff + 1] -eq 0xFF) {
+            $decoded = [System.Text.Encoding]::BigEndianUnicode.GetString($bytes, $pOff + 2, $pLen - 2)
+        } elseif ($pLen -ge 3 -and $bytes[$pOff] -eq 0xEF -and $bytes[$pOff + 1] -eq 0xBB -and $bytes[$pOff + 2] -eq 0xBF) {
+            $decoded = [System.Text.Encoding]::UTF8.GetString($bytes, $pOff + 3, $pLen - 3)
+        } else {
+            $decoded = [System.Text.Encoding]::UTF8.GetString($bytes, $pOff, $pLen)
+        }
+        $manifestTexts.Add($decoded)
     }
 
     $rootEntries = Read-ResourceEntries 0

@@ -65,6 +65,7 @@ function New-PeFixture {
         [string[]]$DelayDlls = @(),
         [switch]$OmitManifest,
         [uint32]$ResourceTypeId = 24,
+        [switch]$Utf16Manifest,
         [string]$ManifestText = @'
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
@@ -79,7 +80,15 @@ function New-PeFixture {
     # 0x300..0x3FF (RVA 0x1100): Delay Import Descriptors
     # 0x400..0x5FF (RVA 0x1200): ASCIIZ DLL names
     # 0x600..      (RVA 0x2000): Optional .rsrc resource tree + RT_MANIFEST payload
-    $manifestBytes = if ($OmitManifest) { [byte[]]@() } else { [System.Text.Encoding]::UTF8.GetBytes($ManifestText) }
+    $manifestBytes = if ($OmitManifest) {
+        [byte[]]@()
+    } elseif ($Utf16Manifest) {
+        $bom = [byte[]]@(0xFF, 0xFE)
+        $body = [System.Text.Encoding]::Unicode.GetBytes($ManifestText)
+        [byte[]]($bom + $body)
+    } else {
+        [System.Text.Encoding]::UTF8.GetBytes($ManifestText)
+    }
     $rsrcUsed = 0x58 + $manifestBytes.Length
     $rsrcAligned = if ($OmitManifest) { 0 } else { [int]([Math]::Ceiling($rsrcUsed / 512.0) * 512) }
     $bytes = New-Object byte[] (0x600 + $rsrcAligned)
@@ -310,7 +319,15 @@ try {
     New-PeFixture -Path $incompleteManifestExe -StandardDlls @('KERNEL32.dll') -ManifestText '<assembly><assemblyIdentity name="Microsoft.Windows.Common-Controls"/></assembly>'
     Assert-VerifyFailure $incompleteManifestExe 'missing required Microsoft\.Windows\.Common-Controls or PerMonitorV2' 'PE RT_MANIFEST missing PerMonitorV2'
 
-    Write-Host "==> test-verify.ps1 passed (11/11 PE fixture assertions)"
+    # 12. PE with UTF-16LE BOM RT_MANIFEST payload accepted cleanly
+    $utf16ManifestExe = Join-Path $tempDir 'utf16_manifest.exe'
+    New-PeFixture -Path $utf16ManifestExe -StandardDlls @('KERNEL32.dll') -Utf16Manifest
+    $utf16Res = Invoke-VerifyCheck $utf16ManifestExe
+    if ($utf16Res.ExitCode -ne 0) {
+        throw "Expected UTF-16LE manifest PE fixture to pass, exited $($utf16Res.ExitCode):`n$($utf16Res.Output)"
+    }
+
+    Write-Host "==> test-verify.ps1 passed (12/12 PE fixture assertions)"
 }
 finally {
     if (Test-Path -LiteralPath $tempDir) {

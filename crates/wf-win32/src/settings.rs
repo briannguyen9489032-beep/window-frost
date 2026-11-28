@@ -192,6 +192,27 @@ pub(crate) fn clamp_window_rect_to_work_area(window: Rect, work_area: Rect) -> (
     (x, y)
 }
 
+/// Computes a layout DPI (`96..=window_dpi`) so the settings window never overflows short displays.
+pub(crate) fn fit_layout_dpi_to_work_area(
+    window_dpi: u32,
+    work_area_height: i32,
+    client_height_96: i32,
+    non_client_height_px: i32,
+) -> u32 {
+    let base_dpi = if window_dpi < 96 { 96 } else { window_dpi };
+    if work_area_height <= 0 || client_height_96 <= 0 {
+        return base_dpi;
+    }
+    let nc = non_client_height_px.max(0);
+    let max_client_px = (work_area_height - nc - 16).max(client_height_96);
+    let current_client_px = scale_dpi(client_height_96, base_dpi);
+    if current_client_px <= max_client_px {
+        return base_dpi;
+    }
+    let scaled_dpi = ((i64::from(max_client_px) * 96) / i64::from(client_height_96)) as i32;
+    (scaled_dpi as u32).clamp(96, base_dpi)
+}
+
 fn format_percent_clamped(slider_pos: i32, min: i32, max: i32) -> String {
     let pct = slider_pos.clamp(min, max);
     format!("{pct}%")
@@ -256,8 +277,8 @@ mod imp {
     use super::{
         BATTERY_MODES, battery_mode_from_combo_index, clamp_window_rect_to_work_area,
         combo_index_for_battery_mode, combo_index_for_preset, combo_index_for_theme,
-        flake_size_to_slider, format_intensity_percent, format_percent_clamped,
-        format_wind_percent, frost_vignette_to_slider, intensity_to_slider,
+        fit_layout_dpi_to_work_area, flake_size_to_slider, format_intensity_percent,
+        format_percent_clamped, format_wind_percent, frost_vignette_to_slider, intensity_to_slider,
         is_dark_theme_reg_value, melt_speed_to_slider, preset_from_combo_index, scale_dpi,
         slider_to_flake_size, slider_to_frost_vignette, slider_to_intensity, slider_to_melt_speed,
         slider_to_snow_depth, slider_to_wind, snow_depth_to_slider, theme_from_combo_index,
@@ -267,7 +288,7 @@ mod imp {
 
     const SETTINGS_CLASS_NAME: PCWSTR = w!("WindowFrostSettingsClass");
     const CLIENT_WIDTH_96: i32 = 500;
-    const CLIENT_HEIGHT_96: i32 = 540;
+    const CLIENT_HEIGHT_96: i32 = 472;
 
     const ID_PRESET_COMBO: u16 = 101;
     const ID_THEME_COMBO: u16 = 102;
@@ -691,80 +712,80 @@ mod imp {
 
     fn layout_slider_row(lbl: HWND, slider: HWND, val: HWND, y: i32, dpi: u32) {
         set_control_rect(lbl, 16, y + 3, 128, 18, dpi);
-        set_control_rect(slider, 152, y, 270, 26, dpi);
+        set_control_rect(slider, 152, y, 270, 24, dpi);
         set_control_rect(val, 428, y + 3, 56, 18, dpi);
     }
 
     fn layout_children(controls: &ChildControls, dpi: u32) {
-        set_control_rect(controls.hdr_atmosphere, 16, 12, 468, 18, dpi);
-        set_control_rect(controls.lbl_preset, 16, 37, 128, 18, dpi);
-        set_control_rect(controls.preset_combo, 152, 34, 332, 160, dpi);
-        set_control_rect(controls.lbl_theme, 16, 69, 128, 18, dpi);
-        set_control_rect(controls.theme_combo, 152, 66, 332, 160, dpi);
+        set_control_rect(controls.hdr_atmosphere, 16, 10, 468, 16, dpi);
+        set_control_rect(controls.lbl_preset, 16, 33, 128, 18, dpi);
+        set_control_rect(controls.preset_combo, 152, 30, 332, 160, dpi);
+        set_control_rect(controls.lbl_theme, 16, 61, 128, 18, dpi);
+        set_control_rect(controls.theme_combo, 152, 58, 332, 160, dpi);
 
-        set_control_rect(controls.hdr_snow, 16, 100, 468, 18, dpi);
+        set_control_rect(controls.hdr_snow, 16, 88, 468, 16, dpi);
         layout_slider_row(
             controls.lbl_intensity,
             controls.intensity_slider,
             controls.intensity_value,
-            122,
+            108,
             dpi,
         );
         layout_slider_row(
             controls.lbl_wind,
             controls.wind_slider,
             controls.wind_value,
-            152,
+            133,
             dpi,
         );
         layout_slider_row(
             controls.lbl_flake_size,
             controls.flake_size_slider,
             controls.flake_size_value,
-            182,
+            158,
             dpi,
         );
         layout_slider_row(
             controls.lbl_snow_depth,
             controls.snow_depth_slider,
             controls.snow_depth_value,
-            212,
+            183,
             dpi,
         );
         layout_slider_row(
             controls.lbl_melt_speed,
             controls.melt_speed_slider,
             controls.melt_speed_value,
-            242,
+            208,
             dpi,
         );
         layout_slider_row(
             controls.lbl_frost_vignette,
             controls.frost_vignette_slider,
             controls.frost_vignette_value,
-            272,
+            233,
             dpi,
         );
 
-        set_control_rect(controls.hdr_features, 16, 308, 468, 18, dpi);
-        set_control_rect(controls.chk_accumulation, 16, 330, 228, 22, dpi);
-        set_control_rect(controls.chk_taskbar_snow, 256, 330, 228, 22, dpi);
-        set_control_rect(controls.chk_cursor_brush, 16, 356, 228, 22, dpi);
-        set_control_rect(controls.chk_icicles, 256, 356, 228, 22, dpi);
-        set_control_rect(controls.chk_toys, 16, 382, 228, 22, dpi);
-        set_control_rect(controls.chk_startup, 256, 382, 228, 22, dpi);
+        set_control_rect(controls.hdr_features, 16, 264, 468, 16, dpi);
+        set_control_rect(controls.chk_accumulation, 16, 284, 228, 20, dpi);
+        set_control_rect(controls.chk_taskbar_snow, 256, 284, 228, 20, dpi);
+        set_control_rect(controls.chk_cursor_brush, 16, 307, 228, 20, dpi);
+        set_control_rect(controls.chk_icicles, 256, 307, 228, 20, dpi);
+        set_control_rect(controls.chk_toys, 16, 330, 228, 20, dpi);
+        set_control_rect(controls.chk_startup, 256, 330, 228, 20, dpi);
 
-        set_control_rect(controls.hdr_actions, 16, 412, 468, 18, dpi);
-        set_control_rect(controls.lbl_battery, 16, 437, 128, 18, dpi);
-        set_control_rect(controls.battery_combo, 152, 434, 332, 140, dpi);
+        set_control_rect(controls.hdr_actions, 16, 358, 468, 16, dpi);
+        set_control_rect(controls.lbl_battery, 16, 381, 128, 18, dpi);
+        set_control_rect(controls.battery_combo, 152, 378, 332, 140, dpi);
 
-        set_control_rect(controls.btn_snowplow, 16, 468, 148, 28, dpi);
-        set_control_rect(controls.btn_snowman, 174, 468, 148, 28, dpi);
-        set_control_rect(controls.btn_shake, 332, 468, 152, 28, dpi);
+        set_control_rect(controls.btn_snowplow, 16, 408, 148, 26, dpi);
+        set_control_rect(controls.btn_snowman, 174, 408, 148, 26, dpi);
+        set_control_rect(controls.btn_shake, 332, 408, 152, 26, dpi);
 
-        set_control_rect(controls.btn_clear, 16, 502, 120, 28, dpi);
-        set_control_rect(controls.btn_pause, 146, 502, 152, 28, dpi);
-        set_control_rect(controls.btn_close, 392, 502, 92, 28, dpi);
+        set_control_rect(controls.btn_clear, 16, 438, 120, 26, dpi);
+        set_control_rect(controls.btn_pause, 146, 438, 152, 26, dpi);
+        set_control_rect(controls.btn_close, 392, 438, 92, 26, dpi);
     }
 
     fn set_window_text_str(hwnd: HWND, text: &str) {
@@ -1502,7 +1523,7 @@ mod imp {
         lparam: LPARAM,
     ) {
         let raw_dpi = (wparam.0 & 0xFFFF) as u32;
-        let dpi = if raw_dpi == 0 {
+        let window_dpi = if raw_dpi == 0 {
             effective_window_dpi(hwnd)
         } else {
             raw_dpi
@@ -1524,6 +1545,10 @@ mod imp {
                 );
             }
         }
+
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let ex_style = WINDOW_EX_STYLE(0);
+        let dpi = size_window_for_client_dpi(hwnd, style, ex_style, window_dpi);
 
         let controls = cell.borrow().controls;
         let new_font = create_ui_font(dpi, FW_NORMAL.0 as i32);
@@ -1727,18 +1752,39 @@ mod imp {
         hwnd: HWND,
         style: WINDOW_STYLE,
         ex_style: WINDOW_EX_STYLE,
-        dpi: u32,
-    ) {
+        window_dpi: u32,
+    ) -> u32 {
         let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: scale_dpi(CLIENT_WIDTH_96, window_dpi),
+            bottom: scale_dpi(CLIENT_HEIGHT_96, window_dpi),
+        };
+        // SAFETY: `rect` is a valid mutable `RECT` passed to `AdjustWindowRectExForDpi`.
+        let adjusted =
+            unsafe { AdjustWindowRectExForDpi(&mut rect, style, false, ex_style, window_dpi) };
+        let non_client_h = if adjusted.is_ok() {
+            (rect.bottom - rect.top) - scale_dpi(CLIENT_HEIGHT_96, window_dpi)
+        } else {
+            scale_dpi(40, window_dpi)
+        };
+        let work_h = nearest_work_area(hwnd).map_or(0, |r| r.height());
+        let dpi = fit_layout_dpi_to_work_area(window_dpi, work_h, CLIENT_HEIGHT_96, non_client_h);
+
+        let mut fit_rect = RECT {
             left: 0,
             top: 0,
             right: scale_dpi(CLIENT_WIDTH_96, dpi),
             bottom: scale_dpi(CLIENT_HEIGHT_96, dpi),
         };
-        // SAFETY: `rect` is a valid mutable `RECT` passed to `AdjustWindowRectExForDpi`.
-        let adjusted = unsafe { AdjustWindowRectExForDpi(&mut rect, style, false, ex_style, dpi) };
-        let (outer_w, outer_h) = if adjusted.is_ok() {
-            (rect.right - rect.left, rect.bottom - rect.top)
+        // SAFETY: `fit_rect` is a valid mutable `RECT` passed to `AdjustWindowRectExForDpi`.
+        let fit_adjusted =
+            unsafe { AdjustWindowRectExForDpi(&mut fit_rect, style, false, ex_style, dpi) };
+        let (outer_w, outer_h) = if fit_adjusted.is_ok() {
+            (
+                fit_rect.right - fit_rect.left,
+                fit_rect.bottom - fit_rect.top,
+            )
         } else {
             (
                 scale_dpi(CLIENT_WIDTH_96 + 16, dpi),
@@ -1757,6 +1803,29 @@ mod imp {
                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
+        dpi
+    }
+
+    fn nearest_work_area(hwnd: HWND) -> Option<Rect> {
+        // SAFETY: `hwnd` is a valid window handle and `MONITOR_DEFAULTTONEAREST` resolves the nearest active monitor.
+        let hmonitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        if hmonitor.0.is_null() {
+            return None;
+        }
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `hmonitor` is non-null from `MonitorFromWindow` and `mi` has `cbSize` initialized.
+        if !unsafe { GetMonitorInfoW(hmonitor, &mut mi) }.as_bool() {
+            return None;
+        }
+        Some(Rect::new(
+            mi.rcWork.left,
+            mi.rcWork.top,
+            mi.rcWork.right,
+            mi.rcWork.bottom,
+        ))
     }
 
     fn clamp_window_to_nearest_work_area(hwnd: HWND) {
@@ -1765,26 +1834,10 @@ mod imp {
         if unsafe { GetWindowRect(hwnd, &mut win_rc) }.is_err() {
             return;
         }
-        // SAFETY: `hwnd` is a valid window handle and `MONITOR_DEFAULTTONEAREST` resolves the nearest active monitor.
-        let hmonitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-        if hmonitor.0.is_null() {
+        let Some(work_area) = nearest_work_area(hwnd) else {
             return;
-        }
-        let mut mi = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
         };
-        // SAFETY: `hmonitor` is non-null from `MonitorFromWindow` and `mi` has `cbSize` initialized.
-        if !unsafe { GetMonitorInfoW(hmonitor, &mut mi) }.as_bool() {
-            return;
-        }
         let window_rect = Rect::new(win_rc.left, win_rc.top, win_rc.right, win_rc.bottom);
-        let work_area = Rect::new(
-            mi.rcWork.left,
-            mi.rcWork.top,
-            mi.rcWork.right,
-            mi.rcWork.bottom,
-        );
         let (clamped_x, clamped_y) = clamp_window_rect_to_work_area(window_rect, work_area);
         if clamped_x != win_rc.left || clamped_y != win_rc.top {
             // SAFETY: `hwnd` is a valid top-level window repositioned inside the nearest monitor work area.
@@ -1862,8 +1915,7 @@ mod imp {
 
             apply_dwm_chrome(hwnd, is_dark);
 
-            let dpi = effective_window_dpi(hwnd);
-            size_window_for_client_dpi(hwnd, style, ex_style, dpi);
+            let dpi = size_window_for_client_dpi(hwnd, style, ex_style, effective_window_dpi(hwnd));
 
             let controls = match create_children(hwnd, hinstance) {
                 Ok(c) => c,
@@ -2095,8 +2147,8 @@ mod tests {
     use super::{
         SettingsWindow, battery_mode_from_combo_index, clamp_window_rect_to_work_area,
         combo_index_for_battery_mode, combo_index_for_preset, combo_index_for_theme,
-        flake_size_to_slider, format_intensity_percent, format_percent_clamped,
-        format_wind_percent, frost_vignette_to_slider, intensity_to_slider,
+        fit_layout_dpi_to_work_area, flake_size_to_slider, format_intensity_percent,
+        format_percent_clamped, format_wind_percent, frost_vignette_to_slider, intensity_to_slider,
         is_dark_theme_reg_value, melt_speed_to_slider, preset_from_combo_index, scale_dpi,
         slider_to_flake_size, slider_to_frost_vignette, slider_to_intensity, slider_to_melt_speed,
         slider_to_snow_depth, slider_to_wind, snow_depth_to_slider, theme_from_combo_index,
@@ -2310,6 +2362,16 @@ mod tests {
         // Empty work area leaves coordinates untouched.
         let empty = Rect::new(100, 100, 100, 100);
         assert_eq!(clamp_window_rect_to_work_area(inside, empty), (200, 120));
+    }
+
+    #[test]
+    fn fit_layout_dpi_keeps_fitting_monitors_and_compacts_short_work_areas() {
+        // 1080p @ 200% DPI (192 DPI) with 472px logical client fits cleanly inside ~1032px work area.
+        assert_eq!(fit_layout_dpi_to_work_area(192, 1032, 472, 48), 192);
+        // 720p @ 150% DPI (144 DPI): 144 DPI would need 708 + 48 = 756 > 672 -> compacts below 144.
+        let fitted_720 = fit_layout_dpi_to_work_area(144, 672, 472, 48);
+        assert!((96..144).contains(&fitted_720));
+        assert!(scale_dpi(472, fitted_720) + 48 <= 672);
     }
 
     #[cfg(windows)]

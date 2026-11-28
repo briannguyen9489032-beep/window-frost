@@ -35,9 +35,9 @@ pub(crate) fn shared_sprites() -> &'static [SpriteMask; SPRITE_COUNT] {
 pub(crate) fn flake_tint_bgr(theme: WinterTheme, depth: DepthLayer, sprite: u8) -> (u8, u8, u8) {
     match theme {
         WinterTheme::ClassicFrost => match depth {
-            DepthLayer::Far => (255, 244, 232),
-            DepthLayer::Mid => (255, 250, 245),
-            DepthLayer::Near => (255, 254, 252),
+            DepthLayer::Far => (255, 238, 222),
+            DepthLayer::Mid => (255, 246, 236),
+            DepthLayer::Near => (255, 252, 248),
         },
         WinterTheme::ArcticAurora => match depth {
             DepthLayer::Far => (240, 250, 206),

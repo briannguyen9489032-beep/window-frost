@@ -8,9 +8,7 @@ mod sprites;
 pub mod toy;
 
 use sprites::{SPRITE_COUNT, SPRITE_SIZE, SpriteMask, build_sprites, flake_tint_bgr};
-use wf_core::{
-    BgraTarget, DepthLayer, DirtyRegionState, Flake, Frame, Rasterizer, Rect, WinterTheme,
-};
+use wf_core::{BgraTarget, DirtyRegionState, Flake, Frame, Rasterizer, Rect, WinterTheme};
 
 /// Tracks the previous rendered bounding box in target pixel coordinates so redundant
 /// full-frame buffer clears can be skipped on sparse updates.
@@ -65,7 +63,7 @@ impl SoftwareRasterizer {
         let sprite = &self.sprites[(flake.sprite as usize) % SPRITE_COUNT];
         let inv_diam = 1.0 / (2.0 * r);
         let (tint_b, tint_g, tint_r) = flake_tint_bgr(theme, flake.depth, flake.sprite);
-        let has_shadow = r >= 2.0 && matches!(flake.depth, DepthLayer::Mid | DepthLayer::Near);
+        let has_shadow = r >= 1.2;
         let rot = if flake.rotation_rad.is_finite() && flake.rotation_rad.abs() > 1e-4 {
             let (s, c) = flake.rotation_rad.sin_cos();
             Some((s, c))
@@ -106,15 +104,15 @@ impl SoftwareRasterizer {
                 }
 
                 if has_shadow && lx + 1 < target_w && ly + 1 < target_h {
-                    let shadow_a = ((u16::from(src_a) * 52 + 127) / 255) as u8;
+                    let shadow_a = ((u16::from(src_a) * 72 + 127) / 255) as u8;
                     if shadow_a > 0 {
                         let shadow_offset =
                             (ly as usize + 1) * target.stride + (lx as usize + 1) * 4;
                         blend_premul_bgra(
                             &mut target.bytes[shadow_offset..shadow_offset + 4],
-                            184,
-                            152,
-                            128,
+                            168,
+                            134,
+                            108,
                             shadow_a,
                         );
                     }
@@ -1966,43 +1964,32 @@ mod tests {
     }
 
     #[test]
-    fn mid_and_near_flakes_render_subtle_cool_micro_shadow_while_preserving_premul() {
+    fn visible_flakes_render_subtle_cool_micro_shadow_while_preserving_premul() {
         use wf_core::DepthLayer;
 
         let mut raster = SoftwareRasterizer::new();
         let screen = Rect::new(0, 0, 32, 32);
         let stride = 32 * 4;
-        let mut near_bytes = vec![0u8; 32 * stride];
         let mut far_bytes = vec![0u8; 32 * stride];
+        let mut micro_bytes = vec![0u8; 32 * stride];
 
         // Use sprite 0 (soft orb) at integer center (16, 16) with radius 2.5 -> bounds [13.5, 18.5).
-        // Shadow shifts (+1, +1) into row/col 19 where the orb itself has zero mask alpha.
-        let near_flake = Flake {
+        // Shadow shifts (+1, +1) into row/col 18/19 outside orb span; sub-1.2 radius omits shadow.
+        let far_flake = Flake {
             x: 16.0,
             y: 16.0,
             radius: 2.5,
             sprite: 0,
             alpha: 255,
-            depth: DepthLayer::Near,
+            depth: DepthLayer::Far,
             rotation_rad: 0.0,
             flutter_phase_rad: 0.0,
         };
-        let far_flake = Flake {
-            depth: DepthLayer::Far,
-            ..near_flake
+        let sub_threshold_flake = Flake {
+            radius: 0.9,
+            ..far_flake
         };
 
-        raster.draw(
-            Frame {
-                flakes: &[near_flake],
-                ..Frame::empty()
-            },
-            BgraTarget {
-                screen,
-                stride,
-                bytes: &mut near_bytes,
-            },
-        );
         raster.draw(
             Frame {
                 flakes: &[far_flake],
@@ -2014,15 +2001,26 @@ mod tests {
                 bytes: &mut far_bytes,
             },
         );
+        raster.draw(
+            Frame {
+                flakes: &[sub_threshold_flake],
+                ..Frame::empty()
+            },
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut micro_bytes,
+            },
+        );
 
-        assert_premul_invariant(&near_bytes);
         assert_premul_invariant(&far_bytes);
+        assert_premul_invariant(&micro_bytes);
 
         // Pixel (17, 18) is outside the [13.5, 18.5) orb vertical span, touched only by (+1,+1) shadow from (16, 17).
         let shadow_off = 18 * stride + 17 * 4;
         let far_px = &far_bytes[shadow_off..shadow_off + 4];
-        let near_px = &near_bytes[shadow_off..shadow_off + 4];
-        assert_eq!(far_px[3], 0);
-        assert!(near_px[3] > 0 && near_px[0] >= near_px[2]);
+        let micro_px = &micro_bytes[shadow_off..shadow_off + 4];
+        assert!(far_px[3] > 0 && far_px[0] >= far_px[2]);
+        assert_eq!(micro_px[3], 0);
     }
 }

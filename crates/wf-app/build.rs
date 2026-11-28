@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=window-frost.manifest");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
