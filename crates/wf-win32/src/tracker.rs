@@ -66,7 +66,7 @@ pub(crate) fn is_true_fullscreen_candidate(
     if is_zoomed || is_zero_alpha_layered {
         return false;
     }
-    if (style & WS_CAPTION_BITS) == WS_CAPTION_BITS && (style & WS_THICKFRAME_BIT) != 0 {
+    if (style & WS_CAPTION_BITS) == WS_CAPTION_BITS || (style & WS_THICKFRAME_BIT) != 0 {
         return false;
     }
     if (ex_style & WS_EX_LAYERED_BIT) != 0 && (ex_style & WS_EX_TRANSPARENT_BIT) != 0 {

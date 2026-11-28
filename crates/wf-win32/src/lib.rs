@@ -162,13 +162,31 @@ mod tests {
             &monitors
         ));
 
-        // Standard framed desktop window (WS_CAPTION | WS_THICKFRAME) must NOT suppress.
+        // Standard framed desktop window (WS_CAPTION | WS_THICKFRAME) and single framing flags must NOT suppress.
         assert!(!crate::tracker::is_true_fullscreen_candidate(
             0x00C4_0000,
             0,
             false,
             false,
             "MyAppWindow",
+            primary,
+            &monitors
+        ));
+        assert!(!crate::tracker::is_true_fullscreen_candidate(
+            0x00C0_0000, // WS_CAPTION only
+            0,
+            false,
+            false,
+            "CaptionOnlyWindow",
+            primary,
+            &monitors
+        ));
+        assert!(!crate::tracker::is_true_fullscreen_candidate(
+            0x0004_0000, // WS_THICKFRAME only
+            0,
+            false,
+            false,
+            "ThickFrameOnlyWindow",
             primary,
             &monitors
         ));

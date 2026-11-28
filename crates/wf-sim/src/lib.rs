@@ -1548,20 +1548,21 @@ mod tests {
             sim.step(1.0 / 60.0);
         }
 
-        // Adversarial fragmented 100-window scene: 50 vertical occluders slicing 50 wide rear windows.
+        // Adversarial fragmented 100-window scene: 50 vertical occluders slicing 50 non-overlapping rear rows.
         let mut fragmented = Simulation::new(99);
         let mut surfaces = Vec::with_capacity(100);
         for i in 0..50i32 {
             surfaces.push(WindowSurface {
                 id: WindowId((i + 1) as u64),
-                rect: Rect::new(100 + i * 30, 50, 115 + i * 30, 900),
+                rect: Rect::new(100 + i * 30, 50, 115 + i * 30, 950),
                 can_settle: false,
             });
         }
         for i in 0..50i32 {
+            let top = 100 + i * 16;
             surfaces.push(WindowSurface {
                 id: WindowId((i + 51) as u64),
-                rect: Rect::new(80, 100 + i * 14, 1700, 950),
+                rect: Rect::new(80, top, 1700, top + 12),
                 can_settle: true,
             });
         }
@@ -1570,7 +1571,10 @@ mod tests {
             surfaces,
         });
         let ledges = fragmented.exposed_ledges();
+        assert_eq!(ledges.len(), 2550);
         assert!(ledges.len() <= 100 * 101 / 2);
+        let distinct_owners: HashSet<WindowId> = ledges.iter().map(|l| l.owner).collect();
+        assert_eq!(distinct_owners.len(), 50);
         // No two ledges for the same owner overlap horizontally.
         for (i, a) in ledges.iter().enumerate() {
             for b in &ledges[(i + 1)..] {

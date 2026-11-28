@@ -613,5 +613,69 @@ mod tests {
             let cy = flake.y.floor() as usize;
             assert!(bytes[cy * stride + cx * 4 + 3] > 0);
         }
+
+        // Subpixel sensitivity through SoftwareRasterizer::draw() itself:
+        // At 1:1 sprite scale (radius = 16.0), nearest-neighbor is invariant to a +0.25 px shift,
+        // whereas bilinear interpolation shifts the alpha x-centroid smoothly.
+        let sub_screen = Rect::new(0, 0, 64, 64);
+        let sub_stride = 64 * 4;
+        let mut buf_a = vec![0u8; 64 * sub_stride];
+        let mut buf_b = vec![0u8; 64 * sub_stride];
+        raster.draw(
+            Frame {
+                flakes: &[Flake {
+                    x: 32.0,
+                    y: 32.0,
+                    radius: 16.0,
+                    sprite: 1,
+                    alpha: 255,
+                }],
+                drifts: &[],
+            },
+            BgraTarget {
+                screen: sub_screen,
+                stride: sub_stride,
+                bytes: &mut buf_a,
+            },
+        );
+        raster.draw(
+            Frame {
+                flakes: &[Flake {
+                    x: 32.25,
+                    y: 32.0,
+                    radius: 16.0,
+                    sprite: 1,
+                    alpha: 255,
+                }],
+                drifts: &[],
+            },
+            BgraTarget {
+                screen: sub_screen,
+                stride: sub_stride,
+                bytes: &mut buf_b,
+            },
+        );
+        assert_premul_invariant(&buf_a);
+        assert_premul_invariant(&buf_b);
+        assert_ne!(buf_a, buf_b);
+
+        let alpha_x_centroid = |buf: &[u8]| -> f64 {
+            let mut sum_w = 0.0f64;
+            let mut sum_xw = 0.0f64;
+            for y in 0..64 {
+                for x in 0..64 {
+                    let a = f64::from(buf[y * sub_stride + x * 4 + 3]);
+                    sum_w += a;
+                    sum_xw += (x as f64 + 0.5) * a;
+                }
+            }
+            sum_xw / sum_w
+        };
+        let ca = alpha_x_centroid(&buf_a);
+        let cb = alpha_x_centroid(&buf_b);
+        assert!(
+            cb > ca + 0.1 && cb < ca + 0.4,
+            "expected +0.25px centroid shift via draw(), got ca={ca}, cb={cb}"
+        );
     }
 }
