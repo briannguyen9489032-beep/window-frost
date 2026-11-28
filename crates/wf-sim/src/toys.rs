@@ -27,6 +27,8 @@ const PLOW_OFFSCREEN_MARGIN: f32 = 32.0;
 const PLOW_SPEED_PX_PER_SEC: f32 = 72.0;
 const PLOW_TREAD_RAD_PER_PX: f32 = 0.28;
 const PLOW_BEACON_RAD_PER_SEC: f32 = 5.2;
+const PLOW_SNOWMAN_BUFFER_PX: f32 = 30.0;
+const PLOW_SNOWMAN_Y_TOLERANCE_PX: f32 = 2.0;
 
 const SNOWMAN_EDGE_MARGIN: f32 = 20.0;
 const SNOWMAN_ROLLING_SECS: f32 = 1.2;
@@ -447,6 +449,7 @@ impl ToysEngine {
             .cleared_cursor_x
             .clamp(updated_span.x0, updated_span.x1);
 
+        let prev_x = plow.x;
         let step_px = PLOW_SPEED_PX_PER_SEC * dt;
         plow.tread_phase = (plow.tread_phase + step_px * PLOW_TREAD_RAD_PER_PX).rem_euclid(TAU);
         plow.beacon_phase = (plow.beacon_phase + dt * PLOW_BEACON_RAD_PER_SEC).rem_euclid(TAU);
@@ -454,6 +457,41 @@ impl ToysEngine {
         match plow.facing {
             Facing::Right => plow.x += step_px,
             Facing::Left => plow.x -= step_px,
+        }
+
+        if let Some(snowman) = self.snowman.as_ref().filter(|m| {
+            m.visible_tiers > 0
+                && (updated_span.baseline_y as f32 - m.baseline_y).abs()
+                    <= PLOW_SNOWMAN_Y_TOLERANCE_PX
+        }) {
+            let buffer = PLOW_SNOWMAN_BUFFER_PX * self.ui_scale;
+            match plow.facing {
+                Facing::Right if prev_x <= snowman.x && plow.x >= snowman.x - buffer => {
+                    plow.x = snowman.x - buffer;
+                    plow.facing = Facing::Left;
+                    if plow.pose == SnowplowPose::Entering {
+                        plow.pose = SnowplowPose::Exiting;
+                    } else if plow.pose == SnowplowPose::Plowing {
+                        plow.cleared_cursor_x = plow
+                            .cleared_cursor_x
+                            .min(plow.x.floor() as i32)
+                            .clamp(updated_span.x0, updated_span.x1);
+                    }
+                }
+                Facing::Left if prev_x >= snowman.x && plow.x <= snowman.x + buffer => {
+                    plow.x = snowman.x + buffer;
+                    plow.facing = Facing::Right;
+                    if plow.pose == SnowplowPose::Entering {
+                        plow.pose = SnowplowPose::Exiting;
+                    } else if plow.pose == SnowplowPose::Plowing {
+                        plow.cleared_cursor_x = plow
+                            .cleared_cursor_x
+                            .max(plow.x.ceil() as i32)
+                            .clamp(updated_span.x0, updated_span.x1);
+                    }
+                }
+                _ => {}
+            }
         }
 
         if plow.pose == SnowplowPose::Entering {
@@ -871,10 +909,18 @@ mod tests {
         );
         assert!(phases_advanced);
         assert!(saw_clear_span);
-        assert_eq!(cells.iter().map(|&h| u32::from(h)).sum::<u32>(), 0);
+        let remaining_mass: u32 = cells.iter().map(|&h| u32::from(h)).sum();
+        assert!(remaining_mass < initial_mass);
+        engine.fill_frame(&mut plows, &mut snowmen);
+        if let Some(m) = snowmen.first() {
+            // Snowplow stopped outside the snowman buffer and left the snowman's side intact.
+            let m_idx = (m.x.round() as i32 - s.x0).clamp(0, s.width() - 1) as usize;
+            assert!(cells[m_idx] > 0);
+        } else {
+            assert_eq!(remaining_mass, 0);
+        }
         assert!(!spray.is_empty());
         assert!(spray.iter().all(|p| p.vy < 0.0 && p.ttl > 0.0));
-        engine.fill_frame(&mut plows, &mut snowmen);
         assert!(plows.is_empty(), "plow must retire cleanly after exiting");
     }
 
@@ -886,7 +932,10 @@ mod tests {
             let mut engine = ToysEngine::new();
             let mut rng = SplitMix64::new(77);
             let mut cells = vec![height; s.width() as usize];
+            let initial_mass: u32 = cells.iter().map(|&h| u32::from(h)).sum();
             let mut spray = Vec::new();
+            let mut plows = Vec::new();
+            let mut snowmen = Vec::new();
             engine.trigger_snowplow_for_test(s, Facing::Left);
             for _ in 0..250 {
                 engine.step_toys(
@@ -898,7 +947,17 @@ mod tests {
                     &mut spray,
                 );
             }
-            assert_eq!(cells.iter().map(|&h| u32::from(h)).sum::<u32>(), 0);
+            let remaining: u32 = cells.iter().map(|&h| u32::from(h)).sum();
+            assert!(remaining < initial_mass);
+            engine.fill_frame(&mut plows, &mut snowmen);
+            if let Some(m) = snowmen.first() {
+                let m_idx = (m.x.round() as i32 - s.x0).clamp(0, s.width() - 1) as usize;
+                assert!(cells[m_idx] > 0);
+                // Approach side from the right edge was cleared leftward up to the buffer.
+                assert_eq!(cells[cells.len() - 1], 0);
+            } else {
+                assert_eq!(remaining, 0);
+            }
             spray.len()
         };
 
@@ -1184,5 +1243,95 @@ mod tests {
         engine.step_toys(0.05, &[s], &[500], |_, _, _| 0, &mut rng, &mut spray);
         engine.fill_frame(&mut plows, &mut snowmen);
         assert!(plows.is_empty());
+    }
+
+    #[test]
+    fn snowplow_reverses_before_overlapping_snowman_on_same_taskbar_and_scales_buffer() {
+        for (facing, ui_scale) in [
+            (Facing::Right, 1.0f32),
+            (Facing::Left, 1.0f32),
+            (Facing::Right, 1.5f32),
+        ] {
+            let mut engine = ToysEngine::new();
+            engine.set_ui_scale(ui_scale);
+            let mut rng = SplitMix64::new(31415);
+            let s = span(60, 0, 600, 1040);
+            let mut cells = vec![3u8; s.width() as usize];
+            let mut spray = Vec::new();
+            let mut plows = Vec::new();
+            let mut snowmen = Vec::new();
+
+            // Spawn snowman first and let it settle on the taskbar.
+            engine.step_toys(0.05, &[s], &[0], |_, _, _| 0, &mut rng, &mut spray);
+            engine.fill_frame(&mut plows, &mut snowmen);
+            assert_eq!(snowmen.len(), 1);
+            let snowman_x = snowmen[0].x;
+            let expected_buffer = PLOW_SNOWMAN_BUFFER_PX * ui_scale;
+
+            engine.trigger_snowplow_for_test(s, facing);
+            let mut reversed = false;
+            let mut retired = false;
+
+            for _ in 0..300 {
+                engine.step_toys(
+                    0.05,
+                    &[s],
+                    &[0],
+                    |_, cx0, cx1| clear_cell_slice(s.x0, &mut cells, cx0, cx1),
+                    &mut rng,
+                    &mut spray,
+                );
+                engine.fill_frame(&mut plows, &mut snowmen);
+                if let Some(p) = plows.first() {
+                    if let Some(m) = snowmen.first() {
+                        assert!(
+                            (p.x - m.x).abs() >= expected_buffer - 1e-3,
+                            "snowplow overlapped snowman buffer: plow_x={}, snowman_x={}, buffer={expected_buffer}",
+                            p.x,
+                            m.x
+                        );
+                    }
+                    if p.facing != facing {
+                        reversed = true;
+                    }
+                } else if reversed {
+                    retired = true;
+                    break;
+                }
+            }
+
+            assert!(reversed, "expected snowplow facing {facing:?} to reverse");
+            assert!(retired, "expected reversed snowplow to exit cleanly");
+            let snowman_col = (snowman_x.round() as i32 - s.x0).clamp(0, s.width() - 1) as usize;
+            assert!(
+                cells[snowman_col] > 0,
+                "snow under snowman must remain untouched"
+            );
+        }
+
+        // A snowman on a different taskbar y (>2px away) does not trigger reversal.
+        let mut engine = ToysEngine::new();
+        let mut rng = SplitMix64::new(9876);
+        let top_span = span(61, 0, 400, 40);
+        let bottom_span = span(62, 0, 400, 1040);
+        let mut spray = Vec::new();
+        let mut plows = Vec::new();
+        let mut snowmen = Vec::new();
+        engine.trigger_snowman_now(top_span, &mut rng);
+        engine.trigger_snowplow_for_test(bottom_span, Facing::Right);
+        for _ in 0..200 {
+            engine.step_toys(
+                0.05,
+                &[bottom_span, top_span],
+                &[0, 0],
+                |_, _, _| 0,
+                &mut rng,
+                &mut spray,
+            );
+            engine.fill_frame(&mut plows, &mut snowmen);
+            if let Some(p) = plows.first() {
+                assert_eq!(p.facing, Facing::Right);
+            }
+        }
     }
 }

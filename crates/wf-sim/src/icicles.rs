@@ -256,16 +256,32 @@ struct ActiveShard {
 }
 
 /// Manages crystalline icicles along stationary exposed window bottom edges and
-/// snaps affected icicles into falling shards on window motion, occlusion, or close.
-#[derive(Debug, Clone, Default)]
+/// snaps affected icicles into falling shard particles on window motion, occlusion, or close.
+#[derive(Debug, Clone)]
 pub struct IcicleEngine {
     paused: bool,
     enabled: bool,
+    melt_speed: f32,
     hosts: HashMap<WindowId, HostWindowState>,
     exposed_edges: Vec<ExposedBottomEdge>,
     slots: Vec<IcicleSlot>,
     shards: Vec<ActiveShard>,
     spawn_accum: f32,
+}
+
+impl Default for IcicleEngine {
+    fn default() -> Self {
+        Self {
+            paused: false,
+            enabled: false,
+            melt_speed: wf_core::config::DEFAULT_MELT_SPEED,
+            hosts: HashMap::new(),
+            exposed_edges: Vec::new(),
+            slots: Vec::new(),
+            shards: Vec::new(),
+            spawn_accum: 0.0,
+        }
+    }
 }
 
 impl IcicleEngine {
@@ -281,6 +297,18 @@ impl IcicleEngine {
         self.slots.clear();
         self.shards.clear();
         self.spawn_accum = 0.0;
+    }
+
+    /// Updates the enabled flag without requiring a full scene re-apply.
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+
+    /// Updates the melt speed multiplier (`0.0..=2.0`, ignoring non-finite values).
+    pub fn set_melt_speed(&mut self, melt_speed: f32) {
+        if melt_speed.is_finite() {
+            self.melt_speed = melt_speed.clamp(0.0, 2.0);
+        }
     }
 
     /// Updates the pause flag without requiring a full scene re-apply.
@@ -353,6 +381,18 @@ impl IcicleEngine {
     /// snap their affected icicles into falling [`FallingShard`] particles when `!paused`.
     pub fn apply_scene(&mut self, scene: &Scene, enabled: bool, paused: bool) {
         self.enabled = enabled;
+        self.apply_scene_with_gentle_drags(scene, paused, &[]);
+    }
+
+    /// Reconciles icicle hosts and attached slots against a new desktop `scene`,
+    /// preserving and translating icicles on windows in `gentle_dragged` when their
+    /// dimensions are unchanged and displacement is within `28` pixels per axis.
+    pub fn apply_scene_with_gentle_drags(
+        &mut self,
+        scene: &Scene,
+        paused: bool,
+        gentle_dragged: &[WindowId],
+    ) {
         self.paused = paused;
         self.exposed_edges = compute_exposed_bottom_edges(scene, DEFAULT_MAX_ICICLE_LENGTH);
 
@@ -385,25 +425,51 @@ impl IcicleEngine {
         for (id, new_rect) in ordered_windows {
             if let Some(host) = self.hosts.get_mut(&id) {
                 if new_rect != host.rect {
-                    let dx = (i64::from(new_rect.left) - i64::from(host.anchor_left)).abs();
-                    let dy_top = (i64::from(new_rect.top) - i64::from(host.anchor_top)).abs();
-                    let dy_bottom =
-                        (i64::from(new_rect.bottom) - i64::from(host.anchor_bottom)).abs();
+                    let step_dx = i64::from(new_rect.left) - i64::from(host.rect.left);
+                    let step_dy = i64::from(new_rect.top) - i64::from(host.rect.top);
+                    let same_size = new_rect.width() == host.rect.width()
+                        && new_rect.height() == host.rect.height();
 
-                    if dx > 1 || dy_top > 1 || dy_bottom > 1 {
+                    if gentle_dragged.contains(&id)
+                        && same_size
+                        && step_dx.abs() <= 28
+                        && step_dy.abs() <= 28
+                    {
                         host.rect = new_rect;
                         host.anchor_left = new_rect.left;
                         host.anchor_top = new_rect.top;
                         host.anchor_bottom = new_rect.bottom;
-                        host.moving = true;
-                        host.settle_cooldown = MOVE_SETTLE_COOLDOWN_SECS;
-                        self.snap_slots_where(|slot| slot.owner == id, paused);
-                    } else {
-                        let shift_x = (new_rect.left - host.rect.left) as f32;
-                        host.rect = new_rect;
                         host.moving = false;
                         host.settle_cooldown = 0.0;
-                        self.reconcile_jitter_and_width(id, shift_x, new_rect, paused);
+                        let fdx = step_dx as f32;
+                        let idy = step_dy as i32;
+                        for slot in &mut self.slots {
+                            if slot.owner == id {
+                                slot.x += fdx;
+                                slot.root_y += idy;
+                            }
+                        }
+                    } else {
+                        let dx = (i64::from(new_rect.left) - i64::from(host.anchor_left)).abs();
+                        let dy_top = (i64::from(new_rect.top) - i64::from(host.anchor_top)).abs();
+                        let dy_bottom =
+                            (i64::from(new_rect.bottom) - i64::from(host.anchor_bottom)).abs();
+
+                        if dx > 1 || dy_top > 1 || dy_bottom > 1 {
+                            host.rect = new_rect;
+                            host.anchor_left = new_rect.left;
+                            host.anchor_top = new_rect.top;
+                            host.anchor_bottom = new_rect.bottom;
+                            host.moving = true;
+                            host.settle_cooldown = MOVE_SETTLE_COOLDOWN_SECS;
+                            self.snap_slots_where(|slot| slot.owner == id, paused);
+                        } else {
+                            let shift_x = (new_rect.left - host.rect.left) as f32;
+                            host.rect = new_rect;
+                            host.moving = false;
+                            host.settle_cooldown = 0.0;
+                            self.reconcile_jitter_and_width(id, shift_x, new_rect, paused);
+                        }
                     }
                 } else {
                     if host.moving || !self.slots.iter().any(|slot| slot.owner == id) {
@@ -505,9 +571,24 @@ impl IcicleEngine {
                         (slot.glint_phase_rad + dt * 0.6).rem_euclid(std::f32::consts::TAU);
                 }
             }
+            if self.melt_speed > 0.6 {
+                let taper = (self.melt_speed - 0.6) * 2.4 * dt;
+                self.slots.retain_mut(|slot| {
+                    slot.length -= taper;
+                    if slot.length <= 0.5 {
+                        return false;
+                    }
+                    if slot.length < 6.0 {
+                        let frac = (slot.length / 6.0).clamp(0.0, 1.0);
+                        slot.alpha = (220.0 * frac).round() as u8;
+                    }
+                    true
+                });
+            }
         } else {
+            let melt_scale = (0.5 + self.melt_speed).clamp(0.5, 2.5);
             self.slots.retain_mut(|slot| {
-                slot.length -= MELT_RATE_PX_PER_SEC * dt;
+                slot.length -= MELT_RATE_PX_PER_SEC * melt_scale * dt;
                 if slot.length <= 0.5 {
                     return false;
                 }
@@ -1164,6 +1245,101 @@ mod tests {
         assert!(
             (1..=2).contains(&narrow_count),
             "expected 1..=2 icicles on 36px narrow span, got {narrow_count}"
+        );
+    }
+
+    #[test]
+    fn gentle_drag_translates_icicles_without_snapping_and_melt_speed_scales_melting() {
+        let base_rect = Rect::new(150, 120, 650, 360);
+        let win_id = WindowId(41);
+        let scene = make_scene(vec![WindowSurface::app(win_id, base_rect, true)]);
+
+        let mut engine = IcicleEngine::new();
+        let mut rng = SplitMix64::new(5150);
+        engine.apply_scene(&scene, true, false);
+        for _ in 0..120 {
+            engine.step(1.0 / 30.0, &scene.monitors, true, true, &mut rng);
+        }
+
+        let mut before_icicles = Vec::new();
+        let mut shards = Vec::new();
+        engine.fill_frame(&mut before_icicles, &mut shards);
+        let count_before = before_icicles.len();
+        assert!(count_before >= 2);
+        before_icicles.sort_by(|a, b| a.x.total_cmp(&b.x));
+
+        // Gentle drag translates all icicle slots cleanly with zero shards.
+        let dragged_rect = Rect::new(162, 128, 662, 368);
+        let dragged_scene = make_scene(vec![WindowSurface::app(win_id, dragged_rect, true)]);
+        engine.apply_scene_with_gentle_drags(&dragged_scene, false, &[win_id]);
+        assert_eq!(engine.icicle_count(), count_before);
+        assert_eq!(engine.shard_count(), 0);
+
+        let mut after_icicles = Vec::new();
+        engine.fill_frame(&mut after_icicles, &mut shards);
+        after_icicles.sort_by(|a, b| a.x.total_cmp(&b.x));
+        for (before, after) in before_icicles.iter().zip(after_icicles.iter()) {
+            assert!((after.x - (before.x + 12.0)).abs() < 1e-4);
+            assert_eq!(after.root_y, before.root_y + 8);
+        }
+
+        // Resizing while listed in gentle_dragged still snaps icicles into shards.
+        let mut resize_engine = engine.clone();
+        let resized_scene = make_scene(vec![WindowSurface::app(
+            win_id,
+            Rect::new(164, 130, 684, 370),
+            true,
+        )]);
+        resize_engine.apply_scene_with_gentle_drags(&resized_scene, false, &[win_id]);
+        assert_eq!(resize_engine.icicle_count(), 0);
+        assert_eq!(resize_engine.shard_count(), count_before);
+
+        // High melt_speed accelerates disabled melting and tapers enabled icicles when snow stops.
+        let mut slow_disabled = engine.clone();
+        let mut fast_disabled = engine.clone();
+        slow_disabled.set_melt_speed(0.0);
+        fast_disabled.set_melt_speed(2.0);
+        let mut rng_a = SplitMix64::new(11);
+        let mut rng_b = SplitMix64::new(11);
+        for _ in 0..18 {
+            slow_disabled.step(
+                1.0 / 30.0,
+                &dragged_scene.monitors,
+                false,
+                false,
+                &mut rng_a,
+            );
+            fast_disabled.step(
+                1.0 / 30.0,
+                &dragged_scene.monitors,
+                false,
+                false,
+                &mut rng_b,
+            );
+        }
+        let mut slow_out = Vec::new();
+        let mut fast_out = Vec::new();
+        slow_disabled.fill_frame(&mut slow_out, &mut shards);
+        fast_disabled.fill_frame(&mut fast_out, &mut shards);
+        let slow_len: f32 = slow_out.iter().map(|i| i.length).sum();
+        let fast_len: f32 = fast_out.iter().map(|i| i.length).sum();
+        assert!(
+            fast_len < slow_len,
+            "expected melt_speed=2.0 to melt faster than 0.0: fast={fast_len}, slow={slow_len}"
+        );
+
+        let mut taper_engine = engine;
+        taper_engine.set_melt_speed(1.8);
+        let len_before_taper: f32 = after_icicles.iter().map(|i| i.length).sum();
+        for _ in 0..90 {
+            taper_engine.step(1.0 / 30.0, &dragged_scene.monitors, false, true, &mut rng);
+        }
+        let mut tapered = Vec::new();
+        taper_engine.fill_frame(&mut tapered, &mut shards);
+        let len_after_taper: f32 = tapered.iter().map(|i| i.length).sum();
+        assert!(
+            len_after_taper < len_before_taper * 0.6,
+            "expected enabled melt_speed=1.8 to taper icicles: before={len_before_taper}, after={len_after_taper}"
         );
     }
 }
