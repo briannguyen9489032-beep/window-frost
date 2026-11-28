@@ -77,7 +77,7 @@ pub fn slider_to_snow_depth(pos: i32) -> f32 {
 
 /// Maps melt speed multiplier in `[0.0, 2.0]` to trackbar range `0..=200`.
 ///
-/// Non-finite inputs fall back to the default `35`.
+/// Non-finite inputs fall back to the default melt speed (`DEFAULT_MELT_SPEED`).
 pub fn melt_speed_to_slider(val: f32) -> i32 {
     scale_to_slider(val, 0, 200, (DEFAULT_MELT_SPEED * 100.0).round() as i32)
 }
@@ -2078,11 +2078,12 @@ mod tests {
             assert_eq!(snow_depth_to_slider(v), pos);
         }
 
-        // Melt speed: 0..=200 -> 0.00..=2.00, default 35
-        assert_eq!(melt_speed_to_slider(0.35), 35);
+        // Melt speed: 0..=200 -> 0.00..=2.00, default matches DEFAULT_MELT_SPEED
+        let default_melt_pos = (wf_core::config::DEFAULT_MELT_SPEED * 100.0).round() as i32;
+        assert_eq!(melt_speed_to_slider(0.12), 12);
         assert_eq!(melt_speed_to_slider(-1.0), 0);
         assert_eq!(melt_speed_to_slider(5.0), 200);
-        assert_eq!(melt_speed_to_slider(f32::NEG_INFINITY), 35);
+        assert_eq!(melt_speed_to_slider(f32::NEG_INFINITY), default_melt_pos);
         for pos in 0..=200 {
             let v = slider_to_melt_speed(pos);
             assert!((0.0..=2.0).contains(&v));
