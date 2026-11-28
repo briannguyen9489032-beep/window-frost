@@ -176,6 +176,7 @@ pub struct Frame<'a> {
     pub flakes: &'a [Flake],
     pub drifts: &'a [DriftSegment],
     pub drift_contour: &'a [u8],
+    pub drift_overhangs: &'a [u8],
     pub clumps: &'a [CascadeClump],
     pub icicles: &'a [Icicle],
     pub shards: &'a [FallingShard],
@@ -193,6 +194,7 @@ impl<'a> Frame<'a> {
             flakes: &[],
             drifts: &[],
             drift_contour: &[],
+            drift_overhangs: &[],
             clumps: &[],
             icicles: &[],
             shards: &[],
@@ -210,6 +212,14 @@ impl<'a> Frame<'a> {
         let len = usize::try_from(segment.contour_len).ok()?;
         let end = start.checked_add(len)?;
         self.drift_contour.get(start..end)
+    }
+
+    /// Returns the clamped bezel overhang drop (in pixels) for drift `index`, falling back to `default_drop`.
+    pub fn drift_overhang(&self, index: usize, default_drop: u8) -> u8 {
+        self.drift_overhangs
+            .get(index)
+            .copied()
+            .unwrap_or(default_drop)
     }
 }
 

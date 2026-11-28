@@ -130,7 +130,7 @@ pub fn draw_icicle_with_theme(icicle: &Icicle, theme: WinterTheme, target: &mut 
 
     let glint_wave = 0.5 + 0.5 * f64::from(icicle.glint_phase_rad).sin();
     let glint_pulse = glint_wave.powf(2.4);
-    let ring_phase = ((icicle.owner.0 ^ u64::from(icicle.x.to_bits())) & 0xFF) as f64
+    let ring_phase = ((icicle.owner.0 ^ u64::from(icicle.root_width.to_bits())) & 0xFF) as f64
         * (std::f64::consts::TAU / 256.0);
     let tip_y = local_bottom - (1.0_f64).min(len * 0.25);
     let tip_radius = 1.45_f64;

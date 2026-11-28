@@ -342,6 +342,11 @@ fn sync_display_scales(sim: &mut Simulation, monitors: &[Rect]) {
     sim.set_monitor_scales(collect_monitor_scales(monitors));
 }
 
+fn mark_tray_display_changed(display: &mut DisplaySyncState, requested: &mut bool) {
+    display.pending_display_dirty = true;
+    *requested = true;
+}
+
 #[derive(Debug, Clone, Default)]
 struct DisplaySyncState {
     last_monitors: Vec<Rect>,
@@ -836,7 +841,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     TrayCommand::DisplayChanged => {
-                        display_change_requested = true;
+                        mark_tray_display_changed(&mut display_sync, &mut display_change_requested);
                     }
                 }
             }
@@ -2334,6 +2339,43 @@ mod tests {
         )
         .expect("handle_display_change should succeed");
         assert!((sim.display_scale() - expected_scale).abs() <= f32::EPSILON);
+        assert!(!display.pending_display_dirty);
+    }
+
+    #[test]
+    fn tray_display_changed_forces_dpi_refresh_even_when_monitor_rects_match() {
+        let m_1080p = Rect::new(0, 0, 1920, 1080);
+        let expected_scale = effective_display_scale();
+        let mut sim = Simulation::new(3);
+        sim.set_display_scale(0.8);
+        let mut tracker = ScriptedSceneSource {
+            responses: VecDeque::from([Ok(Scene {
+                monitors: vec![m_1080p],
+                surfaces: vec![],
+                cursor: None,
+            })]),
+        };
+        let mut surface = MockSurface::new();
+        let mut display = DisplaySyncState {
+            last_monitors: vec![m_1080p],
+            pending_display_dirty: false,
+            consecutive_errors: 0,
+        };
+        let mut display_change_requested = false;
+        mark_tray_display_changed(&mut display, &mut display_change_requested);
+        assert!(display_change_requested);
+        assert!(display.pending_display_dirty);
+
+        apply_display_event(
+            &mut tracker,
+            &mut sim,
+            &mut surface,
+            &mut display,
+            RunMode::Running,
+        )
+        .expect("apply_display_event should succeed");
+        assert!((sim.display_scale() - expected_scale).abs() <= f32::EPSILON);
+        assert!(surface.invalidations > 0);
         assert!(!display.pending_display_dirty);
     }
 }

@@ -172,10 +172,16 @@ impl SoftwareRasterizer {
         for shard in frame.shards {
             icicle::draw_falling_shard(shard, target);
         }
-        for drift in frame.drifts {
+        for (idx, drift) in frame.drifts.iter().enumerate() {
             if let Some(heights) = frame.drift_heights(drift) {
                 drift::draw_sculpted_drift_with_theme(drift, heights, frame.theme, target);
-                drift::draw_drift_bezel_overhang_with_theme(drift, heights, frame.theme, target);
+                drift::draw_drift_bezel_overhang_clamped(
+                    drift,
+                    heights,
+                    frame.theme,
+                    frame.drift_overhang(idx, drift::OVERHANG_MAX_DROP as u8),
+                    target,
+                );
             }
         }
         for clump in frame.clumps {
@@ -406,7 +412,7 @@ fn dynamic_frame_bounds(frame: Frame<'_>, screen: Rect) -> Option<Rect> {
         );
     }
 
-    for drift in frame.drifts {
+    for (idx, drift) in frame.drifts.iter().enumerate() {
         let Some(heights) = frame.drift_heights(drift) else {
             continue;
         };
@@ -420,8 +426,10 @@ fn dynamic_frame_bounds(frame: Frame<'_>, screen: Rect) -> Option<Rect> {
         let seg_x1 = seg_x0.saturating_add(heights.len() as i64);
         let overhang_pad = if heights.len() >= drift::OVERHANG_MIN_SEGMENT_LEN
             && max_h >= drift::OVERHANG_MIN_HEIGHT
+            && drift.y >= screen.top
         {
-            drift::OVERHANG_MAX_DROP
+            i64::from(frame.drift_overhang(idx, drift::OVERHANG_MAX_DROP as u8))
+                .min(drift::OVERHANG_MAX_DROP)
         } else {
             0
         };
@@ -1718,6 +1726,7 @@ mod tests {
                     flakes: &flakes,
                     drifts: &drifts,
                     drift_contour: &contour,
+                    drift_overhangs: &[],
                     clumps: &clumps,
                     icicles: &icicles,
                     shards: &shards,

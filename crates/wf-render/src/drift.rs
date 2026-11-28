@@ -305,7 +305,20 @@ pub fn draw_drift_bezel_overhang_with_theme(
     theme: WinterTheme,
     target: &mut BgraTarget<'_>,
 ) {
-    if heights.len() < OVERHANG_MIN_SEGMENT_LEN {
+    draw_drift_bezel_overhang_clamped(drift, heights, theme, OVERHANG_MAX_DROP as u8, target);
+}
+
+/// Renders a softly scalloped snow overhang lip clamped vertically to `max_drop` pixels below
+/// `drift.y` (avoiding higher-z foreground overlaps and vertically stacked monitor seams).
+pub fn draw_drift_bezel_overhang_clamped(
+    drift: &DriftSegment,
+    heights: &[u8],
+    theme: WinterTheme,
+    max_drop: u8,
+    target: &mut BgraTarget<'_>,
+) {
+    let drop_limit = i64::from(max_drop).min(OVERHANG_MAX_DROP);
+    if drop_limit <= 0 || heights.len() < OVERHANG_MIN_SEGMENT_LEN {
         return;
     }
     let Some((target_w, target_h)) = validate_target(target) else {
@@ -324,7 +337,8 @@ pub fn draw_drift_bezel_overhang_with_theme(
     }
 
     let base_y = i64::from(drift.y) - screen_top;
-    if base_y + OVERHANG_MAX_DROP <= 0 || base_y >= target_h {
+    // Require base_y >= 0 so bottom-edge ledges from an upper monitor never bleed across vertical seams.
+    if base_y < 0 || base_y >= target_h {
         return;
     }
 
@@ -336,6 +350,7 @@ pub fn draw_drift_bezel_overhang_with_theme(
     ];
     let owner_phase = (drift.owner.0.wrapping_mul(2_654_435_761) & 0xFFFF) as f64 * 0.01;
     let last_col = heights.len() - 1;
+    let max_drop_f = ((drop_limit as f64) - 0.6).clamp(0.0, 3.4);
 
     for lx in local_x0..local_x1 {
         let world_x = i64::from(lx) + screen_left;
@@ -367,13 +382,13 @@ pub fn draw_drift_bezel_overhang_with_theme(
             + 0.27 * (x_f * 0.17 + owner_phase).sin()
             + 0.18 * (x_f * 0.31 - owner_phase * 1.7).cos();
         let height_factor = ((f64::from(raw_h) - 7.0) / 8.0).clamp(0.0, 1.0);
-        let drop_f = ((1.0 + 2.4 * scallop) * height_factor * edge_fade).clamp(0.0, 3.4);
+        let drop_f = ((1.0 + 2.4 * scallop) * height_factor * edge_fade).clamp(0.0, max_drop_f);
         if drop_f <= 0.0 {
             continue;
         }
 
         let col_x_byte = (lx as usize) * 4;
-        for dy_off in 0..OVERHANG_MAX_DROP {
+        for dy_off in 0..drop_limit {
             let ly = base_y + dy_off;
             if ly < 0 || ly >= target_h {
                 continue;
@@ -872,5 +887,39 @@ mod tests {
                 "expected zero overhang writes for {label} segment"
             );
         }
+    }
+
+    #[test]
+    fn overhang_never_bleeds_across_vertical_monitor_seam() {
+        use super::{
+            OVERHANG_MIN_HEIGHT, OVERHANG_MIN_SEGMENT_LEN, draw_drift_bezel_overhang_with_theme,
+        };
+        use wf_core::WinterTheme;
+
+        let upper_bottom_heights = [OVERHANG_MIN_HEIGHT + 4; OVERHANG_MIN_SEGMENT_LEN + 20];
+        let drift = DriftSegment {
+            owner: WindowId(99),
+            x0: 10,
+            y: 1079, // bottom ledge of upper [0, 0, 1920, 1080] monitor
+            contour_start: 0,
+            contour_len: upper_bottom_heights.len() as u32,
+        };
+        let lower_monitor = Rect::new(0, 1080, 120, 1160);
+        let stride = 120 * 4;
+        let mut lower_buf = vec![0u8; 80 * stride];
+        draw_drift_bezel_overhang_with_theme(
+            &drift,
+            &upper_bottom_heights,
+            WinterTheme::ClassicFrost,
+            &mut BgraTarget {
+                screen: lower_monitor,
+                stride,
+                bytes: &mut lower_buf,
+            },
+        );
+        assert!(
+            lower_buf.iter().all(|&b| b == 0),
+            "upper monitor bottom ledge overhang must not paint into lower stacked monitor"
+        );
     }
 }

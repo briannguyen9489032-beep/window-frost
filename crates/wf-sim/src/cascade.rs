@@ -309,6 +309,7 @@ impl CascadeEngine {
             .round()
             .max(1.0) as u32;
         let mut acc_mass = 0u32;
+        let mut consumed_mass = 0u32;
         let mut weighted_x = 0.0_f32;
 
         let flush = |engine: &mut Self, mass: &mut u32, wx: &mut f32, rng: &mut SplitMix64| {
@@ -345,14 +346,14 @@ impl CascadeEngine {
 
             let mut rem = u32::from(height);
             while rem > 0 && self.clumps.len() < MAX_CLUMPS {
-                let target_here = next_target.min(
-                    total_mass
-                        .div_ceil((MAX_CLUMPS.saturating_sub(self.clumps.len())).max(1) as u32)
-                        .max(next_target),
-                );
+                let rem_mass = total_mass.saturating_sub(consumed_mass);
+                let cap_floor =
+                    rem_mass.div_ceil((MAX_CLUMPS.saturating_sub(self.clumps.len())).max(1) as u32);
+                let target_here = next_target.max(cap_floor);
                 let need = target_here.saturating_sub(acc_mass).max(1);
                 let take = rem.min(need);
                 acc_mass += take;
+                consumed_mass += take;
                 weighted_x += (idx as f32) * (take as f32);
                 rem -= take;
                 if acc_mass >= target_here {
@@ -476,8 +477,8 @@ impl CascadeEngine {
 
             let center_x = left_x as f32 + (weighted_x / chunk_mass as f32) + 0.5;
             let clump_vx = safe_vx * 0.55 + rng.range_f32(-75.0, 75.0);
-            let clump_vy = safe_vy * 0.25 + rng.range_f32(6.0, 88.0);
-            let spawn_y = top_y as f32 + rng.range_f32(-2.0, 4.0);
+            let clump_vy = (safe_vy * 0.25 + rng.range_f32(12.0, 88.0)).max(10.0);
+            let spawn_y = top_y as f32 + rng.range_f32(1.0, 4.5);
             self.push_clump(center_x, spawn_y, chunk_mass, clump_vx, clump_vy, rng);
             shed_mass += chunk_mass;
             spawned += 1;
@@ -852,5 +853,45 @@ mod tests {
             max_r - min_r >= 0.4,
             "expected varied avalanche clump sizes, got min_r={min_r:.2}, max_r={max_r:.2}"
         );
+    }
+
+    #[test]
+    fn shaken_clumps_clear_own_ledge_without_self_redepositing() {
+        let mut rng = SplitMix64::new(5150);
+        let mut engine = CascadeEngine::new();
+        let mut cells = vec![12u8; 120];
+        let spawned = engine.spawn_from_shake(200, 100, &mut cells, 1.0, (200.0, -300.0), &mut rng);
+        assert!(spawned > 0);
+
+        let wind = WindField::new(0.0);
+        let monitors = [Rect::new(0, 0, 1920, 1080)];
+        let ledges = [ExposedLedge {
+            owner: WindowId(1),
+            z_index: 0,
+            x0: 100,
+            x1: 220,
+            y: 200,
+            max_height: 18,
+        }];
+
+        let mut self_hits = 0usize;
+        for step_idx in 0..20 {
+            let sim_time = step_idx as f32 * (1.0 / 60.0);
+            engine.step(
+                1.0 / 60.0,
+                sim_time,
+                &wind,
+                &monitors,
+                &ledges,
+                |_, _, _| {
+                    self_hits += 1;
+                },
+            );
+        }
+        assert_eq!(
+            self_hits, 0,
+            "shaken clumps must spawn below top_y with downward vy so they clear their own ledge"
+        );
+        assert_eq!(engine.clump_count(), spawned);
     }
 }

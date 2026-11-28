@@ -142,6 +142,7 @@ pub struct Simulation {
     frame_flakes: Vec<Flake>,
     frame_drifts: Vec<DriftSegment>,
     frame_drift_contour: Vec<u8>,
+    frame_drift_overhangs: Vec<u8>,
     frame_clumps: Vec<CascadeClump>,
     frame_icicles: Vec<Icicle>,
     frame_shards: Vec<FallingShard>,
@@ -195,6 +196,7 @@ impl Simulation {
             frame_flakes: Vec::new(),
             frame_drifts: Vec::new(),
             frame_drift_contour: Vec::new(),
+            frame_drift_overhangs: Vec::new(),
             frame_clumps: Vec::new(),
             frame_icicles: Vec::new(),
             frame_shards: Vec::new(),
@@ -728,6 +730,12 @@ impl Simulation {
                         let dy = i64::from(surface.rect.top) - i64::from(owner.anchor_top);
                         let dist = (dx as f32).hypot(dy as f32);
                         let inst_speed = dist / dt.max(0.005);
+                        let mon_scale = resolve_scale_for_point(
+                            &self.monitor_scales,
+                            self.display_scale,
+                            surface.rect.left as f32,
+                            surface.rect.top as f32,
+                        );
                         let same_size = surface.rect.width() == owner.rect.width()
                             && surface.rect.height() == owner.rect.height();
 
@@ -757,8 +765,8 @@ impl Simulation {
                             owner.rect = surface.rect;
                         } else if self.config.auto_spawn
                             && motion.kind == MotionKind::GentleDrag
-                            && dist <= 180.0
-                            && inst_speed <= 850.0
+                            && dist <= 180.0 * mon_scale
+                            && inst_speed <= 850.0 * mon_scale
                         {
                             // Rate-independent gentle drag: carry owner-local columns in place and
                             // shed a time-budgeted amount of soft edge powder puffs.
@@ -788,14 +796,15 @@ impl Simulation {
                             let cell_len = owner.cells.len();
                             if cell_len > 0 && !self.paused {
                                 let shed_budget =
-                                    ((dt * 18.0 * (inst_speed / 400.0).clamp(0.4, 2.0)).round()
-                                        as usize)
+                                    ((dt * 18.0
+                                        * (inst_speed / (400.0 * mon_scale)).clamp(0.4, 2.0))
+                                    .round() as usize)
                                         .clamp(1, MAX_GENTLE_SHED_COLS);
                                 let shed_prob = (0.018 * (dt * 30.0).clamp(0.5, 3.0)).min(0.08);
                                 let start_idx = self.rng.range_usize(cell_len);
                                 let mut shed_cols = 0usize;
-                                let opp_vx = -(dx as f32 / dt).clamp(-45.0, 45.0) * 0.08;
-                                let opp_vy = -(dy as f32 / dt).clamp(-30.0, 30.0) * 0.05;
+                                let opp_vx = (-(dx as f32 / dt) * 0.08).clamp(-45.0, 45.0);
+                                let opp_vy = (-(dy as f32 / dt) * 0.05).clamp(-30.0, 30.0);
                                 let ttl = self.config.detach_ttl_secs;
                                 let max_ttl = ttl.max(0.05);
                                 for offset in 0..cell_len {
@@ -815,8 +824,7 @@ impl Simulation {
                                                 - self.rng.range_f32(0.0, 2.5),
                                             vx: opp_vx + self.rng.range_f32(-14.0, 14.0),
                                             vy: (opp_vy + self.rng.range_f32(8.0, 26.0)).max(2.0),
-                                            radius: self.rng.range_f32(2.2, 3.6)
-                                                * self.display_scale,
+                                            radius: self.rng.range_f32(2.2, 3.6) * mon_scale,
                                             sprite,
                                             alpha: 215,
                                             ttl,
@@ -833,8 +841,8 @@ impl Simulation {
                             owner.moving = false;
                         } else if self.config.auto_spawn
                             && motion.kind == MotionKind::VigorousShake
-                            && dist <= 180.0
-                            && inst_speed <= 850.0
+                            && dist <= 200.0 * mon_scale
+                            && inst_speed <= 1850.0 * mon_scale
                         {
                             // Progressive vigorous shake: shed varied clusters from the active
                             // bank while carrying the surviving remnant in owner space.
@@ -885,7 +893,7 @@ impl Simulation {
                                         vx: motion.vx.clamp(-400.0, 400.0) * 0.35
                                             + self.rng.range_f32(-35.0, 35.0),
                                         vy: self.rng.range_f32(6.0, 34.0),
-                                        radius: self.rng.range_f32(2.0, 3.8) * self.display_scale,
+                                        radius: self.rng.range_f32(2.0, 3.8) * mon_scale,
                                         sprite: if p_idx.is_multiple_of(2) { 0 } else { 6 },
                                         alpha: 205,
                                         ttl,
@@ -1221,6 +1229,7 @@ impl Simulation {
             flakes: &self.frame_flakes,
             drifts: &self.frame_drifts,
             drift_contour: &self.frame_drift_contour,
+            drift_overhangs: &self.frame_drift_overhangs,
             clumps: &self.frame_clumps,
             icicles: &self.frame_icicles,
             shards: &self.frame_shards,
@@ -1786,10 +1795,23 @@ impl Simulation {
 
         self.frame_drifts.clear();
         self.frame_drift_contour.clear();
-        let mut owner_ids: Vec<WindowId> = self.owners.keys().copied().collect();
-        owner_ids.sort_unstable();
+        self.frame_drift_overhangs.clear();
+        let scene_ref = self.last_effective_scene.as_ref();
+        let mut owner_ids: Vec<(usize, WindowId)> = self
+            .owners
+            .keys()
+            .copied()
+            .map(|id| {
+                let z_idx = scene_ref
+                    .and_then(|scene| scene.surfaces.iter().position(|s| s.id == id))
+                    .unwrap_or(usize::MAX);
+                (z_idx, id)
+            })
+            .collect();
+        // Sort back-to-front so frontmost drifts render last.
+        owner_ids.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
-        for owner_id in owner_ids {
+        for (owner_z_idx, owner_id) in owner_ids {
             let owner = &self.owners[&owner_id];
             if owner.cells.is_empty() {
                 continue;
@@ -1806,33 +1828,88 @@ impl Simulation {
                 } else if let Some(start) = run_start.take() {
                     let contour_start = self.frame_drift_contour.len() as u32;
                     let contour_len = (i - start) as u32;
+                    let seg_x0 = left + start as i32;
+                    let seg_x1 = left + i as i32;
                     self.frame_drift_contour
                         .extend_from_slice(&owner.cells[start..i]);
                     self.frame_drifts.push(DriftSegment {
                         owner: owner_id,
-                        x0: left + start as i32,
+                        x0: seg_x0,
                         y,
                         contour_start,
                         contour_len,
                     });
+                    self.frame_drift_overhangs.push(segment_overhang_drop(
+                        scene_ref,
+                        owner.kind,
+                        owner_z_idx,
+                        seg_x0,
+                        seg_x1,
+                        y,
+                    ));
                 }
             }
 
             if let Some(start) = run_start {
                 let contour_start = self.frame_drift_contour.len() as u32;
                 let contour_len = (owner.cells.len() - start) as u32;
+                let seg_x0 = left + start as i32;
+                let seg_x1 = left + owner.cells.len() as i32;
                 self.frame_drift_contour
                     .extend_from_slice(&owner.cells[start..]);
                 self.frame_drifts.push(DriftSegment {
                     owner: owner_id,
-                    x0: left + start as i32,
+                    x0: seg_x0,
                     y,
                     contour_start,
                     contour_len,
                 });
+                self.frame_drift_overhangs.push(segment_overhang_drop(
+                    scene_ref,
+                    owner.kind,
+                    owner_z_idx,
+                    seg_x0,
+                    seg_x1,
+                    y,
+                ));
             }
         }
     }
+}
+
+fn segment_overhang_drop(
+    scene: Option<&Scene>,
+    owner_kind: SurfaceKind,
+    owner_z_idx: usize,
+    seg_x0: i32,
+    seg_x1: i32,
+    y: i32,
+) -> u8 {
+    if owner_kind == SurfaceKind::MonitorBottom {
+        return 0;
+    }
+    let mut max_drop = 4u8;
+    if let Some(scene) = scene {
+        let drop_bottom = i64::from(y) + 4;
+        for (front_z_idx, front) in scene.surfaces.iter().enumerate() {
+            if front_z_idx >= owner_z_idx {
+                break;
+            }
+            if front.rect.is_empty() || front.rect.right <= seg_x0 || front.rect.left >= seg_x1 {
+                continue;
+            }
+            if i64::from(front.rect.bottom) > i64::from(y)
+                && i64::from(front.rect.top) < drop_bottom
+            {
+                let gap = (i64::from(front.rect.top) - i64::from(y)).clamp(0, 4) as u8;
+                max_drop = max_drop.min(gap);
+                if max_drop == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    max_drop
 }
 
 fn is_flake_within_monitors(x: f32, y: f32, monitors: &[Rect]) -> bool {
@@ -5213,6 +5290,124 @@ mod tests {
             sim.ambient[0].radius >= 5.5,
             "expected crossing flake to rescale cleanly to 2.0x (~6.0), got {}",
             sim.ambient[0].radius
+        );
+    }
+
+    #[test]
+    fn bezel_overhang_clamps_against_foreground_windows_and_monitor_bottom() {
+        let mut sim = Simulation::new(606);
+        sim.set_monitor_bottom_fallback(true);
+        let front = WindowId(1);
+        let back = WindowId(2);
+        sim.apply_scene(Scene {
+            monitors: vec![Rect::new(0, 0, 1920, 1080)],
+            surfaces: vec![
+                WindowSurface::app(front, Rect::new(260, 202, 520, 480), true),
+                WindowSurface::app(back, Rect::new(100, 200, 600, 500), true),
+            ],
+            cursor: None,
+        });
+        if let Some(pile) = sim.owners.get_mut(&back) {
+            pile.cells.fill(12);
+        }
+        for owner in sim.owners.values_mut() {
+            if owner.kind == SurfaceKind::MonitorBottom {
+                owner.cells.fill(12);
+            }
+        }
+        sim.refresh_ledges_and_caps();
+        sim.rebuild_frame();
+
+        let frame = sim.frame();
+        assert_eq!(frame.drifts.len(), frame.drift_overhangs.len());
+        let back_idx = frame
+            .drifts
+            .iter()
+            .position(|d| d.owner == back)
+            .expect("back drift missing");
+        assert!(
+            frame.drift_overhang(back_idx, 4) <= 2,
+            "expected foreground window 2px below back ledge to clamp overhang to <= 2px, got {}",
+            frame.drift_overhang(back_idx, 4)
+        );
+        let bottom_idx = frame
+            .drifts
+            .iter()
+            .position(|d| d.owner.0 >= 0xFFFF_0000_0000_0000)
+            .expect("monitor bottom drift missing");
+        assert_eq!(
+            frame.drift_overhang(bottom_idx, 4),
+            0,
+            "MonitorBottom fallback surface must suppress bezel overhang"
+        );
+    }
+
+    #[test]
+    fn hidpi_200_percent_drag_and_shake_stay_progressive() {
+        let mut sim = Simulation::new(808);
+        sim.set_runtime_density_scale(0.0);
+        let mon_4k = Rect::new(0, 0, 3840, 2160);
+        let win = WindowId(77);
+        sim.set_display_scale(2.0);
+        sim.set_monitor_scales(vec![(mon_4k, 2.0)]);
+
+        let mut rect = Rect::new(400, 300, 1200, 900);
+        sim.apply_scene_with_dt(
+            Scene {
+                monitors: vec![mon_4k],
+                surfaces: vec![WindowSurface::app(win, rect, true)],
+                cursor: None,
+            },
+            1.0 / 30.0,
+        );
+        if let Some(owner) = sim.owners.get_mut(&win) {
+            owner.cells.fill(12);
+        }
+        let initial_mass = sim.owner_drift_mass(win);
+
+        // 960 physical px/s (480 logical px/s at 200% DPI): exceeds unscaled 850 but <= 850 * 2.0!
+        for _ in 0..10 {
+            rect = Rect::new(rect.left + 32, rect.top, rect.right + 32, rect.bottom);
+            sim.apply_scene_with_dt(
+                Scene {
+                    monitors: vec![mon_4k],
+                    surfaces: vec![WindowSurface::app(win, rect, true)],
+                    cursor: None,
+                },
+                1.0 / 30.0,
+            );
+        }
+        let after_drag_mass = sim.owner_drift_mass(win);
+        assert!(
+            after_drag_mass >= (initial_mass * 85) / 100,
+            "200% HiDPI gentle drag should retain >= 85% mass: initial={initial_mass}, after={after_drag_mass}"
+        );
+
+        // Vigorous HiDPI shake (+-36 physical px reversals at 30Hz -> ~2160 physical px/s): sheds clumps progressively while keeping a remnant.
+        let mut max_clumps = 0usize;
+        for step in 0..8 {
+            let offset = if step % 2 == 0 { 36 } else { -36 };
+            let srect = Rect::new(
+                rect.left + offset,
+                rect.top,
+                rect.right + offset,
+                rect.bottom,
+            );
+            sim.apply_scene_with_dt(
+                Scene {
+                    monitors: vec![mon_4k],
+                    surfaces: vec![WindowSurface::app(win, srect, true)],
+                    cursor: None,
+                },
+                1.0 / 30.0,
+            );
+            max_clumps = max_clumps.max(sim.frame().clumps.len());
+        }
+        let after_shake_mass = sim.owner_drift_mass(win);
+        assert!(max_clumps > 0, "HiDPI shake must shed cascade clumps");
+        assert!(
+            after_shake_mass > 0 && after_shake_mass < after_drag_mass,
+            "HiDPI shake should shed progressively while preserving a snow remnant: after_drag={after_drag_mass}, after_shake={after_shake_mass}"
         );
     }
 }
