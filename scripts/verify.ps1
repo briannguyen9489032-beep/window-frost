@@ -62,39 +62,59 @@ function Test-PortablePe {
         $va = [System.BitConverter]::ToUInt32($bytes, $s + 12)
         $rSize = [System.BitConverter]::ToUInt32($bytes, $s + 16)
         $rOff = [System.BitConverter]::ToUInt32($bytes, $s + 20)
-        $span = [Math]::Max($vSize, $rSize)
-        $sections += [PSCustomObject]@{ VA = $va; Span = $span; RawOffset = $rOff; RawSize = $rSize }
+        if ($rSize -eq 0 -or [int64]$rOff -ge $bytes.Length) {
+            $mappedRawSize = [int64]0
+        } else {
+            $availRaw = [Math]::Min([int64]$rSize, [int64]$bytes.Length - [int64]$rOff)
+            $mappedRawSize = if ($vSize -gt 0) { [Math]::Min([int64]$vSize, $availRaw) } else { $availRaw }
+        }
+        $sections += [PSCustomObject]@{
+            VA            = [int64]$va
+            RawOffset     = [int64]$rOff
+            MappedRawSize = [int64]$mappedRawSize
+            RawEnd        = [int64]$rOff + [int64]$mappedRawSize
+        }
     }
 
-    function Convert-RvaToOffset([uint32]$rva) {
+    function Resolve-MappedRva([uint32]$rva) {
+        $rva64 = [int64]$rva
         foreach ($sec in $sections) {
-            if ($rva -ge $sec.VA -and $rva -lt ($sec.VA + $sec.Span)) {
-                $rel = $rva - $sec.VA
-                if ($rel -ge $sec.RawSize) {
-                    return -1
+            if ($sec.MappedRawSize -gt 0 -and $rva64 -ge $sec.VA -and $rva64 -lt ($sec.VA + $sec.MappedRawSize)) {
+                $rel = $rva64 - $sec.VA
+                return [PSCustomObject]@{
+                    Offset = [int]($sec.RawOffset + $rel)
+                    End    = [int]$sec.RawEnd
                 }
-                $fileOff = [int64]$sec.RawOffset + [int64]$rel
-                if ($fileOff -lt 0 -or $fileOff -ge $bytes.Length) {
-                    return -1
-                }
-                return [int]$fileOff
             }
         }
-        return -1
+        return $null
     }
 
-    function Read-AsciiZ([int]$offset) {
-        if ($offset -lt 0 -or $offset -ge $bytes.Length) {
-            throw "Invalid string offset ($offset) in $Path"
+    function Test-AllZero([int]$offset, [int]$length) {
+        for ($j = 0; $j -lt $length; $j++) {
+            if ($bytes[$offset + $j] -ne 0) {
+                return $false
+            }
         }
-        $end = $offset
-        while ($end -lt $bytes.Length -and $bytes[$end] -ne 0) {
+        return $true
+    }
+
+    function Read-AsciiZ([uint32]$rva, [string]$kind) {
+        $loc = Resolve-MappedRva $rva
+        if ($null -eq $loc) {
+            throw "Invalid PE $kind DLL name RVA: 0x$($rva.ToString('X'))"
+        }
+        $end = $loc.Offset
+        while ($end -lt $loc.End -and $bytes[$end] -ne 0) {
             $end++
         }
-        if ($end -ge $bytes.Length) {
-            throw "Unterminated ASCII string at offset $offset in $Path"
+        if ($end -ge $loc.End) {
+            throw "Unterminated PE $kind DLL name at RVA 0x$($rva.ToString('X')) in $Path"
         }
-        return [System.Text.Encoding]::ASCII.GetString($bytes, $offset, $end - $offset)
+        if ($end -eq $loc.Offset) {
+            throw "Empty PE $kind DLL name at RVA 0x$($rva.ToString('X')) in $Path"
+        }
+        return [System.Text.Encoding]::ASCII.GetString($bytes, $loc.Offset, $end - $loc.Offset)
     }
 
     function Assert-AllowedDll([string]$dllName, [string]$kind) {
@@ -107,30 +127,23 @@ function Test-PortablePe {
     if ($numDataDirs -gt 1) {
         $importRva = [System.BitConverter]::ToUInt32($bytes, $dataDirOffset + (1 * 8))
         if ($importRva -ne 0) {
-            $off = Convert-RvaToOffset $importRva
-            if ($off -lt 0 -or ($off + 20) -gt $bytes.Length) {
+            $importLoc = Resolve-MappedRva $importRva
+            if ($null -eq $importLoc -or ($importLoc.Offset + 20) -gt $importLoc.End) {
                 throw "Invalid PE import directory RVA: 0x$($importRva.ToString('X'))"
             }
+            $off = $importLoc.Offset
             while ($true) {
-                if (($off + 20) -gt $bytes.Length) {
-                    throw "Truncated PE import descriptor table at offset $off"
+                if (($off + 20) -gt $importLoc.End) {
+                    throw "Truncated PE import descriptor table at offset $off (exceeds mapped section)"
                 }
-                $origThunk = [System.BitConverter]::ToUInt32($bytes, $off + 0)
-                $timeDate = [System.BitConverter]::ToUInt32($bytes, $off + 4)
-                $fwdChain = [System.BitConverter]::ToUInt32($bytes, $off + 8)
+                if (Test-AllZero $off 20) {
+                    break
+                }
                 $nameRva = [System.BitConverter]::ToUInt32($bytes, $off + 12)
-                $firstThunk = [System.BitConverter]::ToUInt32($bytes, $off + 16)
-                if ($origThunk -eq 0 -and $timeDate -eq 0 -and $fwdChain -eq 0 -and $nameRva -eq 0 -and $firstThunk -eq 0) {
-                    break
-                }
                 if ($nameRva -eq 0) {
-                    break
+                    throw "Malformed PE import descriptor missing DLL name at offset $off"
                 }
-                $nameOff = Convert-RvaToOffset $nameRva
-                if ($nameOff -lt 0) {
-                    throw "Invalid PE import DLL name RVA: 0x$($nameRva.ToString('X'))"
-                }
-                $dllName = Read-AsciiZ $nameOff
+                $dllName = Read-AsciiZ $nameRva 'standard import'
                 $stdDlls += $dllName
                 Assert-AllowedDll $dllName 'standard import'
                 $off += 20
@@ -142,21 +155,20 @@ function Test-PortablePe {
     if ($numDataDirs -gt 13) {
         $delayRva = [System.BitConverter]::ToUInt32($bytes, $dataDirOffset + (13 * 8))
         if ($delayRva -ne 0) {
-            $off = Convert-RvaToOffset $delayRva
-            if ($off -lt 0 -or ($off + 32) -gt $bytes.Length) {
+            $delayLoc = Resolve-MappedRva $delayRva
+            if ($null -eq $delayLoc -or ($delayLoc.Offset + 32) -gt $delayLoc.End) {
                 throw "Invalid PE delay-import directory RVA: 0x$($delayRva.ToString('X'))"
             }
+            $off = $delayLoc.Offset
             while ($true) {
-                if (($off + 32) -gt $bytes.Length) {
-                    throw "Truncated PE delay-import descriptor table at offset $off"
+                if (($off + 32) -gt $delayLoc.End) {
+                    throw "Truncated PE delay-import descriptor table at offset $off (exceeds mapped section)"
+                }
+                if (Test-AllZero $off 32) {
+                    break
                 }
                 $attrs = [System.BitConverter]::ToUInt32($bytes, $off + 0)
                 $rawName = [System.BitConverter]::ToUInt32($bytes, $off + 4)
-                $hmod = [System.BitConverter]::ToUInt32($bytes, $off + 8)
-                $iat = [System.BitConverter]::ToUInt32($bytes, $off + 12)
-                if ($attrs -eq 0 -and $rawName -eq 0 -and $hmod -eq 0 -and $iat -eq 0) {
-                    break
-                }
                 if ($rawName -eq 0) {
                     throw "Malformed PE delay-import descriptor missing DLL name at offset $off"
                 }
@@ -166,13 +178,13 @@ function Test-PortablePe {
                     if ([uint64]$rawName -lt $imageBase) {
                         throw "Invalid PE delay-import VA: 0x$($rawName.ToString('X'))"
                     }
-                    $nameRva = [uint32]([uint64]$rawName - $imageBase)
+                    $delta = [uint64]$rawName - $imageBase
+                    if ($delta -gt [uint32]::MaxValue) {
+                        throw "Invalid PE delay-import VA overflow: 0x$($rawName.ToString('X'))"
+                    }
+                    $nameRva = [uint32]$delta
                 }
-                $nameOff = Convert-RvaToOffset $nameRva
-                if ($nameOff -lt 0) {
-                    throw "Invalid PE delay-import DLL name RVA: 0x$($nameRva.ToString('X'))"
-                }
-                $dllName = Read-AsciiZ $nameOff
+                $dllName = Read-AsciiZ $nameRva 'delay import'
                 $delayDlls += $dllName
                 Assert-AllowedDll $dllName 'delay import'
                 $off += 32
@@ -180,7 +192,14 @@ function Test-PortablePe {
         }
     }
 
-    $sha256 = (Get-FileHash -Path $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hashBytes = $sha.ComputeHash($bytes)
+    }
+    finally {
+        $sha.Dispose()
+    }
+    $sha256 = ([System.BitConverter]::ToString($hashBytes) -replace '-', '').ToLowerInvariant()
     $stdDisplay = if ($stdDlls.Count -gt 0) { $stdDlls -join ', ' } else { 'none' }
     $delayDisplay = if ($delayDlls.Count -gt 0) { $delayDlls -join ', ' } else { 'none' }
     Write-Host "==> Provenance summary:"
@@ -194,7 +213,7 @@ function Test-PortablePe {
 
 $resolvedCheckPe = ''
 if ($CheckPePath) {
-    $resolvedCheckPe = (Resolve-Path -LiteralPath $CheckPePath).Path
+    $resolvedCheckPe = (Get-Item -LiteralPath $CheckPePath).FullName
 }
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
