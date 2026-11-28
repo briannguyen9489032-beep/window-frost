@@ -15,6 +15,21 @@ pub const fn decode_tray_event(lparam: isize) -> u32 {
     (lparam as usize & 0xFFFF) as u32
 }
 
+const TRAY_EVENT_CONTEXTMENU: u32 = 0x007B;
+const TRAY_EVENT_NIN_SELECT: u32 = 0x0400;
+const TRAY_EVENT_NIN_KEYSELECT: u32 = 0x0401;
+
+/// Returns `true` for `NOTIFYICON_VERSION_4` events that should open the tray menu.
+///
+/// Excludes `WM_RBUTTONUP` so a right-click gesture does not open the popup twice when
+/// Explorer delivers `WM_RBUTTONUP` followed by `WM_CONTEXTMENU`.
+pub const fn is_menu_trigger_event(event: u32) -> bool {
+    matches!(
+        event,
+        TRAY_EVENT_CONTEXTMENU | TRAY_EVENT_NIN_SELECT | TRAY_EVENT_NIN_KEYSELECT
+    )
+}
+
 /// Chooses the popup menu anchor point in signed screen coordinates.
 ///
 /// Uses `cursor` when it falls inside `icon_rect` (mouse click on the icon);
@@ -38,6 +53,7 @@ mod imp {
     use std::cell::RefCell;
     use std::ffi::c_void;
     use std::sync::Once;
+    use std::time::{Duration, Instant};
 
     use wf_core::Rect;
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -48,7 +64,7 @@ mod imp {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::{
         NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETFOCUS,
-        NIM_SETVERSION, NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
+        NIM_SETVERSION, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
         Shell_NotifyIconGetRect, Shell_NotifyIconW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -56,20 +72,21 @@ mod imp {
         DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, GWLP_USERDATA, GetCursorPos,
         GetWindowLongPtrW, HICON, ICONINFO, MF_SEPARATOR, MF_STRING, PostMessageW,
         RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW,
-        TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP, WM_CONTEXTMENU,
-        WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCCREATE, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW, WS_POPUP,
+        TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP, WM_CLOSE,
+        WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_NCCREATE, WM_NULL, WM_QUERYENDSESSION,
+        WNDCLASSEXW, WS_POPUP,
     };
     use windows::core::{PCWSTR, w};
 
-    use super::{TrayCommand, choose_menu_anchor, decode_tray_event};
+    use super::{TrayCommand, choose_menu_anchor, decode_tray_event, is_menu_trigger_event};
     use crate::error::Win32Error;
 
     const TRAY_CLASS_NAME: PCWSTR = w!("WindowFrostTrayOwnerClass");
     const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
-    const NIN_KEYSELECT_MSG: u32 = NIN_SELECT + 1;
     const TRAY_ICON_ID: u32 = 1;
     const MENU_TOGGLE_PAUSE: u32 = 1001;
     const MENU_QUIT: u32 = 1002;
+    const REREGISTER_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 
     static REGISTER_TRAY_CLASS: Once = Once::new();
 
@@ -77,6 +94,9 @@ mod imp {
         commands: Vec<TrayCommand>,
         paused: bool,
         menu_open: bool,
+        menu_completed: bool,
+        needs_reregister: bool,
+        last_reregister_attempt: Option<Instant>,
         taskbar_created_msg: u32,
         icon: HICON,
     }
@@ -85,7 +105,9 @@ mod imp {
 
     impl Drop for MenuOpenGuard<'_> {
         fn drop(&mut self) {
-            self.0.borrow_mut().menu_open = false;
+            let mut st = self.0.borrow_mut();
+            st.menu_open = false;
+            st.menu_completed = true;
         }
     }
 
@@ -245,21 +267,16 @@ mod imp {
 
         let taskbar_created_msg = cell.borrow().taskbar_created_msg;
         if msg == taskbar_created_msg && taskbar_created_msg != 0 {
-            let (icon, paused) = {
-                let st = cell.borrow();
-                (st.icon, st.paused)
-            };
-            let _ = add_tray_icon(hwnd, icon, paused);
+            let mut st = cell.borrow_mut();
+            st.needs_reregister = true;
+            st.last_reregister_attempt = None;
             return LRESULT(0);
         }
 
         match msg {
             WM_TRAY_CALLBACK => {
                 let event = decode_tray_event(lparam.0);
-                if matches!(
-                    event,
-                    WM_CONTEXTMENU | WM_RBUTTONUP | NIN_KEYSELECT_MSG | NIN_SELECT
-                ) {
+                if is_menu_trigger_event(event) {
                     show_menu(hwnd, cell);
                 }
                 LRESULT(0)
@@ -267,6 +284,17 @@ mod imp {
             WM_DISPLAYCHANGE | WM_DPICHANGED => {
                 cell.borrow_mut().commands.push(TrayCommand::DisplayChanged);
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_CLOSE => {
+                cell.borrow_mut().commands.push(TrayCommand::Quit);
+                LRESULT(0)
+            }
+            WM_QUERYENDSESSION => LRESULT(1),
+            WM_ENDSESSION => {
+                if wparam.0 != 0 {
+                    cell.borrow_mut().commands.push(TrayCommand::Quit);
+                }
+                LRESULT(0)
             }
             _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
         }
@@ -401,6 +429,9 @@ mod imp {
                     commands: Vec::new(),
                     paused: false,
                     menu_open: false,
+                    menu_completed: false,
+                    needs_reregister: false,
+                    last_reregister_attempt: None,
                     taskbar_created_msg,
                     icon,
                 })));
@@ -455,6 +486,45 @@ mod imp {
             std::mem::take(&mut cell.borrow_mut().commands)
         }
 
+        /// Returns and clears whether a modal tray menu session completed since the last check.
+        pub fn take_menu_activity(&mut self) -> bool {
+            if self.state.is_null() {
+                return false;
+            }
+            let cell = unsafe { &*self.state };
+            let mut st = cell.borrow_mut();
+            std::mem::take(&mut st.menu_completed)
+        }
+
+        /// Retries deferred `TaskbarCreated` icon registration outside the window procedure.
+        pub fn maintain(&mut self) {
+            if self.state.is_null() {
+                return;
+            }
+            let now = Instant::now();
+            let attempt = {
+                let cell = unsafe { &*self.state };
+                let mut st = cell.borrow_mut();
+                if !st.needs_reregister {
+                    return;
+                }
+                if let Some(last) = st.last_reregister_attempt
+                    && now.saturating_duration_since(last) < REREGISTER_RETRY_INTERVAL
+                {
+                    return;
+                }
+                st.last_reregister_attempt = Some(now);
+                (st.icon, st.paused)
+            };
+
+            if add_tray_icon(self.hwnd, attempt.0, attempt.1).is_ok() {
+                let cell = unsafe { &*self.state };
+                let mut st = cell.borrow_mut();
+                st.needs_reregister = false;
+                st.last_reregister_attempt = None;
+            }
+        }
+
         /// Updates the tray tooltip and menu pause/resume state.
         pub fn set_paused(&mut self, paused: bool) {
             if self.state.is_null() {
@@ -470,6 +540,11 @@ mod imp {
 
     impl Drop for TrayHost {
         fn drop(&mut self) {
+            unsafe {
+                if !self.hwnd.0.is_null() {
+                    let _ = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                }
+            }
             let icon = if self.state.is_null() {
                 HICON::default()
             } else {
@@ -486,9 +561,8 @@ mod imp {
                 ..Default::default()
             };
             unsafe {
-                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
                 if !self.hwnd.0.is_null() {
-                    let _ = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
                     let _ = DestroyWindow(self.hwnd);
                     self.hwnd = HWND::default();
                 }
@@ -523,6 +597,12 @@ impl TrayHost {
         Vec::new()
     }
 
+    pub fn take_menu_activity(&mut self) -> bool {
+        false
+    }
+
+    pub fn maintain(&mut self) {}
+
     pub fn set_paused(&mut self, _paused: bool) {}
 }
 
@@ -530,7 +610,7 @@ impl TrayHost {
 mod tests {
     use wf_core::Rect;
 
-    use super::{choose_menu_anchor, decode_tray_event};
+    use super::{choose_menu_anchor, decode_tray_event, is_menu_trigger_event};
 
     #[test]
     fn decodes_loword_tray_event_and_chooses_icon_rect_or_cursor_anchor() {
@@ -553,5 +633,14 @@ mod tests {
         assert_eq!(choose_menu_anchor(Some(left_icon), None), (-140, 1040));
         // Missing icon rect falls back to cursor.
         assert_eq!(choose_menu_anchor(None, Some((300, 400))), (300, 400));
+    }
+
+    #[test]
+    fn menu_trigger_filter_accepts_context_and_select_rejects_rbuttonup() {
+        assert!(is_menu_trigger_event(0x007B)); // WM_CONTEXTMENU
+        assert!(is_menu_trigger_event(0x0400)); // NIN_SELECT
+        assert!(is_menu_trigger_event(0x0401)); // NIN_KEYSELECT
+        assert!(!is_menu_trigger_event(0x0205)); // WM_RBUTTONUP
+        assert!(!is_menu_trigger_event(0x0202)); // WM_LBUTTONUP
     }
 }

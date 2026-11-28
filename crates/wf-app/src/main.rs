@@ -134,6 +134,47 @@ impl FramePacer {
     }
 }
 
+fn pace_after_commands(pacer: &mut FramePacer, had_activity: bool, now: Instant) {
+    if had_activity {
+        pacer.reset_after_pause_or_menu(now);
+    } else {
+        pacer.advance_clock(now);
+    }
+}
+
+fn handle_display_change<S: SceneSource, O: OverlaySurface>(
+    tracker: &mut S,
+    sim: &mut Simulation,
+    surface: &mut O,
+    last_monitors: &mut Vec<Rect>,
+    mode: RunMode,
+    overlay_dirty: bool,
+    consecutive_errors: &mut u32,
+) -> Result<(), String> {
+    let should_rebuild = match tracker.snapshot() {
+        Ok(fresh) => {
+            let layout_changed = fresh.monitors != *last_monitors;
+            *last_monitors = fresh.monitors.clone();
+            sim.apply_scene(fresh);
+            layout_changed || overlay_dirty
+        }
+        Err(_) => overlay_dirty,
+    };
+
+    if should_rebuild {
+        surface.invalidate_all();
+        if mode == RunMode::Running {
+            let _ = sync_and_present_with_recovery(
+                surface,
+                last_monitors,
+                sim.frame(),
+                consecutive_errors,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn sync_and_present_with_recovery<O: OverlaySurface>(
     surface: &mut O,
     desired_monitors: &[Rect],
@@ -222,7 +263,7 @@ fn initial_seed() -> u64 {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    wf_win32::init_dpi_awareness();
+    let _ = wf_win32::init_dpi_awareness();
 
     let Some(_instance_guard) = SingleInstanceGuard::acquire("Local\\WindowFrostSingleInstance")?
     else {
@@ -258,10 +299,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut pacer = FramePacer::new(Instant::now());
 
     loop {
-        let now = Instant::now();
+        tray.maintain();
         let commands = tray.take_commands();
         let display_dirty = presenter.take_display_dirty();
-        let had_commands = !commands.is_empty() || display_dirty;
+        let menu_ran = tray.take_menu_activity();
+        let had_activity = !commands.is_empty() || display_dirty || menu_ran;
+        let mut display_change_requested = display_dirty;
 
         for cmd in commands {
             match cmd {
@@ -286,49 +329,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 },
                 TrayCommand::DisplayChanged => {
-                    presenter.invalidate_all();
-                    if let Ok(fresh) = tracker.snapshot() {
-                        last_monitors = fresh.monitors.clone();
-                        sim.apply_scene(fresh);
-                    }
-                    if mode == RunMode::Running {
-                        let mut surface = Win32Surface {
-                            presenter: &mut presenter,
-                            rasterizer: &mut rasterizer,
-                        };
-                        let _ = sync_and_present_with_recovery(
-                            &mut surface,
-                            &last_monitors,
-                            sim.frame(),
-                            &mut consecutive_present_errors,
-                        )
-                        .map_err(std::io::Error::other)?;
-                    }
-                    pacer.reset_after_pause_or_menu(Instant::now());
+                    display_change_requested = true;
                 }
             }
         }
 
-        if display_dirty {
-            presenter.invalidate_all();
-            if let Ok(fresh) = tracker.snapshot() {
-                last_monitors = fresh.monitors.clone();
-                sim.apply_scene(fresh);
-            }
-            if mode == RunMode::Running {
-                let mut surface = Win32Surface {
-                    presenter: &mut presenter,
-                    rasterizer: &mut rasterizer,
-                };
-                let _ = sync_and_present_with_recovery(
-                    &mut surface,
-                    &last_monitors,
-                    sim.frame(),
-                    &mut consecutive_present_errors,
-                )
-                .map_err(std::io::Error::other)?;
-            }
-            pacer.reset_after_pause_or_menu(Instant::now());
+        if display_change_requested {
+            let mut surface = Win32Surface {
+                presenter: &mut presenter,
+                rasterizer: &mut rasterizer,
+            };
+            handle_display_change(
+                &mut tracker,
+                &mut sim,
+                &mut surface,
+                &mut last_monitors,
+                mode,
+                display_dirty,
+                &mut consecutive_present_errors,
+            )
+            .map_err(std::io::Error::other)?;
         }
 
         match mode {
@@ -368,22 +388,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             RunMode::Running => {}
         }
 
-        if had_commands {
-            pacer.reset_after_pause_or_menu(now);
-        } else {
-            pacer.advance_clock(now);
-        }
+        let loop_now = Instant::now();
+        pace_after_commands(&mut pacer, had_activity, loop_now);
 
-        if pacer.due_snapshot(now) {
+        if pacer.due_snapshot(loop_now) {
             match tracker.snapshot() {
                 Ok(scene) => {
                     last_monitors = scene.monitors.clone();
                     sim.apply_scene(scene);
-                    pacer.mark_snapshot(now, true);
+                    pacer.mark_snapshot(loop_now, true);
                 }
                 Err(_) => {
                     // Retain last good scene on transient incomplete z-order walk.
-                    pacer.mark_snapshot(now, false);
+                    pacer.mark_snapshot(loop_now, false);
                 }
             }
         }
@@ -392,7 +409,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             sim.step(SIM_DT_SECS);
         }
 
-        if pacer.due_present(now) {
+        if pacer.due_present(loop_now) {
             let mut surface = Win32Surface {
                 presenter: &mut presenter,
                 rasterizer: &mut rasterizer,
@@ -404,7 +421,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 &mut consecutive_present_errors,
             )
             .map_err(std::io::Error::other)?;
-            pacer.mark_presented(now);
+            pacer.mark_presented(loop_now);
         }
 
         let next_deadline = pacer.next_deadline(Instant::now());
@@ -667,5 +684,69 @@ mod tests {
         let fatal = sync_and_present_with_recovery(&mut surface, &[monitor], frame, &mut errors);
         assert!(fatal.is_err());
         assert_eq!(errors, MAX_CONSECUTIVE_PRESENT_ERRORS);
+    }
+
+    #[test]
+    fn display_change_coalesces_rebuild_and_skips_unchanged_layout_when_not_dirty() {
+        let m1 = Rect::new(0, 0, 1920, 1080);
+        let m2 = Rect::new(0, 0, 2560, 1440);
+        let mut sim = Simulation::new(42);
+        let mut tracker = ScriptedSceneSource {
+            responses: VecDeque::from([
+                Ok(Scene {
+                    monitors: vec![m1],
+                    surfaces: vec![],
+                }),
+                Ok(Scene {
+                    monitors: vec![m2],
+                    surfaces: vec![],
+                }),
+            ]),
+        };
+        let mut surface = MockSurface::new();
+        let mut last_monitors = vec![m1];
+        let mut errors = 0u32;
+
+        // Unchanged monitor layout with overlay_dirty=false skips invalidation/present.
+        handle_display_change(
+            &mut tracker,
+            &mut sim,
+            &mut surface,
+            &mut last_monitors,
+            RunMode::Running,
+            false,
+            &mut errors,
+        )
+        .expect("unchanged display event should succeed");
+        assert_eq!(surface.invalidations, 0);
+        assert!(surface.synced.is_empty());
+
+        // Changed monitor layout with overlay_dirty=true invalidates and rebuilds once.
+        handle_display_change(
+            &mut tracker,
+            &mut sim,
+            &mut surface,
+            &mut last_monitors,
+            RunMode::Running,
+            true,
+            &mut errors,
+        )
+        .expect("changed display event should succeed");
+        assert_eq!(last_monitors, vec![m2]);
+        assert_eq!(surface.invalidations, 1);
+        assert_eq!(surface.synced, vec![vec![m2]]);
+        assert_eq!(surface.presented_drifts.len(), 1);
+    }
+
+    #[test]
+    fn canceled_modal_menu_rebases_pacer_without_catchup_burst() {
+        let t0 = Instant::now();
+        let mut pacer = FramePacer::new(t0);
+        let after_canceled_menu = t0 + Duration::from_secs(4);
+
+        pace_after_commands(&mut pacer, true, after_canceled_menu);
+        assert!(!pacer.pop_sim_step());
+        assert!(!pacer.due_snapshot(after_canceled_menu));
+        assert!(!pacer.due_present(after_canceled_menu));
     }
 }

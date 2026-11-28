@@ -75,7 +75,11 @@ mod tests {
 
     use wf_core::WindowId;
 
-    use crate::tracker::{IdentityTable, WindowIdentity};
+    use crate::monitors::canonicalize_monitors;
+    use crate::tracker::{
+        DestroyedQueue, IdentityTable, LayeredVisibility, MAX_DESTROYED_QUEUE, WindowIdentity,
+        classify_layered_window,
+    };
 
     #[test]
     fn identity_table_retires_destroyed_and_absent_hwnds() {
@@ -156,7 +160,7 @@ mod tests {
             0x8000_0000,
             0,
             true,
-            false,
+            LayeredVisibility::NotLayered,
             "Chrome_WidgetWin_1",
             primary,
             &monitors
@@ -167,7 +171,7 @@ mod tests {
             0x00C4_0000,
             0,
             false,
-            false,
+            LayeredVisibility::NotLayered,
             "MyAppWindow",
             primary,
             &monitors
@@ -176,7 +180,7 @@ mod tests {
             0x00C0_0000, // WS_CAPTION only
             0,
             false,
-            false,
+            LayeredVisibility::NotLayered,
             "CaptionOnlyWindow",
             primary,
             &monitors
@@ -185,7 +189,7 @@ mod tests {
             0x0004_0000, // WS_THICKFRAME only
             0,
             false,
-            false,
+            LayeredVisibility::NotLayered,
             "ThickFrameOnlyWindow",
             primary,
             &monitors
@@ -196,8 +200,19 @@ mod tests {
             0x8000_0000,
             0x0008_0000,
             false,
-            true,
+            LayeredVisibility::Invisible,
             "GhostOverlay",
+            primary,
+            &monitors
+        ));
+
+        // Per-pixel / unknown layered foreground window must NOT suppress.
+        assert!(!crate::tracker::is_true_fullscreen_candidate(
+            0x8000_0000,
+            0x0008_0000,
+            false,
+            LayeredVisibility::PerPixelUnknown,
+            "TranslucentLayeredApp",
             primary,
             &monitors
         ));
@@ -207,7 +222,7 @@ mod tests {
             0x8000_0000,
             0x0008_0020,
             false,
-            false,
+            LayeredVisibility::Invisible,
             "OtherOverlay",
             primary,
             &monitors
@@ -218,11 +233,86 @@ mod tests {
             0x8000_0000,
             0,
             false,
-            false,
+            LayeredVisibility::Opaque,
             "FullscreenGame",
             primary,
             &monitors
         ));
+    }
+
+    #[test]
+    fn layered_classifier_distinguishes_opaque_invisible_and_per_pixel_unknown() {
+        const WS_EX_LAYERED: u32 = 0x0008_0000;
+        const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
+        const LWA_COLORKEY: u32 = 0x0000_0001;
+        const LWA_ALPHA: u32 = 0x0000_0002;
+
+        assert_eq!(
+            classify_layered_window(0, None),
+            LayeredVisibility::NotLayered
+        );
+        assert_eq!(
+            classify_layered_window(WS_EX_LAYERED | WS_EX_TRANSPARENT, Some((255, LWA_ALPHA))),
+            LayeredVisibility::Invisible
+        );
+        assert_eq!(
+            classify_layered_window(WS_EX_LAYERED, Some((0, LWA_ALPHA))),
+            LayeredVisibility::Invisible
+        );
+        assert_eq!(
+            classify_layered_window(WS_EX_LAYERED, None),
+            LayeredVisibility::PerPixelUnknown
+        );
+        assert_eq!(
+            classify_layered_window(WS_EX_LAYERED, Some((180, LWA_ALPHA))),
+            LayeredVisibility::PerPixelUnknown
+        );
+        assert_eq!(
+            classify_layered_window(WS_EX_LAYERED, Some((255, LWA_COLORKEY | LWA_ALPHA))),
+            LayeredVisibility::PerPixelUnknown
+        );
+        assert_eq!(
+            classify_layered_window(WS_EX_LAYERED, Some((255, LWA_ALPHA))),
+            LayeredVisibility::Opaque
+        );
+    }
+
+    #[test]
+    fn destroy_queue_overflow_invalidates_identities_preserving_monotonic_ids() {
+        let mut table = IdentityTable::default();
+        let tracked = WindowIdentity {
+            hwnd: 99999,
+            pid: 55,
+            tid: 9,
+        };
+        let before = table.id_for(tracked);
+
+        let mut queue = DestroyedQueue::default();
+        for h in 1..=(MAX_DESTROYED_QUEUE as isize + 1) {
+            queue.record(h);
+        }
+        queue.drain_into(&mut table);
+
+        let after = table.id_for(tracked);
+        assert!(
+            after > before,
+            "overflow should invalidate known identities while preserving strictly increasing IDs"
+        );
+    }
+
+    #[test]
+    fn canonicalize_monitors_sorts_dedups_and_rejects_empty() {
+        use wf_core::Rect;
+
+        let primary = Rect::new(0, 0, 1920, 1080);
+        let left = Rect::new(-1920, 0, 0, 1080);
+        let empty = Rect::new(10, 10, 10, 50);
+
+        let sorted = canonicalize_monitors(vec![primary, empty, left, primary])
+            .expect("valid monitors should canonicalize");
+        assert_eq!(sorted, vec![left, primary]);
+
+        assert!(canonicalize_monitors(vec![empty]).is_err());
     }
 
     #[cfg(windows)]
@@ -230,7 +320,8 @@ mod tests {
     fn desktop_tracker_snapshot_succeeds_with_monitors() {
         use wf_core::SceneSource;
 
-        crate::init_dpi_awareness();
+        let dpi_ok = crate::init_dpi_awareness();
+        assert!(dpi_ok, "expected Per-Monitor DPI awareness on Windows");
         let mut tracker = crate::DesktopTracker::new().expect("DesktopTracker::new should succeed");
         let scene = tracker
             .snapshot()
@@ -241,7 +332,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn monitor_enumeration_returns_non_empty_physical_monitors() {
-        crate::init_dpi_awareness();
+        let dpi_ok = crate::init_dpi_awareness();
+        assert!(dpi_ok, "expected Per-Monitor DPI awareness on Windows");
         let monitors = crate::enumerate_monitors().expect("monitor enumeration should succeed");
         assert!(!monitors.is_empty());
         assert!(monitors.iter().all(|m| !m.is_empty()));

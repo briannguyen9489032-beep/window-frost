@@ -17,6 +17,83 @@ pub(crate) struct WindowIdentity {
     pub tid: u32,
 }
 
+pub(crate) const MAX_DESTROYED_QUEUE: usize = 4096;
+
+/// Out-of-context HWND destroy buffer with fail-closed overflow invalidation.
+#[derive(Debug, Default)]
+pub(crate) struct DestroyedQueue {
+    hwnds: HashSet<isize>,
+    overflowed: bool,
+}
+
+impl DestroyedQueue {
+    pub fn record(&mut self, hwnd: isize) {
+        if hwnd == 0 || self.overflowed {
+            return;
+        }
+        if self.hwnds.len() < MAX_DESTROYED_QUEUE {
+            self.hwnds.insert(hwnd);
+        } else {
+            self.overflowed = true;
+        }
+    }
+
+    pub fn drain_into(&mut self, identities: &mut IdentityTable) {
+        if self.overflowed {
+            self.hwnds.clear();
+            self.overflowed = false;
+            identities.invalidate_all_retaining_counter();
+            return;
+        }
+        if !self.hwnds.is_empty() {
+            let drained: Vec<isize> = self.hwnds.drain().collect();
+            identities.retire_hwnds(&drained);
+        }
+    }
+}
+
+/// Opacity classification of a top-level window for settling and fullscreen suppression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LayeredVisibility {
+    NotLayered,
+    Opaque,
+    Invisible,
+    PerPixelUnknown,
+}
+
+/// Classifies layered windows cleanly, distinguishing per-pixel `UpdateLayeredWindow` surfaces
+/// (`attrs == None`) from opaque or explicitly zero-alpha windows.
+pub(crate) const fn classify_layered_window(
+    ex_style: u32,
+    attrs: Option<(u8, u32)>,
+) -> LayeredVisibility {
+    const WS_EX_LAYERED_BIT: u32 = 0x0008_0000;
+    const WS_EX_TRANSPARENT_BIT: u32 = 0x0000_0020;
+    const LWA_COLORKEY_BIT: u32 = 0x0000_0001;
+    const LWA_ALPHA_BIT: u32 = 0x0000_0002;
+
+    if (ex_style & WS_EX_LAYERED_BIT) == 0 {
+        return LayeredVisibility::NotLayered;
+    }
+    if (ex_style & WS_EX_TRANSPARENT_BIT) != 0 {
+        return LayeredVisibility::Invisible;
+    }
+    match attrs {
+        Some((alpha, flags)) => {
+            if (flags & LWA_ALPHA_BIT) != 0 && alpha == 0 {
+                LayeredVisibility::Invisible
+            } else if (flags & LWA_COLORKEY_BIT) != 0
+                || ((flags & LWA_ALPHA_BIT) != 0 && alpha < 255)
+            {
+                LayeredVisibility::PerPixelUnknown
+            } else {
+                LayeredVisibility::Opaque
+            }
+        }
+        None => LayeredVisibility::PerPixelUnknown,
+    }
+}
+
 /// Allocates monotonic `WindowId`s and retires identities when absent or destroyed.
 #[derive(Debug, Default)]
 pub(crate) struct IdentityTable {
@@ -31,6 +108,10 @@ impl IdentityTable {
         }
         self.known
             .retain(|identity, _| !destroyed_hwnds.contains(&identity.hwnd));
+    }
+
+    pub fn invalidate_all_retaining_counter(&mut self) {
+        self.known.clear();
     }
 
     pub fn id_for(&mut self, identity: WindowIdentity) -> WindowId {
@@ -53,7 +134,7 @@ pub(crate) fn is_true_fullscreen_candidate(
     style: u32,
     ex_style: u32,
     is_zoomed: bool,
-    is_zero_alpha_layered: bool,
+    layered_visibility: LayeredVisibility,
     class_name: &str,
     rect: Rect,
     monitors: &[Rect],
@@ -63,7 +144,12 @@ pub(crate) fn is_true_fullscreen_candidate(
     const WS_EX_LAYERED_BIT: u32 = 0x0008_0000;
     const WS_EX_TRANSPARENT_BIT: u32 = 0x0000_0020;
 
-    if is_zoomed || is_zero_alpha_layered {
+    if is_zoomed
+        || matches!(
+            layered_visibility,
+            LayeredVisibility::Invisible | LayeredVisibility::PerPixelUnknown
+        )
+    {
         return false;
     }
     if (style & WS_CAPTION_BITS) == WS_CAPTION_BITS || (style & WS_THICKFRAME_BIT) != 0 {
@@ -123,25 +209,40 @@ mod imp {
         GetClassNameW, GetDesktopWindow, GetForegroundWindow, GetLayeredWindowAttributes,
         GetShellWindow, GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
         GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
-        LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT,
+        LAYERED_WINDOW_ATTRIBUTES_FLAGS, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT,
         WINEVENT_SKIPOWNPROCESS, WS_CHILD, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+        WS_EX_TOOLWINDOW,
     };
 
     use super::{
-        IdentityTable, WindowIdentity, filter_fullscreen_monitors, is_true_fullscreen_candidate,
+        DestroyedQueue, IdentityTable, LayeredVisibility, WindowIdentity, classify_layered_window,
+        filter_fullscreen_monitors, is_true_fullscreen_candidate,
     };
     use crate::error::Win32Error;
     use crate::monitors::enumerate_monitors;
 
     const MAX_TRAVERSAL_STEPS: usize = 4096;
     const MAX_TRAVERSAL_RETRIES: usize = 3;
-    const MAX_DESTROYED_QUEUE: usize = 4096;
 
-    static DESTROYED_HWNDS: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
+    static DESTROYED_HWNDS: OnceLock<Mutex<DestroyedQueue>> = OnceLock::new();
 
-    fn destroyed_queue() -> &'static Mutex<HashSet<isize>> {
-        DESTROYED_HWNDS.get_or_init(|| Mutex::new(HashSet::new()))
+    fn destroyed_queue() -> &'static Mutex<DestroyedQueue> {
+        DESTROYED_HWNDS.get_or_init(|| Mutex::new(DestroyedQueue::default()))
+    }
+
+    fn read_layered_attrs(hwnd: HWND, ex_style: u32) -> Option<(u8, u32)> {
+        if (ex_style & WS_EX_LAYERED.0) == 0 {
+            return None;
+        }
+        let mut alpha = 255u8;
+        let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+        if unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)) }
+            .is_ok()
+        {
+            Some((alpha, flags.0))
+        } else {
+            None
+        }
     }
 
     unsafe extern "system" fn on_object_destroy(
@@ -158,9 +259,8 @@ mod imp {
             && id_child == 0
             && !hwnd.0.is_null()
             && let Ok(mut queue) = destroyed_queue().lock()
-            && queue.len() < MAX_DESTROYED_QUEUE
         {
-            queue.insert(hwnd.0 as isize);
+            queue.record(hwnd.0 as isize);
         }
     }
 
@@ -197,11 +297,8 @@ mod imp {
         }
 
         fn drain_destroyed(&mut self) {
-            if let Ok(mut queue) = destroyed_queue().lock()
-                && !queue.is_empty()
-            {
-                let drained: Vec<isize> = queue.drain().collect();
-                self.identities.retire_hwnds(&drained);
+            if let Ok(mut queue) = destroyed_queue().lock() {
+                queue.drain_into(&mut self.identities);
             }
         }
 
@@ -342,21 +439,12 @@ mod imp {
             }
 
             let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
-            if (ex_style & WS_EX_LAYERED.0) != 0 {
-                if (ex_style & WS_EX_TRANSPARENT.0) != 0 {
-                    return None;
-                }
-                let mut alpha = 255u8;
-                let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
-                if unsafe {
-                    GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags))
-                }
-                .is_ok()
-                    && (flags & LWA_ALPHA) != LAYERED_WINDOW_ATTRIBUTES_FLAGS(0)
-                    && alpha == 0
-                {
-                    return None;
-                }
+            let layered_vis = classify_layered_window(ex_style, read_layered_attrs(hwnd, ex_style));
+            if matches!(
+                layered_vis,
+                LayeredVisibility::Invisible | LayeredVisibility::PerPixelUnknown
+            ) {
+                return None;
             }
 
             let class_name = read_class_name(hwnd);
@@ -419,22 +507,14 @@ mod imp {
             let style = unsafe { GetWindowLongPtrW(fg, GWL_STYLE) } as u32;
             let ex_style = unsafe { GetWindowLongPtrW(fg, GWL_EXSTYLE) } as u32;
             let is_zoomed = unsafe { IsZoomed(fg).as_bool() };
-            let is_zero_alpha_layered = if (ex_style & WS_EX_LAYERED.0) != 0 {
-                let mut alpha = 255u8;
-                let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
-                unsafe { GetLayeredWindowAttributes(fg, None, Some(&mut alpha), Some(&mut flags)) }
-                    .is_ok()
-                    && (flags & LWA_ALPHA) != LAYERED_WINDOW_ATTRIBUTES_FLAGS(0)
-                    && alpha == 0
-            } else {
-                false
-            };
+            let layered_visibility =
+                classify_layered_window(ex_style, read_layered_attrs(fg, ex_style));
             let rect = read_physical_bounds(fg)?;
             is_true_fullscreen_candidate(
                 style,
                 ex_style,
                 is_zoomed,
-                is_zero_alpha_layered,
+                layered_visibility,
                 &cls,
                 rect,
                 monitors,
