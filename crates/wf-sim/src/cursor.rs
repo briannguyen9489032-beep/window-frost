@@ -197,6 +197,22 @@ impl CursorBrushEngine {
         rng: &mut SplitMix64,
         out_spray: &mut Vec<BrushedParticle>,
     ) -> u32 {
+        self.brush_drift_columns_with_caps(owner_left, owner_top, cells, None, rng, out_spray)
+    }
+
+    /// Carves a smooth crater into `cells`, redistributes displaced powder onto adjacent furrow
+    /// shoulders capped by `caps`, appends brushed spray particles into `out_spray`, and returns
+    /// total removed drift mass.
+    pub fn brush_drift_columns_with_caps(
+        &self,
+        owner_left: i32,
+        owner_top: i32,
+        cells: &mut [u8],
+        caps: Option<&[u8]>,
+        rng: &mut SplitMix64,
+        out_spray: &mut Vec<BrushedParticle>,
+    ) -> u32 {
+        const SPRAY_SPRITES: [u8; 4] = [0, 2, 5, 6];
         if !self.active || !self.has_sweep || self.speed <= 0.0 || cells.is_empty() {
             return 0;
         }
@@ -284,7 +300,7 @@ impl CursorBrushEngine {
                     vx,
                     vy,
                     radius: rng.range_f32(1.5, 3.6),
-                    sprite: (rng.next_u64() & 3) as u8,
+                    sprite: SPRAY_SPRITES[(rng.next_u64() & 3) as usize],
                     alpha: rng.range_f32(180.0, 240.0).round() as u8,
                     ttl: max_ttl,
                     max_ttl,
@@ -292,6 +308,22 @@ impl CursorBrushEngine {
                 spawned += 1;
             }
             carved_cols += 1;
+        }
+
+        if removed_mass >= 4 {
+            let rim_mass = ((removed_mass * 28) / 100).max(2);
+            let lead_mass = (rim_mass * 65) / 100;
+            let trail_mass = rim_mass.saturating_sub(lead_mass);
+            let default_cap = max_h.saturating_add(4);
+            let left_range = col_start.saturating_sub(8)..col_start;
+            let right_range = col_end..(col_end + 8).min(cells.len());
+            let (left_mass, right_mass) = if self.vx >= 0.0 {
+                (trail_mass, lead_mass)
+            } else {
+                (lead_mass, trail_mass)
+            };
+            deposit_rim_shoulder(cells, caps, left_range, true, default_cap, left_mass);
+            deposit_rim_shoulder(cells, caps, right_range, false, default_cap, right_mass);
         }
 
         removed_mass
@@ -336,6 +368,49 @@ impl CursorBrushEngine {
         let cx0 = self.prev_x + t_min * dx;
         let cx1 = self.prev_x + t_max * dx;
         Some((cx0.min(cx1), cx0.max(cx1)))
+    }
+}
+
+fn deposit_rim_shoulder(
+    cells: &mut [u8],
+    caps: Option<&[u8]>,
+    range: std::ops::Range<usize>,
+    from_right_end: bool,
+    default_cap: u8,
+    mut mass: u32,
+) {
+    let len = range.len();
+    if len == 0 || mass == 0 {
+        return;
+    }
+    while mass > 0 {
+        let mut added_any = false;
+        for step in 0..len {
+            if mass == 0 {
+                break;
+            }
+            let idx = if from_right_end {
+                range.end - 1 - step
+            } else {
+                range.start + step
+            };
+            let cap = caps
+                .and_then(|c| c.get(idx).copied())
+                .unwrap_or(default_cap);
+            if cap == 0 || cells[idx] >= cap {
+                continue;
+            }
+            cells[idx] += 1;
+            mass -= 1;
+            added_any = true;
+            if step == 0 && len >= 3 && mass > 0 && cells[idx] < cap {
+                cells[idx] += 1;
+                mass -= 1;
+            }
+        }
+        if !added_any {
+            break;
+        }
     }
 }
 
@@ -513,6 +588,56 @@ mod tests {
         assert_eq!(
             engine.flake_wake_impulse(500.0, 500.0, DepthLayer::Near),
             (0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn brushing_plows_raised_snow_rim_respecting_caps() {
+        let mut engine = CursorBrushEngine::new();
+        let mut rng = SplitMix64::new(99);
+        let mut cells = vec![10u8; 160];
+        let mut caps = vec![16u8; 160];
+        // Occluded edge columns stay at cap=0 and height=0.
+        for i in 0..10 {
+            cells[i] = 0;
+            caps[i] = 0;
+        }
+        let mut spray = Vec::new();
+
+        engine.update_sample(
+            Some(CursorSample {
+                x: 160,
+                y: 94,
+                active: true,
+            }),
+            1.0 / 60.0,
+        );
+        engine.update_sample(
+            Some(CursorSample {
+                x: 200,
+                y: 96,
+                active: true,
+            }),
+            1.0 / 60.0,
+        );
+
+        let removed = engine.brush_drift_columns_with_caps(
+            100,
+            100,
+            &mut cells,
+            Some(&caps),
+            &mut rng,
+            &mut spray,
+        );
+        assert!(removed > 0);
+        assert!(cells[80] < 10, "center trough must be carved below 10");
+        assert!(
+            cells[10..160].iter().any(|&h| h > 10 && h <= 16),
+            "expected raised plowed snow rim adjacent to brushed crater"
+        );
+        assert!(
+            cells[0..10].iter().all(|&h| h == 0),
+            "zero-cap occluded columns must stay strictly zero"
         );
     }
 }

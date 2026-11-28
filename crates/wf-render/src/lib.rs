@@ -8,7 +8,9 @@ mod sprites;
 pub mod toy;
 
 use sprites::{SPRITE_COUNT, SPRITE_SIZE, SpriteMask, build_sprites, flake_tint_bgr};
-use wf_core::{BgraTarget, DirtyRegionState, Flake, Frame, Rasterizer, Rect, WinterTheme};
+use wf_core::{
+    BgraTarget, DepthLayer, DirtyRegionState, Flake, Frame, Rasterizer, Rect, WinterTheme,
+};
 
 /// Tracks the previous rendered bounding box in target pixel coordinates so redundant
 /// full-frame buffer clears can be skipped on sparse updates.
@@ -63,6 +65,21 @@ impl SoftwareRasterizer {
         let sprite = &self.sprites[(flake.sprite as usize) % SPRITE_COUNT];
         let inv_diam = 1.0 / (2.0 * r);
         let (tint_b, tint_g, tint_r) = flake_tint_bgr(theme, flake.depth, flake.sprite);
+        let effective_alpha = if flake.depth == DepthLayer::Mid
+            && matches!(flake.sprite % 8, 1 | 2 | 3 | 4 | 5 | 7)
+            && flake.flutter_phase_rad.is_finite()
+        {
+            // Exact 1.0 when flutter_phase_rad == 0.0, gently shimmers 0.86..1.0 during flight.
+            let shimmer = 1.0 - 0.14 * (0.5 - 0.5 * flake.flutter_phase_rad.cos());
+            (f32::from(flake.alpha) * shimmer).round().clamp(0.0, 255.0) as u8
+        } else {
+            flake.alpha
+        };
+        let (shadow_weight, sb, sg, sr) = match flake.depth {
+            DepthLayer::Near => (34u16, 196u8, 168u8, 144u8),
+            DepthLayer::Mid => (52u16, 182u8, 152u8, 128u8),
+            DepthLayer::Far => (44u16, 188u8, 162u8, 138u8),
+        };
         let has_shadow = r >= 1.2;
         let rot = if flake.rotation_rad.is_finite() && flake.rotation_rad.abs() > 1e-4 {
             let (s, c) = flake.rotation_rad.sin_cos();
@@ -98,21 +115,22 @@ impl SoftwareRasterizer {
                     continue;
                 }
 
-                let src_a = ((u16::from(mask_alpha) * u16::from(flake.alpha) + 127) / 255) as u8;
+                let src_a =
+                    ((u16::from(mask_alpha) * u16::from(effective_alpha) + 127) / 255) as u8;
                 if src_a == 0 {
                     continue;
                 }
 
                 if has_shadow && lx + 1 < target_w && ly + 1 < target_h {
-                    let shadow_a = ((u16::from(src_a) * 72 + 127) / 255) as u8;
+                    let shadow_a = ((u16::from(src_a) * shadow_weight + 127) / 255) as u8;
                     if shadow_a > 0 {
                         let shadow_offset =
                             (ly as usize + 1) * target.stride + (lx as usize + 1) * 4;
                         blend_premul_bgra(
                             &mut target.bytes[shadow_offset..shadow_offset + 4],
-                            168,
-                            134,
-                            108,
+                            sb,
+                            sg,
+                            sr,
                             shadow_a,
                         );
                     }
@@ -143,6 +161,11 @@ impl SoftwareRasterizer {
             frame.theme,
             &mut self.frost_cache,
         );
+        for flake in frame.flakes {
+            if flake.depth == DepthLayer::Far {
+                self.draw_flake(flake, frame.theme, target);
+            }
+        }
         for ic in frame.icicles {
             icicle::draw_icicle_with_theme(ic, frame.theme, target);
         }
@@ -165,7 +188,9 @@ impl SoftwareRasterizer {
             toy::draw_snowman_scaled(snowman, ui_scale, target);
         }
         for flake in frame.flakes {
-            self.draw_flake(flake, frame.theme, target);
+            if flake.depth != DepthLayer::Far {
+                self.draw_flake(flake, frame.theme, target);
+            }
         }
     }
 
@@ -2031,5 +2056,156 @@ mod tests {
         let micro_px = &micro_bytes[shadow_off..shadow_off + 4];
         assert!(far_px[3] > 0 && far_px[0] >= far_px[2]);
         assert_eq!(micro_px[3], 0);
+    }
+
+    #[test]
+    fn far_flakes_render_behind_drifts_while_near_flakes_render_in_front() {
+        use wf_core::{DepthLayer, WinterTheme};
+
+        let mut raster = SoftwareRasterizer::new();
+        let screen = Rect::new(0, 0, 64, 48);
+        let stride = 64 * 4;
+        let heights = [14u8; 40];
+        let drifts = [DriftSegment {
+            owner: WindowId(33),
+            x0: 10,
+            y: 34,
+            contour_start: 0,
+            contour_len: heights.len() as u32,
+        }];
+
+        let mut drift_only = vec![0u8; 48 * stride];
+        let mut with_far = vec![0u8; 48 * stride];
+        let mut with_near = vec![0u8; 48 * stride];
+
+        let base_frame = Frame {
+            drifts: &drifts,
+            drift_contour: &heights,
+            theme: WinterTheme::HolidaySparkle,
+            ..Frame::empty()
+        };
+        raster.draw(
+            base_frame,
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut drift_only,
+            },
+        );
+
+        let far_flake = [Flake {
+            x: 30.0,
+            y: 26.0,
+            radius: 4.0,
+            sprite: 1,
+            alpha: 240,
+            depth: DepthLayer::Far,
+            rotation_rad: 0.0,
+            flutter_phase_rad: 0.0,
+        }];
+        raster.draw(
+            Frame {
+                flakes: &far_flake,
+                ..base_frame
+            },
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut with_far,
+            },
+        );
+
+        let near_flake = [Flake {
+            depth: DepthLayer::Near,
+            ..far_flake[0]
+        }];
+        raster.draw(
+            Frame {
+                flakes: &near_flake,
+                ..base_frame
+            },
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut with_near,
+            },
+        );
+
+        assert_premul_invariant(&with_far);
+        assert_premul_invariant(&with_near);
+
+        let l1_diff = |a: &[u8], b: &[u8]| -> u64 {
+            a.iter()
+                .zip(b.iter())
+                .map(|(&x, &y)| u64::from(x.abs_diff(y)))
+                .sum()
+        };
+        let far_delta = l1_diff(&with_far, &drift_only);
+        let near_delta = l1_diff(&with_near, &drift_only);
+        assert!(
+            near_delta > far_delta * 4,
+            "expected Near flake over drift to stand out far more than Far flake occluded behind drift (near={near_delta}, far={far_delta})"
+        );
+    }
+
+    #[test]
+    fn mid_crystal_flutter_phase_modulates_shimmer_cleanly() {
+        use wf_core::DepthLayer;
+
+        let mut raster = SoftwareRasterizer::new();
+        let screen = Rect::new(0, 0, 24, 24);
+        let stride = 24 * 4;
+        let mut bright_bytes = vec![0u8; 24 * stride];
+        let mut dim_bytes = vec![0u8; 24 * stride];
+
+        let bright_flake = Flake {
+            x: 12.0,
+            y: 12.0,
+            radius: 4.0,
+            sprite: 1,
+            alpha: 220,
+            depth: DepthLayer::Mid,
+            rotation_rad: 0.0,
+            flutter_phase_rad: 0.0,
+        };
+        let dim_flake = Flake {
+            flutter_phase_rad: std::f32::consts::PI,
+            ..bright_flake
+        };
+
+        raster.draw(
+            Frame {
+                flakes: &[bright_flake],
+                ..Frame::empty()
+            },
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut bright_bytes,
+            },
+        );
+        raster.draw(
+            Frame {
+                flakes: &[dim_flake],
+                ..Frame::empty()
+            },
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut dim_bytes,
+            },
+        );
+
+        assert_premul_invariant(&bright_bytes);
+        assert_premul_invariant(&dim_bytes);
+
+        let alpha_sum = |buf: &[u8]| -> u64 {
+            buf.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|px| u64::from(px[3]))
+                .sum()
+        };
+        assert!(alpha_sum(&bright_bytes) > alpha_sum(&dim_bytes));
     }
 }

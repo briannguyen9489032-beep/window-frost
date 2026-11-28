@@ -401,10 +401,11 @@ impl Simulation {
                     if owner.moving {
                         continue;
                     }
-                    let _ = self.cursor_brush.brush_drift_columns(
+                    let _ = self.cursor_brush.brush_drift_columns_with_caps(
                         owner.rect.left,
                         owner.rect.top,
                         &mut owner.cells,
+                        Some(&owner.caps),
                         &mut self.rng,
                         &mut self.scratch_brush_spray,
                     );
@@ -1291,8 +1292,18 @@ impl Simulation {
             } else {
                 (0.0, 0.0)
             };
-            let next_x = prev_x + (flake.vx + sway + wind_vx + wake_vx) * dt;
-            let next_y = prev_y + (flake.vy + wake_vy) * dt;
+            let flutter_vx = if auto_spawn {
+                (flake.flutter_phase * 0.73 + flake.sway_phase).cos() * (flake.sway_amp * 0.62)
+            } else {
+                0.0
+            };
+            let flutter_y_scale = if auto_spawn {
+                1.0 + 0.22 * flake.flutter_phase.sin()
+            } else {
+                1.0
+            };
+            let next_x = prev_x + (flake.vx + sway + flutter_vx + wind_vx + wake_vx) * dt;
+            let next_y = prev_y + (flake.vy * flutter_y_scale + wake_vy) * dt;
             flake.rotation_rad =
                 (flake.rotation_rad + flake.rot_speed * dt).rem_euclid(std::f32::consts::TAU);
             flake.flutter_phase =
@@ -1302,14 +1313,27 @@ impl Simulation {
             if !flake.pass_through && next_y > prev_y {
                 let dy = next_y - prev_y;
                 for (ledge_idx, ledge) in self.exposed_ledges.iter().enumerate() {
-                    if self
-                        .owners
-                        .get(&ledge.owner)
-                        .is_some_and(|owner| owner.moving)
-                    {
+                    let owner_ref = self.owners.get(&ledge.owner);
+                    if owner_ref.is_some_and(|owner| owner.moving) {
                         continue;
                     }
-                    let ledge_y = ledge.y as f32;
+                    let crest_h = if auto_spawn {
+                        owner_ref.map_or(0, |owner| {
+                            let approx_x = (prev_x.floor() as i32).clamp(ledge.x0, ledge.x1 - 1);
+                            let idx = (i64::from(approx_x) - i64::from(owner.rect.left))
+                                .clamp(0, owner.cells.len().saturating_sub(1) as i64)
+                                as usize;
+                            owner
+                                .cells
+                                .get(idx)
+                                .copied()
+                                .unwrap_or(0)
+                                .min(ledge.max_height)
+                        })
+                    } else {
+                        0
+                    };
+                    let ledge_y = (ledge.y - i32::from(crest_h)) as f32;
                     if prev_y <= ledge_y && next_y >= ledge_y {
                         let t = ((ledge_y - prev_y) / dy).clamp(0.0, 1.0);
                         let cross_x = prev_x + t * (next_x - prev_x);
@@ -1464,8 +1488,19 @@ impl Simulation {
         let size_scale = (self.app_config.flake_size * self.display_scale).clamp(0.5, 3.0);
         let base_radius = profile.sample_radius(self.rng.next_f32());
         let radius = base_radius * size_scale;
-        let sprite = (self.rng.next_u64() & 7) as u8;
-        let alpha = profile.sample_alpha(self.rng.next_f32());
+        const NEAR_SPRITES: [u8; 8] = [0, 0, 0, 0, 6, 6, 6, 5];
+        const MID_SPRITES: [u8; 8] = [1, 2, 3, 4, 5, 7, 1, 6];
+        const FAR_SPRITES: [u8; 4] = [0, 3, 0, 6];
+        let sprite = match depth {
+            DepthLayer::Near => NEAR_SPRITES[(self.rng.next_u64() & 7) as usize],
+            DepthLayer::Mid => MID_SPRITES[(self.rng.next_u64() & 7) as usize],
+            DepthLayer::Far => FAR_SPRITES[(self.rng.next_u64() & 3) as usize],
+        };
+        let raw_alpha = profile.sample_alpha(self.rng.next_f32());
+        let alpha = match depth {
+            DepthLayer::Near => ((u16::from(raw_alpha) * 82) / 100).clamp(172, 224) as u8,
+            DepthLayer::Mid | DepthLayer::Far => raw_alpha,
+        };
         let pass_through = self.rng.next_f32() < profile.pass_through_prob;
         let rotation_rad = self.rng.range_f32(0.0, std::f32::consts::TAU);
         let rot_speed = self.rng.range_f32(-0.9, 0.9);
@@ -4947,6 +4982,89 @@ mod tests {
         assert!(
             !sim.detached.is_empty(),
             "covering an active snowbank should emit displaced powder puffs"
+        );
+    }
+
+    #[test]
+    fn depth_aware_spawning_uses_soft_bokeh_for_near_and_crystals_for_mid() {
+        let mut sim = Simulation::new(2026);
+        let win = WindowId(1);
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface::app(win, Rect::new(100, 120, 600, 420), true)],
+            cursor: None,
+        });
+
+        let frame = sim.frame();
+        assert!(!frame.flakes.is_empty());
+
+        let mut near_count = 0usize;
+        let mut far_count = 0usize;
+        let mut mid_crisp_crystals = 0usize;
+        for flake in frame.flakes {
+            match flake.depth {
+                DepthLayer::Near => {
+                    near_count += 1;
+                    assert!(
+                        [0, 5, 6].contains(&flake.sprite),
+                        "expected soft bokeh/puff sprite for Near depth, got {}",
+                        flake.sprite
+                    );
+                    assert!(
+                        (172..=224).contains(&flake.alpha),
+                        "expected translucent foreground bokeh alpha, got {}",
+                        flake.alpha
+                    );
+                }
+                DepthLayer::Far => {
+                    far_count += 1;
+                    assert!(
+                        [0, 3, 6].contains(&flake.sprite),
+                        "expected delicate distant sprite for Far depth, got {}",
+                        flake.sprite
+                    );
+                }
+                DepthLayer::Mid => {
+                    if [1, 2, 4, 7].contains(&flake.sprite) {
+                        mid_crisp_crystals += 1;
+                    }
+                }
+            }
+        }
+        assert!(near_count > 0 && far_count > 0);
+        assert!(
+            mid_crisp_crystals > 0,
+            "expected varied crisp crystals across Mid depth layer"
+        );
+    }
+
+    #[test]
+    fn live_flakes_land_at_visible_drift_crest_height() {
+        let mut sim = Simulation::new(777);
+        sim.set_runtime_density_scale(0.0);
+        let win = WindowId(55);
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface::app(win, Rect::new(100, 220, 500, 500), true)],
+            cursor: None,
+        });
+        if let Some(owner) = sim.owners.get_mut(&win) {
+            owner.cells.fill(14);
+        }
+        let initial_mass = sim.owner_drift_mass(win);
+        assert_eq!(initial_mass, 400 * 14);
+
+        // Spawn at y=204 moving +4 px in 1 step -> crosses visible crest (220 - 14 = 206) without reaching y=220.
+        sim.spawn_ambient_flake(test_flake(250.0, 204.0), 0.0, 120.0);
+        sim.step(1.0 / 30.0);
+
+        assert!(
+            sim.owner_drift_mass(win) > initial_mass,
+            "expected live flake to settle on visible crest at y=206"
+        );
+        assert!(
+            sim.frame().flakes.iter().all(|f| f.y < 0.0),
+            "expected landed live flake to respawn above monitor top before reaching bare ledge y=220"
         );
     }
 }
