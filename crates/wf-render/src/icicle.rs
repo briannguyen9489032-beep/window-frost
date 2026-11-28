@@ -130,6 +130,8 @@ pub fn draw_icicle_with_theme(icicle: &Icicle, theme: WinterTheme, target: &mut 
 
     let glint_wave = 0.5 + 0.5 * f64::from(icicle.glint_phase_rad).sin();
     let glint_pulse = glint_wave.powf(2.4);
+    let ring_phase = ((icicle.owner.0 ^ u64::from(icicle.x.to_bits())) & 0xFF) as f64
+        * (std::f64::consts::TAU / 256.0);
     let tip_y = local_bottom - (1.0_f64).min(len * 0.25);
     let tip_radius = 1.45_f64;
     let alpha_scale = f64::from(icicle.alpha) / 255.0;
@@ -144,10 +146,24 @@ pub fn draw_icicle_with_theme(icicle: &Icicle, theme: WinterTheme, target: &mut 
         }
 
         let t = ((py - local_top) / len).clamp(0.0, 1.0);
-        // Subtle crystalline growth-ring modulation along the body, fading cleanly near root/tip.
-        let ripple =
-            1.0 + 0.055 * (t * std::f64::consts::PI * 5.0).sin() * (1.0 - t) * t.min(0.25) * 4.0;
-        let hw = (tip_half + (root_half - tip_half) * (1.0 - t).powf(0.86)) * ripple;
+        // Subtle frozen root meniscus collar + two-harmonic organic drip-ring modulation.
+        let root_collar = if t < 0.15 {
+            1.0 + 0.075 * (1.0 - t / 0.15).powi(2)
+        } else {
+            1.0
+        };
+        let drip_mod = 1.0
+            + (0.048 * (t * std::f64::consts::PI * 5.0 + ring_phase).sin()
+                + 0.025 * (t * std::f64::consts::PI * 9.0 - ring_phase * 1.3).cos())
+                * (1.0 - t)
+                * (t / 0.22).min(1.0);
+        let width_mod = (drip_mod * root_collar).clamp(0.93, 1.08);
+        let hw = (tip_half + (root_half - tip_half) * (1.0 - t).powf(0.86)) * width_mod;
+        let root_frost = if t < 0.10 {
+            (1.0 - t / 0.10).powi(2) * 0.35
+        } else {
+            0.0
+        };
         let row_offset = (ly as usize) * target.stride;
 
         for lx in x0..x1 {
@@ -179,7 +195,8 @@ pub fn draw_icicle_with_theme(icicle: &Icicle, theme: WinterTheme, target: &mut 
                 icicle_facet_colors(theme, shadow_t, tip_glint);
 
             let spec =
-                (left_ridge * 0.90 + left_rim + right_refract + tip_glint * 1.15).clamp(0.0, 1.0);
+                (left_ridge * 0.90 + left_rim + right_refract + tip_glint * 1.15 + root_frost)
+                    .clamp(0.0, 1.0);
             let r = (base_r + (spec_r - base_r) * spec)
                 .clamp(0.0, 255.0)
                 .round() as u8;

@@ -305,18 +305,23 @@ impl CascadeEngine {
         }
 
         let mass_per_clump = TARGET_CLUMP_MASS.max(total_mass.div_ceil(remaining_cap as u32));
+        let mut next_target = ((mass_per_clump as f32) * rng.range_f32(0.75, 1.25))
+            .round()
+            .max(1.0) as u32;
         let mut acc_mass = 0u32;
         let mut weighted_x = 0.0_f32;
 
         let flush = |engine: &mut Self, mass: &mut u32, wx: &mut f32, rng: &mut SplitMix64| {
             if *mass > 0 && engine.clumps.len() < MAX_CLUMPS {
                 let center_x = left_x as f32 + (*wx / *mass as f32) + 0.5;
+                let spawn_x = center_x + rng.range_f32(-3.5, 3.5);
+                let spawn_y = top_y as f32 + rng.range_f32(-7.0, 2.0);
                 engine.push_clump(
-                    center_x,
-                    top_y as f32,
+                    spawn_x,
+                    spawn_y,
                     *mass,
-                    rng.range_f32(-28.0, 28.0),
-                    rng.range_f32(25.0, 75.0),
+                    rng.range_f32(-42.0, 42.0),
+                    rng.range_f32(8.0, 96.0),
                     rng,
                 );
             }
@@ -331,19 +336,30 @@ impl CascadeEngine {
             if height == 0 {
                 if acc_mass > 0 {
                     flush(self, &mut acc_mass, &mut weighted_x, rng);
+                    next_target = ((mass_per_clump as f32) * rng.range_f32(0.75, 1.25))
+                        .round()
+                        .max(1.0) as u32;
                 }
                 continue;
             }
 
             let mut rem = u32::from(height);
             while rem > 0 && self.clumps.len() < MAX_CLUMPS {
-                let need = mass_per_clump.saturating_sub(acc_mass).max(1);
+                let target_here = next_target.min(
+                    total_mass
+                        .div_ceil((MAX_CLUMPS.saturating_sub(self.clumps.len())).max(1) as u32)
+                        .max(next_target),
+                );
+                let need = target_here.saturating_sub(acc_mass).max(1);
                 let take = rem.min(need);
                 acc_mass += take;
                 weighted_x += (idx as f32) * (take as f32);
                 rem -= take;
-                if acc_mass >= mass_per_clump {
+                if acc_mass >= target_here {
                     flush(self, &mut acc_mass, &mut weighted_x, rng);
+                    next_target = ((mass_per_clump as f32) * rng.range_f32(0.75, 1.25))
+                        .round()
+                        .max(1.0) as u32;
                 }
             }
         }
@@ -805,5 +821,36 @@ mod tests {
         assert!(landed_hits > 0);
         assert_eq!(landed_mass, 400);
         assert_eq!(engine.clump_count(), 0);
+    }
+
+    #[test]
+    fn closed_pile_avalanche_staggers_vertical_positions_and_velocities() {
+        let mut rng = SplitMix64::new(31415);
+        let mut engine = CascadeEngine::new();
+        let pile = vec![12u8; 160];
+        engine.spawn_from_closed_pile(200, 100, &pile, &mut rng);
+
+        let mut frame_clumps = Vec::new();
+        engine.fill_frame_clumps(&mut frame_clumps);
+        assert!(frame_clumps.len() >= 8);
+
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let mut radii = Vec::with_capacity(frame_clumps.len());
+        for c in &frame_clumps {
+            min_y = min_y.min(c.y);
+            max_y = max_y.max(c.y);
+            radii.push(c.radius);
+        }
+        assert!(
+            max_y - min_y >= 4.0,
+            "expected staggered initial avalanche vertical positions, got min_y={min_y:.2}, max_y={max_y:.2}"
+        );
+        let min_r = radii.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_r = radii.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            max_r - min_r >= 0.4,
+            "expected varied avalanche clump sizes, got min_r={min_r:.2}, max_r={max_r:.2}"
+        );
     }
 }

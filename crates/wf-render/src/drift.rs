@@ -8,6 +8,13 @@ const COLOR_UPPER: [f64; 3] = [244.0, 250.0, 255.0]; // #F4FAFF
 const COLOR_LOWER: [f64; 3] = [176.0, 206.0, 240.0]; // #B0CEF0
 const COLOR_BASE: [f64; 3] = [124.0, 164.0, 212.0]; // #7CA4D4
 
+/// Minimum drift segment width in columns required to render a bezel overhang lip.
+pub const OVERHANG_MIN_SEGMENT_LEN: usize = 20;
+/// Minimum crest column height in pixels required to render a bezel overhang lip.
+pub const OVERHANG_MIN_HEIGHT: u8 = 8;
+/// Maximum vertical drop in pixels rendered below `drift.y` by [`draw_drift_bezel_overhang_with_theme`].
+pub const OVERHANG_MAX_DROP: i64 = 4;
+
 struct DriftPalette {
     crest: [f64; 3],
     upper: [f64; 3],
@@ -80,9 +87,10 @@ fn smoothstep(t: f64) -> f64 {
 }
 
 #[inline]
-fn crystal_sparkle(world_x: i64, world_y: i64) -> Option<(u8, bool)> {
-    let mut z = (world_x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ (world_y as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+fn crystal_sparkle(owner_id: u64, col_idx: u64, dist_from_base: u64) -> Option<(u8, bool)> {
+    let mut z = owner_id.wrapping_mul(0xD6E8_FEB8_6659_FD93)
+        ^ col_idx.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ dist_from_base.wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^= z >> 31;
@@ -189,6 +197,8 @@ pub fn draw_sculpted_drift_with_theme(
         if smooth_h <= 0.0 {
             continue;
         }
+        let slope = ((h_p2 + h_p1) - (h_m1 + h_m2)) * 0.25;
+        let slope_lit = (slope / 2.2).clamp(-1.0, 1.0);
 
         let min_allowed_y = base_y - i64::from(raw_h);
         let top_f = (base_y as f64) - smooth_h;
@@ -233,6 +243,19 @@ pub fn draw_sculpted_drift_with_theme(
             } else {
                 0.0
             };
+            if slope_lit > 0.0 {
+                rgb = lerp_rgb(
+                    rgb,
+                    palette.crest,
+                    slope_lit * 0.22 * (1.0 - contact_weight * 0.7),
+                );
+            } else if slope_lit < 0.0 {
+                rgb = lerp_rgb(
+                    rgb,
+                    palette.lower,
+                    (-slope_lit) * 0.26 * (1.0 - contact_weight * 0.5),
+                );
+            }
             if contact_weight > 0.0 {
                 rgb = lerp_rgb(rgb, palette.base, contact_weight);
             }
@@ -248,7 +271,8 @@ pub fn draw_sculpted_drift_with_theme(
             if raw_h >= 6
                 && depth_from_crest <= 1.8
                 && cov >= 0.55
-                && let Some((sparkle_a, variant)) = crystal_sparkle(world_x, ly_i64 + screen_top)
+                && let Some((sparkle_a, variant)) =
+                    crystal_sparkle(drift.owner.0, col_idx as u64, dist_from_base as u64)
             {
                 rgb = if variant {
                     palette.sparkle_a
@@ -269,6 +293,123 @@ pub fn draw_sculpted_drift_with_theme(
 
             let offset = (ly as usize) * target.stride + col_x_byte;
             blend_premul_bgra(&mut target.bytes[offset..offset + 4], b, g, r, alpha);
+        }
+    }
+}
+
+/// Renders a softly scalloped snow overhang lip and subtle bezel contact shadow draping
+/// strictly within `[y, y + OVERHANG_MAX_DROP)` below thick snowbanks.
+pub fn draw_drift_bezel_overhang_with_theme(
+    drift: &DriftSegment,
+    heights: &[u8],
+    theme: WinterTheme,
+    target: &mut BgraTarget<'_>,
+) {
+    if heights.len() < OVERHANG_MIN_SEGMENT_LEN {
+        return;
+    }
+    let Some((target_w, target_h)) = validate_target(target) else {
+        return;
+    };
+
+    let screen_left = i64::from(target.screen.left);
+    let screen_top = i64::from(target.screen.top);
+
+    let seg_x0 = i64::from(drift.x0);
+    let seg_x1 = seg_x0.saturating_add(heights.len() as i64);
+    let local_x0 = (seg_x0 - screen_left).clamp(0, target_w) as i32;
+    let local_x1 = (seg_x1 - screen_left).clamp(0, target_w) as i32;
+    if local_x1 <= local_x0 {
+        return;
+    }
+
+    let base_y = i64::from(drift.y) - screen_top;
+    if base_y + OVERHANG_MAX_DROP <= 0 || base_y >= target_h {
+        return;
+    }
+
+    let palette = drift_palette(theme);
+    let shadow_rgb = [
+        palette.base[0] * 0.42,
+        palette.base[1] * 0.42,
+        palette.base[2] * 0.42,
+    ];
+    let owner_phase = (drift.owner.0.wrapping_mul(2_654_435_761) & 0xFFFF) as f64 * 0.01;
+    let last_col = heights.len() - 1;
+
+    for lx in local_x0..local_x1 {
+        let world_x = i64::from(lx) + screen_left;
+        let col_idx = (world_x - seg_x0) as usize;
+        let raw_h = heights[col_idx];
+        if raw_h < OVERHANG_MIN_HEIGHT {
+            continue;
+        }
+
+        let end_dist = col_idx.min(last_col - col_idx) as f64;
+        let mut edge_fade = (end_dist / 4.0).clamp(0.0, 1.0);
+        for delta in 1usize..=3 {
+            let left_h = col_idx.checked_sub(delta).map_or(0, |idx| heights[idx]);
+            let right_h = if col_idx + delta <= last_col {
+                heights[col_idx + delta]
+            } else {
+                0
+            };
+            if left_h.min(right_h) < 4 {
+                edge_fade = edge_fade.min(f64::from(delta as u32 - 1) / 3.0);
+            }
+        }
+        if edge_fade <= 0.0 {
+            continue;
+        }
+
+        let x_f = col_idx as f64;
+        let scallop = 0.55
+            + 0.27 * (x_f * 0.17 + owner_phase).sin()
+            + 0.18 * (x_f * 0.31 - owner_phase * 1.7).cos();
+        let height_factor = ((f64::from(raw_h) - 7.0) / 8.0).clamp(0.0, 1.0);
+        let drop_f = ((1.0 + 2.4 * scallop) * height_factor * edge_fade).clamp(0.0, 3.4);
+        if drop_f <= 0.0 {
+            continue;
+        }
+
+        let col_x_byte = (lx as usize) * 4;
+        for dy_off in 0..OVERHANG_MAX_DROP {
+            let ly = base_y + dy_off;
+            if ly < 0 || ly >= target_h {
+                continue;
+            }
+            let row_top = dy_off as f64;
+            let lip_cov = (drop_f - row_top).clamp(0.0, 1.0);
+            let offset = (ly as usize) * target.stride + col_x_byte;
+
+            if lip_cov < 1.0 && row_top < drop_f + 1.0 {
+                let shadow_cov = (1.0 - lip_cov) * (drop_f + 1.0 - row_top).clamp(0.0, 1.0);
+                let shadow_a = (48.0 * shadow_cov * height_factor * edge_fade)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                if shadow_a > 0 {
+                    let sr = shadow_rgb[0].round().clamp(0.0, 255.0) as u8;
+                    let sg = shadow_rgb[1].round().clamp(0.0, 255.0) as u8;
+                    let sb = shadow_rgb[2].round().clamp(0.0, 255.0) as u8;
+                    blend_premul_bgra(&mut target.bytes[offset..offset + 4], sb, sg, sr, shadow_a);
+                }
+            }
+
+            if lip_cov > 0.0 {
+                let t = ((row_top + 0.5) / drop_f.max(0.5)).clamp(0.0, 1.0);
+                let lip_rgb = if t < 0.55 {
+                    lerp_rgb(palette.upper, palette.lower, t / 0.55)
+                } else {
+                    lerp_rgb(palette.lower, palette.base, (t - 0.55) / 0.45)
+                };
+                let lip_a = ((220.0 - 45.0 * t) * lip_cov).round().clamp(0.0, 255.0) as u8;
+                if lip_a > 0 {
+                    let lr = lip_rgb[0].round().clamp(0.0, 255.0) as u8;
+                    let lg = lip_rgb[1].round().clamp(0.0, 255.0) as u8;
+                    let lb = lip_rgb[2].round().clamp(0.0, 255.0) as u8;
+                    blend_premul_bgra(&mut target.bytes[offset..offset + 4], lb, lg, lr, lip_a);
+                }
+            }
         }
     }
 }
@@ -605,6 +746,131 @@ mod tests {
                     WinterTheme::ALL[j]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn drift_sparkles_stay_anchored_when_window_translates() {
+        let screen = Rect::new(0, 0, 96, 64);
+        let stride = 96 * 4;
+        let heights = [12u8; 40];
+
+        let drift_a = DriftSegment {
+            owner: WindowId(17),
+            x0: 10,
+            y: 30,
+            contour_start: 0,
+            contour_len: heights.len() as u32,
+        };
+        let drift_b = DriftSegment {
+            x0: 27,
+            y: 41,
+            ..drift_a
+        };
+
+        let mut buf_a = vec![0u8; 64 * stride];
+        let mut buf_b = vec![0u8; 64 * stride];
+
+        draw_sculpted_drift(
+            &drift_a,
+            &heights,
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut buf_a,
+            },
+        );
+        draw_sculpted_drift(
+            &drift_b,
+            &heights,
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut buf_b,
+            },
+        );
+
+        for dy in 0..12usize {
+            for dx in 0..40usize {
+                let off_a = (18 + dy) * stride + (10 + dx) * 4;
+                let off_b = (29 + dy) * stride + (27 + dx) * 4;
+                assert_eq!(
+                    buf_a[off_a..off_a + 4],
+                    buf_b[off_b..off_b + 4],
+                    "drift pixel mismatch after translation at local ({dx}, {dy})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bezel_overhang_drapes_thick_banks_and_respects_bounds_and_premul() {
+        use super::{
+            OVERHANG_MAX_DROP, OVERHANG_MIN_HEIGHT, OVERHANG_MIN_SEGMENT_LEN,
+            draw_drift_bezel_overhang_with_theme,
+        };
+        use wf_core::WinterTheme;
+
+        let screen = Rect::new(0, 0, 80, 48);
+        let stride = 80 * 4;
+
+        let thick_heights = vec![OVERHANG_MIN_HEIGHT + 4; OVERHANG_MIN_SEGMENT_LEN + 20];
+        let drift = DriftSegment {
+            owner: WindowId(21),
+            x0: 12,
+            y: 24,
+            contour_start: 0,
+            contour_len: thick_heights.len() as u32,
+        };
+        let mut thick_buf = vec![0u8; 48 * stride];
+        draw_drift_bezel_overhang_with_theme(
+            &drift,
+            &thick_heights,
+            WinterTheme::ClassicFrost,
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut thick_buf,
+            },
+        );
+        assert_premul_invariant(&thick_buf);
+
+        let mut overhang_pixels = 0usize;
+        for y in 0..48i32 {
+            for x in 0..80i32 {
+                let a = thick_buf[(y as usize) * stride + (x as usize) * 4 + 3];
+                if y >= drift.y && y < drift.y + OVERHANG_MAX_DROP as i32 {
+                    if a > 0 {
+                        overhang_pixels += 1;
+                    }
+                } else {
+                    assert_eq!(a, 0, "unexpected overhang alpha outside drop at ({x}, {y})");
+                }
+            }
+        }
+        assert!(overhang_pixels > 0, "expected visible bezel overhang lip");
+
+        let narrow_heights = [12u8; OVERHANG_MIN_SEGMENT_LEN - 1];
+        let thin_heights = [OVERHANG_MIN_HEIGHT - 1; OVERHANG_MIN_SEGMENT_LEN + 10];
+        for (h_slice, label) in [(&narrow_heights[..], "narrow"), (&thin_heights[..], "thin")] {
+            let mut buf = vec![0u8; 48 * stride];
+            draw_drift_bezel_overhang_with_theme(
+                &DriftSegment {
+                    contour_len: h_slice.len() as u32,
+                    ..drift
+                },
+                h_slice,
+                WinterTheme::ClassicFrost,
+                &mut BgraTarget {
+                    screen,
+                    stride,
+                    bytes: &mut buf,
+                },
+            );
+            assert!(
+                buf.iter().all(|&b| b == 0),
+                "expected zero overhang writes for {label} segment"
+            );
         }
     }
 }

@@ -60,6 +60,59 @@ fn lerp_rgb(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
     ]
 }
 
+#[inline]
+fn quintic_fade(t: f64) -> f64 {
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+#[inline]
+fn hash_2d(ix: i32, iy: i32, seed: u32) -> f64 {
+    let mut h = (ix as u32).wrapping_mul(0x9E37_79B1)
+        ^ (iy as u32).wrapping_mul(0x85EB_CA77)
+        ^ seed.wrapping_mul(0xC2B2_AE3D);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^= h >> 12;
+    h = h.wrapping_mul(0x297A_2D39);
+    h ^= h >> 15;
+    f64::from(h & 0x00FF_FFFF) / f64::from(0x00FF_FFFFu32)
+}
+
+#[inline]
+fn value_noise_2d(x: f64, y: f64, seed: u32) -> f64 {
+    let ix = x.floor() as i32;
+    let iy = y.floor() as i32;
+    let fx = x - f64::from(ix);
+    let fy = y - f64::from(iy);
+    let ux = quintic_fade(fx);
+    let uy = quintic_fade(fy);
+
+    let a = hash_2d(ix, iy, seed);
+    let b = hash_2d(ix + 1, iy, seed);
+    let c = hash_2d(ix, iy + 1, seed);
+    let d = hash_2d(ix + 1, iy + 1, seed);
+
+    let ab = a + (b - a) * ux;
+    let cd = c + (d - c) * ux;
+    ab + (cd - ab) * uy
+}
+
+#[inline]
+fn fbm_4(mut x: f64, mut y: f64, mut seed: u32) -> f64 {
+    const WEIGHTS: [f64; 4] = [0.50, 0.25, 0.15, 0.10];
+    let mut sum = 0.0;
+    for w in WEIGHTS {
+        sum += w * value_noise_2d(x, y, seed);
+        // Rotate by ~36.87 deg (0.8, 0.6) and scale to prevent axis-aligned grid artifacts.
+        let nx = (0.8 * x - 0.6 * y) * 2.04 + 13.7;
+        let ny = (0.6 * x + 0.8 * y) * 2.04 - 9.3;
+        x = nx;
+        y = ny;
+        seed = seed.wrapping_add(0x9E37_79B9);
+    }
+    sum
+}
+
 fn validate_target(target: &BgraTarget<'_>) -> Option<(i32, i32)> {
     if target.screen.is_empty() {
         return None;
@@ -197,48 +250,35 @@ fn sample_corner_pixel_base(params: &CornerBaseParams, dx: f64, dy: f64) -> [u8;
 
     let radial_fade = (1.0 - r_norm).clamp(0.0, 1.0);
     let scale = params.scale;
-    let corner_phase = (params.corner_idx as f64) * 0.63;
+    let seed = (params.corner_idx as u32).wrapping_mul(0x9E37_79B9) ^ 0xA5A5_1357;
 
-    // Smooth layered frosted-glass mist fading gracefully inward and hugging both edges.
-    let corner_mist = radial_fade.powf(1.75) * 0.48;
-    let edge_hug = ((1.0 - u).powf(3.2) * (1.0 - v).powf(1.3)
-        + (1.0 - v).powf(3.2) * (1.0 - u).powf(1.3))
-    .min(1.0)
-        * radial_fade.powf(1.05)
-        * 0.24;
-    let mist = corner_mist + edge_hug;
-
-    // Delicate curved branching ice-fern tufts in strictly warped 2D space (zero radial spokes).
+    // Smooth non-periodic fBm condensation and domain-warped organic rime tufts (zero concentric rings).
     let sx = dx / scale;
     let sy = dy / scale;
-    let wx = sx * 0.032 + sy * 0.021 + 1.65 * (sy * 0.026 + corner_phase).sin();
-    let wy = sy * 0.034 - sx * 0.020 + 1.65 * (sx * 0.025 - corner_phase).cos();
-    let bx = wx * 1.85 + 0.65 * (wy * 2.1 + corner_phase * 1.3).sin();
-    let by = wy * 1.85 - 0.65 * (wx * 2.2 - corner_phase * 0.9).cos();
+    let warp_x = fbm_4(sx * 0.024, sy * 0.024, seed) - 0.5;
+    let warp_y = fbm_4(sx * 0.024 + 17.3, sy * 0.024 - 11.7, seed ^ 0x4F1B_BCDC) - 0.5;
+    let wx = sx * 0.030 + warp_x * 1.45;
+    let wy = sy * 0.030 + warp_y * 1.45;
 
-    let stem_a = (1.0 - (wx * 1.65 + (wy * 1.35).sin() * 0.85).sin().abs()).powf(4.5);
-    let stem_b = (1.0
-        - (wy * 1.75 - (wx * 1.25).cos() * 0.85 + corner_phase)
-            .sin()
-            .abs())
-    .powf(4.5);
-    let main_frond = stem_a.max(stem_b);
+    let cloud = fbm_4(wx, wy, seed ^ 0x1337);
+    let ridge_raw =
+        1.0 - (fbm_4(wx * 2.15 + 5.1, wy * 2.15 - 3.4, seed ^ 0x7F4A) * 2.0 - 1.0).abs();
+    let rime_veins = ridge_raw.powf(2.4) * (0.35 + 0.65 * cloud);
+    let grain = value_noise_2d(sx * 0.26, sy * 0.26, seed ^ 0xC0DE);
 
-    let branch_a = (1.0 - (bx * 2.7 + by * 1.9).sin().abs()).powf(5.5);
-    let branch_b = (1.0 - (bx * 2.1 - by * 2.8 + 0.7).cos().abs()).powf(5.5);
-    let side_fronds = branch_a.max(branch_b) * (0.35 + 0.65 * main_frond);
+    let corner_mist = radial_fade.powf(1.85) * (0.32 + 0.30 * cloud);
+    let edge_hug = ((1.0 - u).powf(3.3) * (1.0 - v).powf(1.35)
+        + (1.0 - v).powf(3.3) * (1.0 - u).powf(1.35))
+    .min(1.0)
+        * radial_fade.powf(1.10)
+        * (0.14 + 0.22 * cloud);
+    let mist = corner_mist + edge_hug;
 
-    let rime_cloud = (0.5 + 0.5 * (wx + (wy * 0.9).sin()).sin())
-        * (0.5 + 0.5 * (wy * 1.15 - (wx * 0.85).cos()).cos());
-    let fern_tuft =
-        (main_frond * 0.62 + side_fronds * 0.48 + rime_cloud.powf(1.25) * 0.42).min(1.0);
-
-    let rime_envelope = (1.0 - (r_norm / 0.92).clamp(0.0, 1.0)).powf(1.25);
-    let soft_rime = fern_tuft * rime_envelope;
-
-    let inner_glow = radial_fade.powf(2.2) * 0.36;
-    let rime_strength = (soft_rime * 1.05 + inner_glow) * radial_fade.powf(0.38);
-    let alpha_f = (mist + rime_strength * 0.62).clamp(0.0, 0.94);
+    let rime_envelope = (1.0 - (r_norm / 0.94).clamp(0.0, 1.0)).powf(1.30);
+    let frost_tuft = (rime_veins * 0.68 + cloud.powf(1.35) * 0.36 + grain * 0.14).min(1.0);
+    let inner_glow = radial_fade.powf(2.4) * 0.34;
+    let rime_strength = (frost_tuft * rime_envelope * 0.95 + inner_glow) * radial_fade.powf(0.42);
+    let alpha_f = (mist + rime_strength * 0.62).clamp(0.0, 0.92);
     let base_a = (alpha_f * 255.0).round().clamp(0.0, 255.0) as u8;
     if base_a == 0 {
         return [0, 0, 0, 0];
@@ -1052,5 +1092,47 @@ mod tests {
 
         assert_eq!(cache.cache_len(), 1);
         assert_eq!(buf_a, buf_b);
+    }
+
+    #[test]
+    fn corner_frost_decays_smoothly_without_high_contrast_concentric_rings() {
+        let screen = Rect::new(0, 0, 400, 400);
+        let stride = 400 * 4;
+        let mut bytes = vec![0u8; 400 * stride];
+
+        draw_corner_frost(
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut bytes,
+            },
+            0.35,
+            1.0,
+            WinterTheme::ClassicFrost,
+        );
+
+        assert_premul_invariant(&bytes);
+
+        let diag_alphas: Vec<i32> = (0..66usize)
+            .map(|d| i32::from(bytes[d * stride + d * 4 + 3]))
+            .collect();
+        let inner_avg = diag_alphas[0..22].iter().sum::<i32>() as f64 / 22.0;
+        let mid_avg = diag_alphas[22..44].iter().sum::<i32>() as f64 / 22.0;
+        let outer_avg = diag_alphas[44..66].iter().sum::<i32>() as f64 / 22.0;
+
+        assert!(
+            inner_avg > mid_avg && mid_avg > outer_avg,
+            "expected monotonic average corner fade along diagonal: inner={inner_avg:.1}, mid={mid_avg:.1}, outer={outer_avg:.1}"
+        );
+
+        let max_step = diag_alphas
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_step <= 8,
+            "expected smooth corner frost gradient without concentric ring bands, max diagonal alpha step={max_step}"
+        );
     }
 }

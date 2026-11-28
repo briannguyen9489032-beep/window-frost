@@ -152,6 +152,7 @@ impl SoftwareRasterizer {
         for drift in frame.drifts {
             if let Some(heights) = frame.drift_heights(drift) {
                 drift::draw_sculpted_drift_with_theme(drift, heights, frame.theme, target);
+                drift::draw_drift_bezel_overhang_with_theme(drift, heights, frame.theme, target);
             }
         }
         for clump in frame.clumps {
@@ -392,11 +393,19 @@ fn dynamic_frame_bounds(frame: Frame<'_>, screen: Rect) -> Option<Rect> {
         }
         let seg_x0 = i64::from(drift.x0);
         let seg_x1 = seg_x0.saturating_add(heights.len() as i64);
+        let overhang_pad = if heights.len() >= drift::OVERHANG_MIN_SEGMENT_LEN
+            && max_h >= drift::OVERHANG_MIN_HEIGHT
+        {
+            drift::OVERHANG_MAX_DROP
+        } else {
+            0
+        };
         let lx0 = (seg_x0 - i64::from(screen.left)).clamp(0, target_w) as i32;
         let lx1 = (seg_x1 - i64::from(screen.left)).clamp(0, target_w) as i32;
         let ly0 = (i64::from(drift.y) - i64::from(max_h) - i64::from(screen.top)).clamp(0, target_h)
             as i32;
-        let ly1 = (i64::from(drift.y) - i64::from(screen.top)).clamp(0, target_h) as i32;
+        let ly1 =
+            (i64::from(drift.y) + overhang_pad - i64::from(screen.top)).clamp(0, target_h) as i32;
         expand_bounds(
             &mut bounds,
             local_i32_to_screen_rect(screen, lx0, ly0, lx1, ly1),
