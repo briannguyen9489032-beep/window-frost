@@ -19,7 +19,7 @@ pub fn build_sprites() -> [SpriteMask; SPRITE_COUNT] {
         build_hex_frost_crystal(),
         build_ice_sparkle_mote(),
         build_delicate_fern_crystal(),
-        build_diamond_frost_plate(),
+        build_frost_blossom_crystal(),
         build_fluffy_powder_puff(),
         build_twin_barbed_star(),
     ]
@@ -258,25 +258,40 @@ fn build_delicate_fern_crystal() -> SpriteMask {
     mask
 }
 
-fn build_diamond_frost_plate() -> SpriteMask {
+/// Builds a soft-feathered organic six-petalled frost blossom with smooth radial falloff.
+fn build_frost_blossom_crystal() -> SpriteMask {
     let mut mask = [0u8; SPRITE_SIZE * SPRITE_SIZE];
     let center = 16.0f32;
-    let max_r = 14.0f32;
+    let max_r = 14.5f32;
     for y in 0..SPRITE_SIZE {
         for x in 0..SPRITE_SIZE {
-            let px = (x as f32 + 0.5 - center).abs();
-            let py = (y as f32 + 0.5 - center).abs();
-            let d = (px + py) / max_r;
-            if d >= 1.0 {
+            let dx = x as f32 + 0.5 - center;
+            let dy = y as f32 + 0.5 - center;
+            let (r, _a, u, v) = fold_sixfold(dx, dy);
+            if r >= max_r {
                 continue;
             }
 
-            let edge = ((1.0 - d) * max_r / 1.35).clamp(0.0, 1.0);
-            let outer_rim = (1.0 - ((d - 0.82).abs() / 0.13)).clamp(0.0, 1.0) * 0.45;
-            let inner_bevel = (1.0 - ((d - 0.48).abs() / 0.11)).clamp(0.0, 1.0) * 0.34;
-            let core = (1.0 - d / 0.40).clamp(0.0, 1.0).powf(1.4) * 0.72;
-            let crease = (1.0 - px.min(py) / 1.3).clamp(0.0, 1.0) * 0.25 * (1.0 - d * 0.45);
-            let intensity = (edge * (0.36 + outer_rim + inner_bevel + core + crease)).min(1.0);
+            let radial_fade = (1.0 - (r / max_r).powi(2)).clamp(0.0, 1.0).powf(1.35);
+
+            // Soft teardrop blossom petals with scalloped tips and gentle radial taper.
+            let petal_width = 1.45 + 1.55 * (u / 11.8).clamp(0.0, 1.0).powf(0.8);
+            let du = (u - 7.3) / 6.3;
+            let dv = v / petal_width;
+            let petal_d2 = du * du + dv * dv;
+            let petal = if petal_d2 < 1.0 {
+                (1.0 - petal_d2).powf(1.85) * 0.88
+            } else {
+                0.0
+            };
+
+            // Delicate glowing petal midrib and pearlescent blossom heart.
+            let midrib = (1.0 - (v / 1.15).clamp(0.0, 1.0)).powf(2.0)
+                * (1.0 - ((u - 7.2).abs() / 5.6).clamp(0.0, 1.0))
+                * 0.28;
+            let core = (1.0 - (r / 4.2).powi(2)).clamp(0.0, 1.0).powf(1.55) * 0.94;
+
+            let intensity = ((core + petal * 0.85 + midrib) * radial_fade).clamp(0.0, 1.0);
             mask[y * SPRITE_SIZE + x] = (intensity * 255.0).round() as u8;
         }
     }

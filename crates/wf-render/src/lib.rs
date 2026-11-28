@@ -18,6 +18,7 @@ pub type DirtyTracker = DirtyRegionState;
 #[derive(Debug, Clone)]
 pub struct SoftwareRasterizer {
     sprites: [SpriteMask; SPRITE_COUNT],
+    frost_cache: frost::CornerFrostCache,
 }
 
 impl Default for SoftwareRasterizer {
@@ -31,6 +32,7 @@ impl SoftwareRasterizer {
     pub fn new() -> Self {
         Self {
             sprites: build_sprites(),
+            frost_cache: frost::CornerFrostCache::default(),
         }
     }
 
@@ -112,13 +114,19 @@ impl SoftwareRasterizer {
         }
     }
 
-    fn draw_primitives(&self, frame: Frame<'_>, target: &mut BgraTarget<'_>) {
+    fn draw_primitives(&mut self, frame: Frame<'_>, target: &mut BgraTarget<'_>) {
         let ui_scale = if frame.ui_scale.is_finite() {
             frame.ui_scale.clamp(0.75, 2.5)
         } else {
             1.0
         };
-        frost::draw_corner_frost(target, frame.frost_vignette, ui_scale, frame.theme);
+        frost::draw_corner_frost_cached(
+            target,
+            frame.frost_vignette,
+            ui_scale,
+            frame.theme,
+            &mut self.frost_cache,
+        );
         for ic in frame.icicles {
             icicle::draw_icicle_with_theme(ic, frame.theme, target);
         }
