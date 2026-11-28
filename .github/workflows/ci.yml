@@ -28,6 +28,10 @@ jobs:
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Run verifier self-tests
+        shell: pwsh
+        run: ./scripts/test-verify.ps1
+
       - name: Run verification gate
         shell: pwsh
         run: ./scripts/verify.ps1
