@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wf_core::{Frame, Rect, SceneSource};
 use wf_render::SoftwareRasterizer;
 use wf_sim::Simulation;
-use wf_win32::{DesktopTracker, OverlayPresenter, TrayCommand, TrayHost};
+use wf_win32::{DesktopTracker, OverlayPresenter, SingleInstanceGuard, TrayCommand, TrayHost};
 
 const SIM_DT_SECS: f32 = 1.0 / 60.0;
 const SIM_TICK_INTERVAL: Duration = Duration::from_nanos(16_666_667);
@@ -15,6 +15,7 @@ const PRESENT_INTERVAL: Duration = Duration::from_millis(33);
 const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(50);
 const PAUSED_WAIT_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_CATCHUP: Duration = Duration::from_millis(100);
+const MAX_CONSECUTIVE_PRESENT_ERRORS: u32 = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RunMode {
@@ -118,6 +119,29 @@ where
     Ok(true)
 }
 
+fn present_with_recovery(
+    presenter: &mut OverlayPresenter,
+    rasterizer: &mut SoftwareRasterizer,
+    frame: Frame<'_>,
+    consecutive_errors: &mut u32,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    match presenter.render_and_present(rasterizer, frame) {
+        Ok(()) => {
+            *consecutive_errors = 0;
+            Ok(true)
+        }
+        Err(err) => {
+            *consecutive_errors += 1;
+            presenter.invalidate_all();
+            if *consecutive_errors >= MAX_CONSECUTIVE_PRESENT_ERRORS {
+                Err(Box::new(err))
+            } else {
+                Ok(false)
+            }
+        }
+    }
+}
+
 fn initial_seed() -> u64 {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -129,6 +153,11 @@ fn initial_seed() -> u64 {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     wf_win32::init_dpi_awareness();
 
+    let Some(_instance_guard) = SingleInstanceGuard::acquire("Local\\WindowFrostSingleInstance")?
+    else {
+        return Ok(());
+    };
+
     let mut tracker = DesktopTracker::new()?;
     let mut presenter = OverlayPresenter::new()?;
     let mut tray = TrayHost::new()?;
@@ -138,7 +167,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let initial_scene = tracker.snapshot()?;
     presenter.sync_monitors(&initial_scene.monitors)?;
     sim.apply_scene(initial_scene);
-    presenter.render_and_present(&mut rasterizer, sim.frame())?;
+    let mut consecutive_present_errors = 0u32;
+    let _ = present_with_recovery(
+        &mut presenter,
+        &mut rasterizer,
+        sim.frame(),
+        &mut consecutive_present_errors,
+    )?;
 
     let mut mode = RunMode::Running;
     let mut pacer = FramePacer::new(Instant::now());
@@ -146,7 +181,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         let now = Instant::now();
         let commands = tray.take_commands();
-        let had_commands = !commands.is_empty();
+        let display_dirty = presenter.take_display_dirty();
+        let had_commands = !commands.is_empty() || display_dirty;
 
         for cmd in commands {
             match cmd {
@@ -171,16 +207,39 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 },
                 TrayCommand::DisplayChanged => {
+                    presenter.invalidate_all();
                     if let Ok(fresh) = tracker.snapshot() {
                         presenter.sync_monitors(&fresh.monitors)?;
                         sim.apply_scene(fresh);
                     }
                     if mode == RunMode::Running {
-                        presenter.render_and_present(&mut rasterizer, sim.frame())?;
+                        let _ = present_with_recovery(
+                            &mut presenter,
+                            &mut rasterizer,
+                            sim.frame(),
+                            &mut consecutive_present_errors,
+                        )?;
                     }
                     pacer.reset_after_pause_or_menu(Instant::now());
                 }
             }
+        }
+
+        if display_dirty {
+            presenter.invalidate_all();
+            if let Ok(fresh) = tracker.snapshot() {
+                presenter.sync_monitors(&fresh.monitors)?;
+                sim.apply_scene(fresh);
+            }
+            if mode == RunMode::Running {
+                let _ = present_with_recovery(
+                    &mut presenter,
+                    &mut rasterizer,
+                    sim.frame(),
+                    &mut consecutive_present_errors,
+                )?;
+            }
+            pacer.reset_after_pause_or_menu(Instant::now());
         }
 
         match mode {
@@ -194,8 +253,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             RunMode::Resuming => {
                 let completed = try_complete_resume(&mut tracker, &mut sim, |monitors, frame| {
                     presenter.sync_monitors(monitors)?;
-                    presenter.render_and_present(&mut rasterizer, frame)?;
-                    presenter.set_visible(true);
+                    if present_with_recovery(
+                        &mut presenter,
+                        &mut rasterizer,
+                        frame,
+                        &mut consecutive_present_errors,
+                    )? {
+                        presenter.set_visible(true);
+                    }
                     Ok(())
                 })?;
                 if completed {
@@ -237,7 +302,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         if pacer.due_present(now) {
-            presenter.render_and_present(&mut rasterizer, sim.frame())?;
+            let _ = present_with_recovery(
+                &mut presenter,
+                &mut rasterizer,
+                sim.frame(),
+                &mut consecutive_present_errors,
+            )?;
             pacer.mark_presented(now);
         }
 

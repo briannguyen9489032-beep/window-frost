@@ -2,6 +2,7 @@
 
 pub mod dpi;
 pub mod error;
+pub mod instance;
 pub mod monitors;
 pub mod overlay;
 pub mod tracker;
@@ -11,6 +12,7 @@ use std::time::Instant;
 
 pub use dpi::init_dpi_awareness;
 pub use error::Win32Error;
+pub use instance::SingleInstanceGuard;
 pub use monitors::enumerate_monitors;
 pub use overlay::OverlayPresenter;
 pub use tracker::DesktopTracker;
@@ -118,6 +120,28 @@ mod tests {
         let id_a = table.id_for(a);
         // When an incomplete traversal fails before retain_present, id_a remains intact.
         assert_eq!(table.id_for(a), id_a);
+    }
+
+    #[test]
+    fn filter_fullscreen_monitors_suppresses_covered_monitor_only() {
+        use wf_core::Rect;
+
+        let left = Rect::new(-1920, 0, 0, 1080);
+        let primary = Rect::new(0, 0, 1920, 1080);
+
+        // Maximized window stops above taskbar -> neither monitor suppressed.
+        let maximized = Some(Rect::new(0, 0, 1920, 1032));
+        assert_eq!(
+            crate::tracker::filter_fullscreen_monitors(vec![left, primary], maximized),
+            vec![left, primary]
+        );
+
+        // Fullscreen window covers primary -> primary suppressed, secondary remains.
+        let fullscreen = Some(Rect::new(0, 0, 1920, 1080));
+        assert_eq!(
+            crate::tracker::filter_fullscreen_monitors(vec![left, primary], fullscreen),
+            vec![left]
+        );
     }
 
     #[cfg(windows)]

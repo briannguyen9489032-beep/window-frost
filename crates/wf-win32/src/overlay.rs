@@ -10,6 +10,7 @@ use crate::error::Win32Error;
 mod imp {
     use std::ffi::c_void;
     use std::sync::Once;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use wf_core::{BgraTarget, Frame, Rasterizer, Rect};
     use windows::Win32::Foundation::{
@@ -24,8 +25,9 @@ mod imp {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, RegisterClassExW, SW_HIDE,
         SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindow,
-        ULW_ALPHA, UpdateLayeredWindow, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        ULW_ALPHA, UpdateLayeredWindow, WM_DISPLAYCHANGE, WM_DPICHANGED, WNDCLASSEXW,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        WS_POPUP,
     };
     use windows::core::{PCWSTR, w};
 
@@ -33,6 +35,7 @@ mod imp {
 
     const OVERLAY_CLASS_NAME: PCWSTR = w!("WindowFrostOverlayClass");
     static REGISTER_CLASS: Once = Once::new();
+    static OVERLAY_DISPLAY_DIRTY: AtomicBool = AtomicBool::new(false);
 
     unsafe extern "system" fn overlay_wndproc(
         hwnd: HWND,
@@ -40,6 +43,9 @@ mod imp {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if matches!(msg, WM_DISPLAYCHANGE | WM_DPICHANGED) {
+            OVERLAY_DISPLAY_DIRTY.store(true, Ordering::Relaxed);
+        }
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
@@ -81,7 +87,7 @@ mod imp {
     }
 
     impl MonitorOverlay {
-        fn new(hinstance: HINSTANCE, screen: Rect) -> Result<Self, Win32Error> {
+        fn new(hinstance: HINSTANCE, screen: Rect, visible: bool) -> Result<Self, Win32Error> {
             let width = screen.width();
             let height = screen.height();
             if width <= 0 || height <= 0 {
@@ -182,20 +188,11 @@ mod imp {
                 stride,
             };
 
-            // Initialize fully transparent before showing without activating.
+            // Initialize fully transparent; show without activating only when visible.
             overlay.clear_transparent();
             overlay.present()?;
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                let _ = SetWindowPos(
-                    hwnd,
-                    Some(HWND_TOPMOST),
-                    screen.left,
-                    screen.top,
-                    width,
-                    height,
-                    SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE,
-                );
+            if visible {
+                overlay.set_visible(true);
             }
 
             Ok(overlay)
@@ -329,12 +326,22 @@ mod imp {
             self.overlays.clear();
             self.monitors.clear();
             for rect in non_empty {
-                let overlay = MonitorOverlay::new(self.hinstance, rect)?;
-                overlay.set_visible(self.visible);
+                let overlay = MonitorOverlay::new(self.hinstance, rect, self.visible)?;
                 self.overlays.push(overlay);
                 self.monitors.push(rect);
             }
             Ok(())
+        }
+
+        /// Returns and clears the display/DPI dirty flag signaled by overlay windows.
+        pub fn take_display_dirty(&self) -> bool {
+            OVERLAY_DISPLAY_DIRTY.swap(false, Ordering::AcqRel)
+        }
+
+        /// Destroys cached overlay windows/DIBs so the next `sync_monitors` rebuilds them.
+        pub fn invalidate_all(&mut self) {
+            self.overlays.clear();
+            self.monitors.clear();
         }
 
         /// Rasterizes `frame` into each monitor's DIB and presents it via `UpdateLayeredWindow`.
@@ -377,6 +384,12 @@ impl OverlayPresenter {
     pub fn sync_monitors(&mut self, _monitors: &[Rect]) -> Result<(), Win32Error> {
         Ok(())
     }
+
+    pub fn take_display_dirty(&self) -> bool {
+        false
+    }
+
+    pub fn invalidate_all(&mut self) {}
 
     pub fn render_and_present<R: Rasterizer>(
         &mut self,

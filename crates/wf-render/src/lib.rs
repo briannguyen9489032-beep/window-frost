@@ -39,36 +39,35 @@ impl SoftwareRasterizer {
         }
 
         let base_y = drift.y - target.screen.top;
-        let max_h = i32::from(drift.height);
-        let span_len = (drift.x1 - drift.x0) as f32;
+        let col_h = i32::from(drift.height);
+        let top_y = base_y - col_h;
+        let y_start = top_y.max(0);
+        let y_end = base_y.min(target_h);
+        if y_end <= y_start {
+            return;
+        }
 
-        for lx in local_x0..local_x1 {
-            let world_x = lx + target.screen.left;
-            let u = ((world_x - drift.x0) as f32 + 0.5) / span_len;
-            // Taper ends gently over up to 5 px while keeping wide spans flat-topped.
-            let edge_px = ((world_x - drift.x0).min(drift.x1 - 1 - world_x) + 1) as f32;
-            let shoulder = (edge_px / 5.0).clamp(0.35, 1.0);
-            let col_h = (((max_h as f32) * shoulder).ceil() as i32).min(max_h);
+        for ly in y_start..y_end {
+            let row_from_top = (ly - top_y) as f32;
+            let frac = if col_h <= 1 {
+                0.0
+            } else {
+                (row_from_top / ((col_h - 1) as f32)).clamp(0.0, 1.0)
+            };
 
-            let y_start = (base_y - col_h).max(0);
-            let y_end = base_y.min(target_h);
-            if y_end <= y_start {
-                continue;
-            }
-
-            let top_y = base_y - col_h;
-            for ly in y_start..y_end {
-                let row_from_top = (ly - top_y) as f32;
-                let frac = (row_from_top / (col_h.max(1) as f32)).clamp(0.0, 1.0);
-                // Crisp frosty top crest fading slightly into cool ice-blue near the window edge.
-                let edge_fade = if ly == top_y { 215 } else { 242 };
-                let alpha = ((edge_fade as f32) * (1.0 - 0.12 * frac)).round() as u8;
-                let r = (242.0 + 13.0 * (1.0 - frac)).round() as u8;
-                let g = (247.0 + 8.0 * (1.0 - frac)).round() as u8;
+            let (r, g, b, alpha) = if ly == top_y {
+                (255u8, 255u8, 255u8, 208u8)
+            } else {
+                let r = (255.0 - 31.0 * frac).round() as u8;
+                let g = (255.0 - 18.0 * frac).round() as u8;
                 let b = 255u8;
-                let _ = u;
+                let alpha = (246.0 - 14.0 * frac).round() as u8;
+                (r, g, b, alpha)
+            };
 
-                let offset = (ly as usize) * target.stride + (lx as usize) * 4;
+            let row_offset = (ly as usize) * target.stride;
+            for lx in local_x0..local_x1 {
+                let offset = row_offset + (lx as usize) * 4;
                 blend_premul_bgra(&mut target.bytes[offset..offset + 4], b, g, r, alpha);
             }
         }
@@ -106,7 +105,6 @@ impl SoftwareRasterizer {
             if !(0.0..1.0).contains(&v) {
                 continue;
             }
-            let sy = ((v * SPRITE_SIZE as f32) as usize).min(SPRITE_SIZE - 1);
             let row_offset = (ly as usize) * target.stride;
 
             for lx in cx0..cx1 {
@@ -114,8 +112,7 @@ impl SoftwareRasterizer {
                 if !(0.0..1.0).contains(&u) {
                     continue;
                 }
-                let sx = ((u * SPRITE_SIZE as f32) as usize).min(SPRITE_SIZE - 1);
-                let mask_alpha = sprite[sy * SPRITE_SIZE + sx];
+                let mask_alpha = sample_sprite_bilinear(sprite, u, v);
                 if mask_alpha == 0 {
                     continue;
                 }
@@ -130,6 +127,33 @@ impl SoftwareRasterizer {
             }
         }
     }
+}
+
+#[inline]
+fn sample_sprite_bilinear(sprite: &SpriteMask, u: f32, v: f32) -> u8 {
+    let sx = u * (SPRITE_SIZE as f32) - 0.5;
+    let sy = v * (SPRITE_SIZE as f32) - 0.5;
+    let x0 = sx.floor() as isize;
+    let y0 = sy.floor() as isize;
+    let fx = sx - (x0 as f32);
+    let fy = sy - (y0 as f32);
+
+    let sample = |x: isize, y: isize| -> f32 {
+        if x < 0 || y < 0 || x >= SPRITE_SIZE as isize || y >= SPRITE_SIZE as isize {
+            0.0
+        } else {
+            f32::from(sprite[(y as usize) * SPRITE_SIZE + (x as usize)])
+        }
+    };
+
+    let c00 = sample(x0, y0);
+    let c10 = sample(x0 + 1, y0);
+    let c01 = sample(x0, y0 + 1);
+    let c11 = sample(x0 + 1, y0 + 1);
+
+    let top = c00 + (c10 - c00) * fx;
+    let bot = c01 + (c11 - c01) * fx;
+    (top + (bot - top) * fy).clamp(0.0, 255.0).round() as u8
 }
 
 impl Rasterizer for SoftwareRasterizer {
@@ -474,5 +498,108 @@ mod tests {
             }
         }
         assert!(bytes[55 * stride + 100 * 4 + 3] > 0);
+    }
+
+    #[test]
+    fn sloped_one_pixel_drift_segments_preserve_exact_peak_height() {
+        let mut raster = SoftwareRasterizer::new();
+        let screen = Rect::new(0, 0, 32, 32);
+        let stride = 32 * 4;
+        let mut bytes = vec![0u8; 32 * stride];
+
+        // 1px-wide sloped mound 1..=7..=1 along y=20 (peak at x=16).
+        let heights = [1u8, 2, 3, 4, 5, 6, 7, 6, 5, 4, 3, 2, 1];
+        let drifts: Vec<DriftSegment> = heights
+            .iter()
+            .enumerate()
+            .map(|(i, &height)| DriftSegment {
+                owner: WindowId(1),
+                x0: 10 + i as i32,
+                x1: 11 + i as i32,
+                y: 20,
+                height,
+            })
+            .collect();
+
+        raster.draw(
+            Frame {
+                flakes: &[],
+                drifts: &drifts,
+            },
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut bytes,
+            },
+        );
+
+        assert_premul_invariant(&bytes);
+        // Peak column x=16 must paint all 7 rows [13, 20) and zero at row 12 and row 20.
+        assert_eq!(bytes[12 * stride + 16 * 4 + 3], 0);
+        for y in 13..20 {
+            assert!(
+                bytes[y * stride + 16 * 4 + 3] > 0,
+                "expected nonzero alpha at peak row {y}"
+            );
+        }
+        assert_eq!(bytes[20 * stride + 16 * 4 + 3], 0);
+    }
+
+    #[test]
+    fn bilinear_flake_renders_smooth_subpixel_falloff_without_premul_violation() {
+        let mut raster = SoftwareRasterizer::new();
+        let screen = Rect::new(0, 0, 96, 96);
+        let stride = 96 * 4;
+        let mut bytes = vec![0u8; 96 * stride];
+
+        let flakes = [
+            Flake {
+                x: 20.35,
+                y: 20.7,
+                radius: 4.2,
+                sprite: 0,
+                alpha: 240,
+            },
+            Flake {
+                x: 50.35,
+                y: 50.7,
+                radius: 4.8,
+                sprite: 1,
+                alpha: 240,
+            },
+            Flake {
+                x: 75.35,
+                y: 25.7,
+                radius: 3.6,
+                sprite: 2,
+                alpha: 240,
+            },
+            Flake {
+                x: 25.35,
+                y: 75.7,
+                radius: 3.2,
+                sprite: 3,
+                alpha: 240,
+            },
+        ];
+
+        raster.draw(
+            Frame {
+                flakes: &flakes,
+                drifts: &[],
+            },
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut bytes,
+            },
+        );
+
+        assert_premul_invariant(&bytes);
+        for flake in &flakes {
+            let cx = flake.x.floor() as usize;
+            let cy = flake.y.floor() as usize;
+            assert!(bytes[cy * stride + cx * 4 + 3] > 0);
+        }
     }
 }

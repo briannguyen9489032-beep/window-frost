@@ -2,9 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use wf_core::WindowId;
+use wf_core::{Rect, WindowId};
 #[cfg(not(windows))]
-use wf_core::{Rect, Scene, SceneSource, WindowSurface};
+use wf_core::{Scene, SceneSource, WindowSurface};
 
 #[cfg(not(windows))]
 use crate::error::Win32Error;
@@ -48,6 +48,22 @@ impl IdentityTable {
     }
 }
 
+/// Filters out monitors completely covered by a fullscreen foreground window.
+pub(crate) fn filter_fullscreen_monitors(
+    monitors: Vec<Rect>,
+    fullscreen_fg_rect: Option<Rect>,
+) -> Vec<Rect> {
+    let Some(fg) = fullscreen_fg_rect else {
+        return monitors;
+    };
+    monitors
+        .into_iter()
+        .filter(|m| {
+            !(fg.left <= m.left && fg.top <= m.top && fg.right >= m.right && fg.bottom >= m.bottom)
+        })
+        .collect()
+}
+
 #[cfg(windows)]
 mod imp {
     use std::collections::HashSet;
@@ -65,23 +81,25 @@ mod imp {
     use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
     use windows::Win32::UI::WindowsAndMessaging::{
         EVENT_OBJECT_DESTROY, GA_ROOT, GW_HWNDNEXT, GWL_EXSTYLE, GWL_STYLE, GetAncestor,
-        GetClassNameW, GetDesktopWindow, GetShellWindow, GetTopWindow, GetWindow,
-        GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-        OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_CHILD, WS_EX_APPWINDOW,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+        GetClassNameW, GetDesktopWindow, GetForegroundWindow, GetLayeredWindowAttributes,
+        GetShellWindow, GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, LAYERED_WINDOW_ATTRIBUTES_FLAGS,
+        LWA_ALPHA, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_CHILD,
+        WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     };
 
-    use super::{IdentityTable, WindowIdentity};
+    use super::{IdentityTable, WindowIdentity, filter_fullscreen_monitors};
     use crate::error::Win32Error;
     use crate::monitors::enumerate_monitors;
 
     const MAX_TRAVERSAL_STEPS: usize = 4096;
     const MAX_TRAVERSAL_RETRIES: usize = 3;
+    const MAX_DESTROYED_QUEUE: usize = 4096;
 
-    static DESTROYED_HWNDS: OnceLock<Mutex<Vec<isize>>> = OnceLock::new();
+    static DESTROYED_HWNDS: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
 
-    fn destroyed_queue() -> &'static Mutex<Vec<isize>> {
-        DESTROYED_HWNDS.get_or_init(|| Mutex::new(Vec::new()))
+    fn destroyed_queue() -> &'static Mutex<HashSet<isize>> {
+        DESTROYED_HWNDS.get_or_init(|| Mutex::new(HashSet::new()))
     }
 
     unsafe extern "system" fn on_object_destroy(
@@ -98,8 +116,9 @@ mod imp {
             && id_child == 0
             && !hwnd.0.is_null()
             && let Ok(mut queue) = destroyed_queue().lock()
+            && queue.len() < MAX_DESTROYED_QUEUE
         {
-            queue.push(hwnd.0 as isize);
+            queue.insert(hwnd.0 as isize);
         }
     }
 
@@ -139,7 +158,7 @@ mod imp {
             if let Ok(mut queue) = destroyed_queue().lock()
                 && !queue.is_empty()
             {
-                let drained: Vec<isize> = queue.drain(..).collect();
+                let drained: Vec<isize> = queue.drain().collect();
                 self.identities.retire_hwnds(&drained);
             }
         }
@@ -281,8 +300,21 @@ mod imp {
             }
 
             let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
-            if (ex_style & WS_EX_LAYERED.0) != 0 && (ex_style & WS_EX_TRANSPARENT.0) != 0 {
-                return None;
+            if (ex_style & WS_EX_LAYERED.0) != 0 {
+                if (ex_style & WS_EX_TRANSPARENT.0) != 0 {
+                    return None;
+                }
+                let mut alpha = 255u8;
+                let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+                if unsafe {
+                    GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags))
+                }
+                .is_ok()
+                    && (flags & LWA_ALPHA) != LAYERED_WINDOW_ATTRIBUTES_FLAGS(0)
+                    && alpha == 0
+                {
+                    return None;
+                }
             }
 
             let class_name = read_class_name(hwnd);
@@ -309,6 +341,55 @@ mod imp {
             let can_settle = !(is_shell_or_tool_class || is_tool_only || is_noactivate);
             Some((rect, can_settle))
         }
+        fn foreground_fullscreen_rect(
+            &self,
+            monitors: &[Rect],
+            desktop: HWND,
+            shell: HWND,
+        ) -> Option<Rect> {
+            let fg = unsafe { GetForegroundWindow() };
+            if fg.0.is_null() || fg == desktop || fg == shell {
+                return None;
+            }
+            let mut pid = 0u32;
+            let tid = unsafe { GetWindowThreadProcessId(fg, Some(&mut pid)) };
+            if tid == 0 || pid == self.self_pid {
+                return None;
+            }
+            if !unsafe { IsWindowVisible(fg).as_bool() } || unsafe { IsIconic(fg).as_bool() } {
+                return None;
+            }
+            let mut cloaked: u32 = 0;
+            if unsafe {
+                DwmGetWindowAttribute(
+                    fg,
+                    DWMWA_CLOAKED,
+                    (&raw mut cloaked).cast::<c_void>(),
+                    size_of::<u32>() as u32,
+                )
+            }
+            .is_ok()
+                && cloaked != 0
+            {
+                return None;
+            }
+            let cls = read_class_name(fg);
+            if matches!(
+                cls.as_str(),
+                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+            ) {
+                return None;
+            }
+            let rect = read_physical_bounds(fg)?;
+            let covers_monitor = monitors.iter().any(|m| {
+                !m.is_empty()
+                    && rect.left <= m.left
+                    && rect.top <= m.top
+                    && rect.right >= m.right
+                    && rect.bottom >= m.bottom
+            });
+            covers_monitor.then_some(rect)
+        }
     }
 
     impl Drop for DesktopTracker {
@@ -327,10 +408,12 @@ mod imp {
 
         fn snapshot(&mut self) -> Result<Scene, Self::Error> {
             self.drain_destroyed();
-            let monitors = enumerate_monitors()?;
+            let raw_monitors = enumerate_monitors()?;
             let desktop = unsafe { GetDesktopWindow() };
             let shell = unsafe { GetShellWindow() };
             let entries = self.traverse_top_level(desktop, shell)?;
+            let fullscreen_fg = self.foreground_fullscreen_rect(&raw_monitors, desktop, shell);
+            let monitors = filter_fullscreen_monitors(raw_monitors, fullscreen_fg);
 
             let mut present = HashSet::with_capacity(entries.len());
             let mut surfaces = Vec::with_capacity(entries.len());
