@@ -19,7 +19,7 @@ use std::time::Instant;
 
 pub use config_store::ConfigStore;
 pub use cursor::Win32CursorSource;
-pub use dpi::{init_dpi_awareness, primary_display_scale};
+pub use dpi::{display_scale_for_rect, init_dpi_awareness, primary_display_scale};
 pub use error::Win32Error;
 pub use instance::SingleInstanceGuard;
 pub use monitors::enumerate_monitors;

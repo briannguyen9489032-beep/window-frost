@@ -5,6 +5,18 @@ use wf_core::{BgraTarget, DirtyRegionState, Frame, Rasterizer, Rect};
 #[cfg(not(windows))]
 use crate::error::Win32Error;
 
+pub(crate) fn frame_for_monitor<'a>(frame: Frame<'a>, ui_scale: f32) -> Frame<'a> {
+    let sanitized = if ui_scale.is_finite() && ui_scale > 0.0 {
+        ui_scale.clamp(0.75, 2.5)
+    } else {
+        frame.ui_scale
+    };
+    Frame {
+        ui_scale: sanitized,
+        ..frame
+    }
+}
+
 /// Rasterizes `frame` into a caller-provided BGRA slice using `dirty` tracking, returning
 /// `true` when pixels changed and window presentation is required.
 pub(crate) fn render_tracked_into_slice<R: Rasterizer>(
@@ -102,6 +114,7 @@ mod imp {
 
     struct MonitorOverlay {
         screen: Rect,
+        ui_scale: f32,
         hwnd: HWND,
         mem_dc: HDC,
         dib: HBITMAP,
@@ -215,6 +228,7 @@ mod imp {
             let byte_len = stride * (height as usize);
             let mut overlay = Self {
                 screen,
+                ui_scale: crate::dpi::display_scale_for_rect(screen),
                 hwnd,
                 mem_dc,
                 dib,
@@ -254,7 +268,7 @@ mod imp {
                 let bytes = unsafe { std::slice::from_raw_parts_mut(self.bits_ptr, self.byte_len) };
                 render_tracked_into_slice(
                     rasterizer,
-                    frame,
+                    super::frame_for_monitor(frame, self.ui_scale),
                     self.screen,
                     self.stride,
                     bytes,
@@ -566,5 +580,67 @@ mod tests {
         ));
         assert_eq!(rasterizer.draw_calls, 3);
         assert_eq!(&bytes[0..4], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn mixed_dpi_monitors_receive_distinct_per_monitor_ui_scales() {
+        use super::frame_for_monitor;
+
+        struct ScaleRecorder {
+            seen: Vec<(Rect, f32)>,
+        }
+
+        impl Rasterizer for ScaleRecorder {
+            fn draw(&mut self, frame: Frame<'_>, target: BgraTarget<'_>) {
+                self.seen.push((target.screen, frame.ui_scale));
+                target.bytes.fill(0);
+            }
+
+            fn draw_tracked(
+                &mut self,
+                frame: Frame<'_>,
+                target: BgraTarget<'_>,
+                dirty: &mut DirtyRegionState,
+            ) -> bool {
+                let screen = target.screen;
+                self.draw(frame, target);
+                dirty.last_screen = Some(screen);
+                true
+            }
+        }
+
+        let mut recorder = ScaleRecorder { seen: Vec::new() };
+        let primary = Rect::new(0, 0, 16, 16);
+        let secondary = Rect::new(-3840, 0, 0, 16);
+        let mut buf_primary = vec![0u8; 16 * 16 * 4];
+        let mut buf_secondary = vec![0u8; 16 * 3840 * 4];
+        let mut dirty_primary = DirtyRegionState::default();
+        let mut dirty_secondary = DirtyRegionState::default();
+
+        let shared_frame = Frame {
+            ui_scale: 1.0,
+            ..Frame::empty()
+        };
+
+        assert!(render_tracked_into_slice(
+            &mut recorder,
+            frame_for_monitor(shared_frame, 1.0),
+            primary,
+            16 * 4,
+            &mut buf_primary,
+            &mut dirty_primary,
+        ));
+        assert!(render_tracked_into_slice(
+            &mut recorder,
+            frame_for_monitor(shared_frame, 2.0),
+            secondary,
+            3840 * 4,
+            &mut buf_secondary,
+            &mut dirty_secondary,
+        ));
+
+        assert_eq!(recorder.seen, vec![(primary, 1.0), (secondary, 2.0)]);
+        assert_eq!(frame_for_monitor(shared_frame, f32::NAN).ui_scale, 1.0);
+        assert_eq!(frame_for_monitor(shared_frame, 0.0).ui_scale, 1.0);
     }
 }

@@ -111,6 +111,7 @@ pub struct Simulation {
     config: SimConfig,
     app_config: AppConfig,
     display_scale: f32,
+    monitor_scales: Vec<(Rect, f32)>,
     runtime_density_scale: f32,
     pending_density_sync: bool,
     rng: SplitMix64,
@@ -164,6 +165,7 @@ impl Simulation {
             config,
             app_config,
             display_scale: 1.0,
+            monitor_scales: Vec::new(),
             runtime_density_scale: 1.0,
             pending_density_sync: false,
             rng: SplitMix64::new(seed),
@@ -230,6 +232,28 @@ impl Simulation {
         }
         self.rescale_ambient_radii();
         self.rebuild_frame();
+    }
+
+    /// Sets per-monitor display scale overrides for mixed-DPI desktop setups.
+    pub fn set_monitor_scales(&mut self, scales: Vec<(Rect, f32)>) {
+        self.monitor_scales = scales
+            .into_iter()
+            .filter(|(rect, _)| !rect.is_empty())
+            .map(|(rect, scale)| {
+                let sanitized = if scale.is_finite() && scale > 0.0 {
+                    scale.clamp(0.75, 2.5)
+                } else {
+                    self.display_scale
+                };
+                (rect, sanitized)
+            })
+            .collect();
+        self.rescale_ambient_radii();
+        self.rebuild_frame();
+    }
+
+    fn scale_for_point(&self, x: f32, y: f32) -> f32 {
+        resolve_scale_for_point(&self.monitor_scales, self.display_scale, x, y)
     }
 
     /// Enables or disables synthesized monitor-bottom snow ledges when no taskbar is present.
@@ -987,12 +1011,21 @@ impl Simulation {
                     {
                         displaced_puffs += 1;
                         let ttl = (self.config.detach_ttl_secs * 0.65).max(0.25);
+                        let puff_x = (owner_left + col_idx as i32) as f32;
+                        let puff_y =
+                            (owner_top - i32::from(cap)) as f32 - self.rng.range_f32(1.0, 4.0);
+                        let mon_scale = resolve_scale_for_point(
+                            &self.monitor_scales,
+                            self.display_scale,
+                            puff_x,
+                            puff_y,
+                        );
                         self.detached.push(DetachedFlake {
-                            x: (owner_left + col_idx as i32) as f32,
-                            y: (owner_top - i32::from(cap)) as f32 - self.rng.range_f32(1.0, 4.0),
+                            x: puff_x,
+                            y: puff_y,
                             vx: self.rng.range_f32(-34.0, 34.0),
                             vy: self.rng.range_f32(-36.0, -8.0),
-                            radius: self.rng.range_f32(2.0, 3.4) * self.display_scale,
+                            radius: self.rng.range_f32(2.0, 3.4) * mon_scale,
                             sprite: if displaced_puffs.is_multiple_of(2) {
                                 0
                             } else {
@@ -1084,12 +1117,20 @@ impl Simulation {
                         for s_idx in 0..splash_count {
                             let ttl = self.rng.range_f32(0.45, 0.78);
                             let side = if s_idx % 2 == 0 { -1.0 } else { 1.0 };
+                            let splash_x = hit_x as f32 + self.rng.range_f32(-6.0, 6.0);
+                            let splash_y = ledge_y as f32 - self.rng.range_f32(2.0, 7.0);
+                            let mon_scale = resolve_scale_for_point(
+                                &self.monitor_scales,
+                                self.display_scale,
+                                splash_x,
+                                splash_y,
+                            );
                             self.detached.push(DetachedFlake {
-                                x: hit_x as f32 + self.rng.range_f32(-6.0, 6.0),
-                                y: ledge_y as f32 - self.rng.range_f32(2.0, 7.0),
+                                x: splash_x,
+                                y: splash_y,
                                 vx: side * self.rng.range_f32(14.0, 42.0),
                                 vy: -self.rng.range_f32(8.0, 28.0),
-                                radius: self.rng.range_f32(1.8, 3.0) * self.display_scale,
+                                radius: self.rng.range_f32(1.8, 3.0) * mon_scale,
                                 sprite: if s_idx % 2 == 0 { 0 } else { 6 },
                                 alpha: 205,
                                 ttl,
@@ -1366,6 +1407,17 @@ impl Simulation {
 
             flake.x = next_x;
             flake.y = next_y;
+            if self.monitor_scales.len() > 1
+                && let Some(base) = flake.base_radius
+            {
+                let mon_scale = resolve_scale_for_point(
+                    &self.monitor_scales,
+                    self.display_scale,
+                    next_x,
+                    next_y,
+                );
+                flake.radius = base * (self.app_config.flake_size * mon_scale).clamp(0.5, 3.0);
+            }
 
             if !is_flake_within_monitors(flake.x, flake.y, &self.monitors) {
                 if auto_spawn {
@@ -1485,7 +1537,8 @@ impl Simulation {
         let vx = self.rng.range_f32(-10.0, 10.0);
         let sway_phase = self.rng.range_f32(0.0, std::f32::consts::TAU);
         let sway_amp = self.rng.range_f32(6.0, 18.0) * profile.wind_sensitivity;
-        let size_scale = (self.app_config.flake_size * self.display_scale).clamp(0.5, 3.0);
+        let mon_scale = self.scale_for_point(x, monitor.top as f32);
+        let size_scale = (self.app_config.flake_size * mon_scale).clamp(0.5, 3.0);
         let base_radius = profile.sample_radius(self.rng.next_f32());
         let radius = base_radius * size_scale;
         const NEAR_SPRITES: [u8; 8] = [0, 0, 0, 0, 6, 6, 6, 5];
@@ -1526,9 +1579,16 @@ impl Simulation {
     }
 
     fn rescale_ambient_radii(&mut self) {
-        let size_scale = (self.app_config.flake_size * self.display_scale).clamp(0.5, 3.0);
+        let flake_size = self.app_config.flake_size;
         for flake in &mut self.ambient {
             if let Some(base) = flake.base_radius {
+                let mon_scale = resolve_scale_for_point(
+                    &self.monitor_scales,
+                    self.display_scale,
+                    flake.x,
+                    flake.y,
+                );
+                let size_scale = (flake_size * mon_scale).clamp(0.5, 3.0);
                 flake.radius = base * size_scale;
             }
         }
@@ -2073,6 +2133,31 @@ fn relax_curvature_and_peaks(cells: &mut [u8], caps: &[u8], start: usize, end: u
             }
         }
     }
+}
+
+fn resolve_scale_for_point(monitor_scales: &[(Rect, f32)], fallback: f32, x: f32, y: f32) -> f32 {
+    if monitor_scales.is_empty() || !x.is_finite() || !y.is_finite() {
+        return fallback;
+    }
+    let ix = x.floor() as i32;
+    let iy = y.floor() as i32;
+    for &(rect, scale) in monitor_scales {
+        if rect.contains(ix, iy) {
+            return scale;
+        }
+    }
+    let mut best_scale = fallback;
+    let mut best_dist_sq = f32::INFINITY;
+    for &(rect, scale) in monitor_scales {
+        let cx = x.clamp(rect.left as f32, rect.right as f32);
+        let cy = y.clamp(rect.top as f32, rect.bottom as f32);
+        let dist_sq = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+        if dist_sq < best_dist_sq {
+            best_dist_sq = dist_sq;
+            best_scale = scale;
+        }
+    }
+    best_scale
 }
 
 #[cfg(test)]
@@ -5065,6 +5150,69 @@ mod tests {
         assert!(
             sim.frame().flakes.iter().all(|f| f.y < 0.0),
             "expected landed live flake to respawn above monitor top before reaching bare ledge y=220"
+        );
+    }
+
+    #[test]
+    fn mixed_dpi_monitors_size_flakes_per_monitor_and_rescale_across_seam() {
+        let mut sim = Simulation::new(404);
+        let left = Rect::new(-1920, 0, 0, 1080);
+        let right = Rect::new(0, 0, 3840, 2160);
+        sim.apply_scene(Scene {
+            monitors: vec![left, right],
+            surfaces: vec![],
+            cursor: None,
+        });
+        sim.set_monitor_scales(vec![(left, 1.0), (right, 2.0)]);
+
+        let flakes = sim.frame().flakes;
+        let left_radii: Vec<f32> = flakes
+            .iter()
+            .filter(|f| f.x < 0.0)
+            .map(|f| f.radius)
+            .collect();
+        let right_radii: Vec<f32> = flakes
+            .iter()
+            .filter(|f| f.x >= 0.0)
+            .map(|f| f.radius)
+            .collect();
+        assert!(!left_radii.is_empty() && !right_radii.is_empty());
+        let left_avg = left_radii.iter().sum::<f32>() / left_radii.len() as f32;
+        let right_avg = right_radii.iter().sum::<f32>() / right_radii.len() as f32;
+        assert!(
+            right_avg > left_avg * 1.6,
+            "expected 200% monitor flakes to average >1.6x larger than 100% monitor: left={left_avg:.2}, right={right_avg:.2}"
+        );
+
+        // Track a specific ambient flake crossing the x=0 seam from 1.0 -> 2.0.
+        sim.ambient.clear();
+        sim.set_runtime_density_scale(0.0);
+        sim.ambient.push(AmbientFlake {
+            x: -2.0,
+            y: 200.0,
+            vx: 120.0,
+            vy: 0.0,
+            sway_phase: 0.0,
+            sway_amp: 0.0,
+            radius: 3.0,
+            base_radius: Some(3.0),
+            sprite: 0,
+            alpha: 200,
+            pass_through: true,
+            depth: DepthLayer::Mid,
+            rotation_rad: 0.0,
+            rot_speed: 0.0,
+            flutter_phase: 0.0,
+        });
+        sim.step(0.05);
+        assert!(
+            sim.ambient[0].x > 0.0,
+            "flake should cross seam into 2.0 monitor"
+        );
+        assert!(
+            sim.ambient[0].radius >= 5.5,
+            "expected crossing flake to rescale cleanly to 2.0x (~6.0), got {}",
+            sim.ambient[0].radius
         );
     }
 }

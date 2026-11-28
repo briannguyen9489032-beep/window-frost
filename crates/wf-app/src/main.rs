@@ -323,6 +323,25 @@ fn effective_display_scale() -> f32 {
     sanitize_display_scale(wf_win32::primary_display_scale())
 }
 
+fn collect_monitor_scales(monitors: &[Rect]) -> Vec<(Rect, f32)> {
+    monitors
+        .iter()
+        .copied()
+        .filter(|m| !m.is_empty())
+        .map(|m| {
+            (
+                m,
+                sanitize_display_scale(wf_win32::display_scale_for_rect(m)),
+            )
+        })
+        .collect()
+}
+
+fn sync_display_scales(sim: &mut Simulation, monitors: &[Rect]) {
+    sim.set_display_scale(effective_display_scale());
+    sim.set_monitor_scales(collect_monitor_scales(monitors));
+}
+
 #[derive(Debug, Clone, Default)]
 struct DisplaySyncState {
     last_monitors: Vec<Rect>,
@@ -345,8 +364,8 @@ fn handle_display_change<S: SceneSource, O: OverlaySurface>(
     let layout_changed = fresh.monitors != display.last_monitors;
     let needs_rebuild = layout_changed || display.pending_display_dirty;
     display.last_monitors = fresh.monitors.clone();
-    if layout_changed {
-        sim.set_display_scale(effective_display_scale());
+    if needs_rebuild {
+        sync_display_scales(sim, &display.last_monitors);
     }
     sim.apply_scene(fresh);
 
@@ -408,7 +427,7 @@ fn run_scheduled_snapshot<S: SceneSource, O: OverlaySurface>(
                 let layout_changed = scene.monitors != display.last_monitors;
                 display.last_monitors = scene.monitors.clone();
                 if layout_changed {
-                    sim.set_display_scale(effective_display_scale());
+                    sync_display_scales(sim, &display.last_monitors);
                 }
                 sim.apply_scene_with_dt(scene, snapshot_dt);
                 if layout_changed {
@@ -488,8 +507,8 @@ fn try_complete_resume<S: SceneSource, O: OverlaySurface>(
     };
     let layout_changed = fresh.monitors != display.last_monitors;
     let monitors = fresh.monitors.clone();
-    if layout_changed {
-        sim.set_display_scale(effective_display_scale());
+    if layout_changed || display.pending_display_dirty {
+        sync_display_scales(sim, &monitors);
     }
     sim.apply_scene(fresh);
 
@@ -728,7 +747,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         pending_display_dirty: false,
         consecutive_errors: 0,
     };
-    sim.set_display_scale(effective_display_scale());
+    sync_display_scales(&mut sim, &display_sync.last_monitors);
     sim.apply_scene(initial_scene);
 
     let start_now = Instant::now();
@@ -2284,5 +2303,37 @@ mod tests {
         assert_eq!(pacer.sim_interval, SIM_TICK_INTERVAL);
         assert_eq!(pacer.snapshot_interval, SNAPSHOT_INTERVAL);
         assert_eq!(pacer.present_interval, PRESENT_INTERVAL);
+    }
+
+    #[test]
+    fn display_change_dirty_without_layout_change_refreshes_display_scales() {
+        let m_1080p = Rect::new(0, 0, 1920, 1080);
+        let expected_scale = effective_display_scale();
+        let mut sim = Simulation::new(2);
+        sim.set_display_scale(0.8);
+        let mut tracker = ScriptedSceneSource {
+            responses: VecDeque::from([Ok(Scene {
+                monitors: vec![m_1080p],
+                surfaces: vec![],
+                cursor: None,
+            })]),
+        };
+        let mut surface = MockSurface::new();
+        let mut display = DisplaySyncState {
+            last_monitors: vec![m_1080p],
+            pending_display_dirty: true,
+            consecutive_errors: 0,
+        };
+
+        handle_display_change(
+            &mut tracker,
+            &mut sim,
+            &mut surface,
+            &mut display,
+            RunMode::Running,
+        )
+        .expect("handle_display_change should succeed");
+        assert!((sim.display_scale() - expected_scale).abs() <= f32::EPSILON);
+        assert!(!display.pending_display_dirty);
     }
 }
