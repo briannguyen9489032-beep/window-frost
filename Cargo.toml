@@ -6,6 +6,7 @@ members = [
     "crates/wf-render",
     "crates/wf-win32",
     "crates/wf-app",
+    "crates/wf-cli",
 ]
 
 [workspace.package]

@@ -1,0 +1,17 @@
+[package]
+name = "wf-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "wf-cli"
+path = "src/main.rs"
+
+[dependencies]
+wf-core = { path = "../wf-core" }
+wf-render = { path = "../wf-render" }
+wf-sim = { path = "../wf-sim" }
+
+[lints]
+workspace = true

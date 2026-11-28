@@ -48,6 +48,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "wf-cli"
+version = "0.1.0"
+dependencies = [
+ "wf-core",
+ "wf-render",
+ "wf-sim",
+]
+
+[[package]]
 name = "wf-core"
 version = "0.1.0"
 
