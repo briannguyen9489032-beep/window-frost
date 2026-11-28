@@ -2,18 +2,25 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::ops::ControlFlow;
+use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use wf_core::{Command, Frame, Rect, SceneSource};
+use wf_core::{AppConfig, Command, CursorSource, Frame, HostAction, Rect, SceneSource};
 use wf_render::SoftwareRasterizer;
 use wf_sim::Simulation;
-use wf_win32::{DesktopTracker, OverlayPresenter, SingleInstanceGuard, TrayCommand, TrayHost};
+use wf_win32::{
+    ConfigStore, DesktopTracker, OverlayPresenter, PowerState, SettingsWindow, SingleInstanceGuard,
+    StartupEntry, TrayCommand, TrayHost, Win32CursorSource,
+};
 
 const SIM_DT_SECS: f32 = 1.0 / 60.0;
 const SIM_TICK_INTERVAL: Duration = Duration::from_nanos(16_666_667);
 const PRESENT_INTERVAL: Duration = Duration::from_millis(33);
 const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(50);
 const PAUSED_WAIT_INTERVAL: Duration = Duration::from_millis(250);
+const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+const POWER_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_CATCHUP: Duration = Duration::from_millis(100);
 const MAX_CONSECUTIVE_PRESENT_ERRORS: u32 = 60;
 
@@ -58,12 +65,77 @@ impl OverlaySurface for Win32Surface<'_> {
     }
 }
 
+/// Debounces configuration persistence across continuous UI edits.
+#[derive(Debug, Clone, Default)]
+struct ConfigSaver {
+    dirty_since: Option<Instant>,
+}
+
+impl ConfigSaver {
+    const fn new() -> Self {
+        Self { dirty_since: None }
+    }
+
+    /// Marks configuration dirty, resetting the 500ms debounce window from `now`.
+    fn mark_dirty(&mut self, now: Instant) {
+        self.dirty_since = Some(now);
+    }
+
+    /// Invokes `save` and clears dirty state if at least 500ms has elapsed since the last mark.
+    fn flush_if_due(&mut self, now: Instant, save: impl FnOnce()) -> bool {
+        if let Some(since) = self.dirty_since
+            && now.saturating_duration_since(since) >= CONFIG_SAVE_DEBOUNCE
+        {
+            self.dirty_since = None;
+            save();
+            return true;
+        }
+        false
+    }
+
+    /// Invokes `save` immediately when dirty and clears dirty state.
+    fn flush_now(&mut self, save: impl FnOnce()) -> bool {
+        if self.dirty_since.take().is_some() {
+            save();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.dirty_since.is_some()
+    }
+
+    fn next_flush_deadline(&self, fallback: Instant) -> Instant {
+        match self.dirty_since {
+            Some(since) => fallback.min(since + CONFIG_SAVE_DEBOUNCE),
+            None => fallback,
+        }
+    }
+}
+
+/// Scales the base 30 FPS present interval by `1.0 / clamp(fps_scale, 0.25..=1.0)`.
+fn effective_present_interval(fps_scale: f32) -> Duration {
+    let scale = if fps_scale.is_finite() {
+        fps_scale.clamp(0.25, 1.0)
+    } else {
+        1.0
+    };
+    if (scale - 1.0).abs() <= f32::EPSILON {
+        PRESENT_INTERVAL
+    } else {
+        PRESENT_INTERVAL.div_f32(scale)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct FramePacer {
     last_tick: Instant,
     accumulator: Duration,
     last_snapshot: Instant,
     last_present: Instant,
+    present_interval: Duration,
     has_unpresented_update: bool,
 }
 
@@ -74,8 +146,17 @@ impl FramePacer {
             accumulator: Duration::ZERO,
             last_snapshot: now,
             last_present: now,
+            present_interval: PRESENT_INTERVAL,
             has_unpresented_update: false,
         }
+    }
+
+    fn set_present_interval(&mut self, interval: Duration) {
+        self.present_interval = interval;
+    }
+
+    fn mark_dirty(&mut self) {
+        self.has_unpresented_update = true;
     }
 
     fn reset_after_pause_or_menu(&mut self, now: Instant) {
@@ -115,7 +196,7 @@ impl FramePacer {
 
     fn due_present(&self, now: Instant) -> bool {
         self.has_unpresented_update
-            && now.saturating_duration_since(self.last_present) >= PRESENT_INTERVAL
+            && now.saturating_duration_since(self.last_present) >= self.present_interval
     }
 
     fn mark_presented(&mut self, now: Instant) {
@@ -128,7 +209,7 @@ impl FramePacer {
         let next_snapshot = self.last_snapshot + SNAPSHOT_INTERVAL;
         let mut deadline = next_sim.min(next_snapshot);
         if self.has_unpresented_update {
-            deadline = deadline.min(self.last_present + PRESENT_INTERVAL);
+            deadline = deadline.min(self.last_present + self.present_interval);
         }
         deadline
     }
@@ -340,6 +421,158 @@ fn try_complete_resume<S: SceneSource, O: OverlaySurface>(
     Ok(true)
 }
 
+trait CommandHost {
+    fn sync_tray(&mut self, cfg: AppConfig);
+    fn set_tray_paused(&mut self, paused: bool);
+    fn sync_settings(&mut self, cfg: AppConfig, paused: bool);
+    fn show_settings(&mut self);
+    fn set_startup_enabled(&mut self, enabled: bool);
+    fn sample_power(&mut self) -> PowerState;
+}
+
+struct Win32CommandHost<'a> {
+    tray: &'a mut TrayHost,
+    settings: &'a mut SettingsWindow,
+    exe_path: Option<&'a Path>,
+}
+
+impl CommandHost for Win32CommandHost<'_> {
+    fn sync_tray(&mut self, cfg: AppConfig) {
+        self.tray.sync_config(cfg);
+    }
+
+    fn set_tray_paused(&mut self, paused: bool) {
+        self.tray.set_paused(paused);
+    }
+
+    fn sync_settings(&mut self, cfg: AppConfig, paused: bool) {
+        self.settings.sync_config(cfg, paused);
+    }
+
+    fn show_settings(&mut self) {
+        self.settings.show();
+    }
+
+    fn set_startup_enabled(&mut self, enabled: bool) {
+        if let Some(path) = self.exe_path {
+            let _ = StartupEntry::new().set_enabled(path, enabled);
+        }
+    }
+
+    fn sample_power(&mut self) -> PowerState {
+        wf_win32::sample_power_state()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LoopState {
+    mode: RunMode,
+    user_paused: bool,
+    power_paused: bool,
+    last_power_poll: Instant,
+}
+
+struct DispatchContext<'a, O: OverlaySurface, H: CommandHost> {
+    sim: &'a mut Simulation,
+    surface: &'a mut O,
+    pacer: &'a mut FramePacer,
+    config_saver: &'a mut ConfigSaver,
+    host: &'a mut H,
+    state: &'a mut LoopState,
+}
+
+fn apply_power_policy<O: OverlaySurface, H: CommandHost>(
+    power_state: PowerState,
+    now: Instant,
+    ctx: &mut DispatchContext<'_, O, H>,
+) {
+    let throttle = wf_win32::effective_throttle(power_state, ctx.sim.config().battery_mode);
+    ctx.pacer
+        .set_present_interval(effective_present_interval(throttle.fps_scale));
+
+    let prev_power_paused = ctx.state.power_paused;
+    if throttle.paused {
+        ctx.state.power_paused = true;
+        if ctx.state.mode != RunMode::Paused {
+            ctx.sim.set_paused(true);
+            ctx.surface.set_visible(false);
+            ctx.pacer.reset_after_pause_or_menu(now);
+            ctx.state.mode = RunMode::Paused;
+        }
+    } else {
+        ctx.state.power_paused = false;
+        if !ctx.state.user_paused && ctx.state.mode == RunMode::Paused {
+            ctx.state.mode = RunMode::Resuming;
+        }
+    }
+
+    if prev_power_paused != ctx.state.power_paused {
+        ctx.host.set_tray_paused(ctx.state.user_paused);
+        ctx.host
+            .sync_settings(ctx.sim.config(), ctx.state.user_paused);
+    }
+}
+
+fn dispatch_user_command<O: OverlaySurface, H: CommandHost>(
+    cmd: Command,
+    now: Instant,
+    ctx: &mut DispatchContext<'_, O, H>,
+) -> ControlFlow<()> {
+    match cmd {
+        Command::Quit => return ControlFlow::Break(()),
+        Command::OpenSettings => {
+            ctx.host
+                .sync_settings(ctx.sim.config(), ctx.state.user_paused);
+            ctx.host.show_settings();
+        }
+        Command::TogglePause => {
+            ctx.state.user_paused = !ctx.state.user_paused;
+            if ctx.state.user_paused {
+                ctx.sim.set_paused(true);
+                ctx.surface.set_visible(false);
+                ctx.pacer.reset_after_pause_or_menu(now);
+                ctx.state.mode = RunMode::Paused;
+            } else if !ctx.state.power_paused && ctx.state.mode == RunMode::Paused {
+                ctx.state.mode = RunMode::Resuming;
+            }
+            ctx.host.set_tray_paused(ctx.state.user_paused);
+            ctx.host
+                .sync_settings(ctx.sim.config(), ctx.state.user_paused);
+        }
+        other => {
+            let outcome = ctx.sim.apply_command(other);
+            ctx.pacer.mark_dirty();
+            let cfg = ctx.sim.config();
+            ctx.host.sync_tray(cfg);
+            ctx.host.sync_settings(cfg, ctx.state.user_paused);
+            if outcome.config_changed
+                || matches!(outcome.host_action, Some(HostAction::PersistConfig))
+            {
+                ctx.config_saver.mark_dirty(now);
+            }
+            if let Some(HostAction::SetStartup(enabled)) = outcome.host_action {
+                ctx.host.set_startup_enabled(enabled);
+                ctx.config_saver.mark_dirty(now);
+            }
+            if matches!(other, Command::SetBatteryMode(_)) {
+                ctx.state.last_power_poll = now;
+                let power = ctx.host.sample_power();
+                apply_power_policy(power, now, ctx);
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn sample_and_apply_cursor<C: CursorSource>(source: &mut C, sim: &mut Simulation, dt: f32) {
+    let sample = if sim.config().cursor_brush_enabled {
+        source.sample_cursor().ok()
+    } else {
+        None
+    };
+    sim.apply_cursor(sample, dt);
+}
+
 fn initial_seed() -> u64 {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -358,18 +591,63 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     };
 
+    let config_store = ConfigStore::new();
+    let mut config = config_store.load();
+    if let Ok(actual_startup) = StartupEntry::new().query_enabled() {
+        config.startup_enabled = actual_startup;
+    }
+
     let mut tracker = DesktopTracker::new()?;
     let mut presenter = OverlayPresenter::new()?;
     let mut tray = TrayHost::new()?;
     let mut sim = Simulation::new(initial_seed());
+    sim.set_monitor_bottom_fallback(true);
+    sim.apply_config(config);
+    let active_config = sim.config();
+    tray.sync_config(active_config);
+    let mut settings = SettingsWindow::new(active_config)?;
+    let mut cursor_source = Win32CursorSource::new();
+    let exe_path = std::env::current_exe().ok();
     let mut rasterizer = SoftwareRasterizer::new();
 
     let initial_scene = tracker.snapshot()?;
     let mut last_monitors = initial_scene.monitors.clone();
     sim.apply_scene(initial_scene);
 
+    let start_now = Instant::now();
+    let mut pacer = FramePacer::new(start_now);
+    let mut config_saver = ConfigSaver::new();
+    let mut state = LoopState {
+        mode: RunMode::Running,
+        user_paused: false,
+        power_paused: false,
+        last_power_poll: start_now,
+    };
     let mut consecutive_present_errors = 0u32;
+    let mut pending_display_dirty = false;
+
     {
+        let mut surface = Win32Surface {
+            presenter: &mut presenter,
+            rasterizer: &mut rasterizer,
+        };
+        let mut host = Win32CommandHost {
+            tray: &mut tray,
+            settings: &mut settings,
+            exe_path: exe_path.as_deref(),
+        };
+        let mut ctx = DispatchContext {
+            sim: &mut sim,
+            surface: &mut surface,
+            pacer: &mut pacer,
+            config_saver: &mut config_saver,
+            host: &mut host,
+            state: &mut state,
+        };
+        apply_power_policy(wf_win32::sample_power_state(), start_now, &mut ctx);
+    }
+
+    if state.mode == RunMode::Running {
         let mut surface = Win32Surface {
             presenter: &mut presenter,
             rasterizer: &mut rasterizer,
@@ -383,49 +661,75 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(std::io::Error::other)?;
     }
 
-    let mut mode = RunMode::Running;
-    let mut pacer = FramePacer::new(Instant::now());
-    let mut pending_display_dirty = false;
-
-    loop {
+    'main_loop: loop {
+        let loop_start = Instant::now();
         tray.maintain();
-        let commands = tray.take_commands();
+        let tray_commands = tray.take_commands();
+        let settings_commands = settings.take_commands();
         let display_dirty = presenter.take_display_dirty();
         let menu_ran = tray.take_menu_activity();
-        let had_activity = !commands.is_empty() || display_dirty || menu_ran;
         if display_dirty {
             pending_display_dirty = true;
         }
         let mut display_change_requested = display_dirty;
+        let commands_dirtied_pacer = {
+            let mut surface = Win32Surface {
+                presenter: &mut presenter,
+                rasterizer: &mut rasterizer,
+            };
+            let mut host = Win32CommandHost {
+                tray: &mut tray,
+                settings: &mut settings,
+                exe_path: exe_path.as_deref(),
+            };
+            let mut ctx = DispatchContext {
+                sim: &mut sim,
+                surface: &mut surface,
+                pacer: &mut pacer,
+                config_saver: &mut config_saver,
+                host: &mut host,
+                state: &mut state,
+            };
 
-        for cmd in commands {
-            match cmd {
-                TrayCommand::App(Command::Quit) => return Ok(()),
-                TrayCommand::App(Command::TogglePause) => match mode {
-                    RunMode::Running => {
-                        sim.set_paused(true);
-                        tray.set_paused(true);
-                        presenter.set_visible(false);
-                        pacer.reset_after_pause_or_menu(Instant::now());
-                        mode = RunMode::Paused;
+            for cmd in tray_commands {
+                match cmd {
+                    TrayCommand::App(app_cmd) => {
+                        if matches!(
+                            dispatch_user_command(app_cmd, loop_start, &mut ctx),
+                            ControlFlow::Break(())
+                        ) {
+                            break 'main_loop;
+                        }
                     }
-                    RunMode::Paused => {
-                        mode = RunMode::Resuming;
+                    TrayCommand::DisplayChanged => {
+                        display_change_requested = true;
                     }
-                    RunMode::Resuming => {
-                        sim.set_paused(true);
-                        tray.set_paused(true);
-                        presenter.set_visible(false);
-                        pacer.reset_after_pause_or_menu(Instant::now());
-                        mode = RunMode::Paused;
-                    }
-                },
-                TrayCommand::App(_) => {}
-                TrayCommand::DisplayChanged => {
-                    display_change_requested = true;
                 }
             }
-        }
+
+            for app_cmd in settings_commands {
+                if matches!(
+                    dispatch_user_command(app_cmd, loop_start, &mut ctx),
+                    ControlFlow::Break(())
+                ) {
+                    break 'main_loop;
+                }
+            }
+
+            if loop_start.saturating_duration_since(ctx.state.last_power_poll)
+                >= POWER_POLL_INTERVAL
+            {
+                ctx.state.last_power_poll = loop_start;
+                let power = ctx.host.sample_power();
+                apply_power_policy(power, loop_start, &mut ctx);
+            }
+
+            ctx.pacer.has_unpresented_update
+        };
+
+        config_saver.flush_if_due(loop_start, || {
+            let _ = config_store.save(&sim.config());
+        });
 
         if display_change_requested {
             let mut surface = Win32Surface {
@@ -437,17 +741,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 &mut sim,
                 &mut surface,
                 &mut last_monitors,
-                mode,
+                state.mode,
                 &mut pending_display_dirty,
                 &mut consecutive_present_errors,
             )
             .map_err(std::io::Error::other)?;
         }
 
-        match mode {
+        let had_activity = display_dirty || menu_ran || display_change_requested;
+
+        match state.mode {
             RunMode::Paused => {
-                if !wf_win32::pump_messages_until(Instant::now() + PAUSED_WAIT_INTERVAL) {
-                    return Ok(());
+                let dialog_hwnd = settings.dialog_hwnd_raw();
+                let wait_until =
+                    config_saver.next_flush_deadline(Instant::now() + PAUSED_WAIT_INTERVAL);
+                if !wf_win32::pump_messages_until_with_dialog(wait_until, dialog_hwnd) {
+                    break 'main_loop;
                 }
                 pacer.reset_after_pause_or_menu(Instant::now());
                 continue;
@@ -469,12 +778,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .map_err(std::io::Error::other)?
                 };
                 if completed {
-                    tray.set_paused(false);
+                    tray.set_paused(state.user_paused);
+                    settings.sync_config(sim.config(), state.user_paused);
                     pacer.reset_after_pause_or_menu(Instant::now());
-                    mode = RunMode::Running;
+                    state.mode = RunMode::Running;
                 } else {
-                    if !wf_win32::pump_messages_until(Instant::now() + SNAPSHOT_INTERVAL) {
-                        return Ok(());
+                    let dialog_hwnd = settings.dialog_hwnd_raw();
+                    if !wf_win32::pump_messages_until_with_dialog(
+                        Instant::now() + SNAPSHOT_INTERVAL,
+                        dialog_hwnd,
+                    ) {
+                        break 'main_loop;
                     }
                     continue;
                 }
@@ -501,8 +815,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             )
             .map_err(std::io::Error::other)?;
         }
+        if commands_dirtied_pacer {
+            pacer.mark_dirty();
+        }
 
         while pacer.pop_sim_step() {
+            sample_and_apply_cursor(&mut cursor_source, &mut sim, SIM_DT_SECS);
             sim.step(SIM_DT_SECS);
         }
 
@@ -522,10 +840,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let next_deadline = pacer.next_deadline(Instant::now());
-        if !wf_win32::pump_messages_until(next_deadline) {
-            return Ok(());
+        let dialog_hwnd = settings.dialog_hwnd_raw();
+        if !wf_win32::pump_messages_until_with_dialog(next_deadline, dialog_hwnd) {
+            break 'main_loop;
         }
     }
+
+    if config_saver.is_dirty() {
+        config_saver.flush_now(|| {
+            let _ = config_store.save(&sim.config());
+        });
+    }
+    Ok(())
 }
 
 fn main() {
@@ -1058,5 +1384,417 @@ mod tests {
         assert!(!pacer.pop_sim_step());
         assert!(!pacer.due_snapshot(after_canceled_menu));
         assert!(!pacer.due_present(after_canceled_menu));
+    }
+
+    struct MockCommandHost {
+        synced_tray: Vec<AppConfig>,
+        tray_paused: Vec<bool>,
+        synced_settings: Vec<(AppConfig, bool)>,
+        show_settings_calls: usize,
+        startup_calls: Vec<bool>,
+        power_state: PowerState,
+    }
+
+    impl MockCommandHost {
+        fn new() -> Self {
+            Self {
+                synced_tray: Vec::new(),
+                tray_paused: Vec::new(),
+                synced_settings: Vec::new(),
+                show_settings_calls: 0,
+                startup_calls: Vec::new(),
+                power_state: PowerState::default(),
+            }
+        }
+    }
+
+    impl CommandHost for MockCommandHost {
+        fn sync_tray(&mut self, cfg: AppConfig) {
+            self.synced_tray.push(cfg);
+        }
+
+        fn set_tray_paused(&mut self, paused: bool) {
+            self.tray_paused.push(paused);
+        }
+
+        fn sync_settings(&mut self, cfg: AppConfig, paused: bool) {
+            self.synced_settings.push((cfg, paused));
+        }
+
+        fn show_settings(&mut self) {
+            self.show_settings_calls += 1;
+        }
+
+        fn set_startup_enabled(&mut self, enabled: bool) {
+            self.startup_calls.push(enabled);
+        }
+
+        fn sample_power(&mut self) -> PowerState {
+            self.power_state
+        }
+    }
+
+    struct ScriptedCursorSource {
+        responses: VecDeque<Result<wf_core::CursorSample, &'static str>>,
+        calls: usize,
+    }
+
+    impl CursorSource for ScriptedCursorSource {
+        type Error = &'static str;
+
+        fn sample_cursor(&mut self) -> Result<wf_core::CursorSample, Self::Error> {
+            self.calls += 1;
+            self.responses
+                .pop_front()
+                .unwrap_or(Err("no scripted cursor"))
+        }
+    }
+
+    #[test]
+    fn unified_command_dispatch_handles_settings_startup_pause_clear_and_quit() {
+        use wf_core::{BatteryMode, WeatherPreset};
+
+        let t0 = Instant::now();
+        let monitor = Rect::new(0, 0, 1920, 1080);
+        let mut sim = Simulation::with_config(
+            99,
+            SimConfig {
+                auto_spawn: false,
+                ..SimConfig::default()
+            },
+        );
+        sim.apply_scene(Scene {
+            monitors: vec![monitor],
+            surfaces: vec![WindowSurface::app(
+                WindowId(7),
+                Rect::new(100, 200, 400, 400),
+                true,
+            )],
+            cursor: None,
+        });
+        sim.spawn_ambient_flake(Flake::basic(200.0, 195.0, 3.0, 0, 255), 0.0, 120.0);
+        sim.step(0.1);
+        assert!(sim.owner_drift_mass(WindowId(7)) > 0);
+
+        let mut surface = MockSurface::new();
+        surface.visible = true;
+        let mut pacer = FramePacer::new(t0);
+        let mut saver = ConfigSaver::new();
+        let mut host = MockCommandHost::new();
+        let mut state = LoopState {
+            mode: RunMode::Running,
+            user_paused: false,
+            power_paused: false,
+            last_power_poll: t0,
+        };
+
+        let mut ctx = DispatchContext {
+            sim: &mut sim,
+            surface: &mut surface,
+            pacer: &mut pacer,
+            config_saver: &mut saver,
+            host: &mut host,
+            state: &mut state,
+        };
+
+        // 1) SetPreset updates config, syncs UI, dirties pacer & config saver.
+        let flow = dispatch_user_command(
+            Command::SetPreset(WeatherPreset::Blizzard),
+            t0 + Duration::from_millis(10),
+            &mut ctx,
+        );
+        assert!(matches!(flow, ControlFlow::Continue(())));
+        assert_eq!(ctx.sim.config().preset, WeatherPreset::Blizzard);
+        assert!(ctx.pacer.has_unpresented_update);
+        assert!(ctx.config_saver.is_dirty());
+        assert_eq!(
+            ctx.host.synced_tray.last().map(|c| c.preset),
+            Some(WeatherPreset::Blizzard)
+        );
+        assert_eq!(
+            ctx.host.synced_settings.last().map(|(c, _)| c.preset),
+            Some(WeatherPreset::Blizzard)
+        );
+
+        // 2) ClearSnow clears settled drift and marks pacer dirty without marking config dirty.
+        ctx.pacer.mark_presented(t0 + Duration::from_millis(20));
+        let mut dummy_saves = 0usize;
+        assert!(ctx.config_saver.flush_now(|| dummy_saves += 1));
+        assert_eq!(dummy_saves, 1);
+        assert!(!ctx.config_saver.is_dirty());
+
+        let flow =
+            dispatch_user_command(Command::ClearSnow, t0 + Duration::from_millis(30), &mut ctx);
+        assert!(matches!(flow, ControlFlow::Continue(())));
+        assert_eq!(ctx.sim.owner_drift_mass(WindowId(7)), 0);
+        assert!(ctx.pacer.has_unpresented_update);
+        assert!(!ctx.config_saver.is_dirty());
+
+        // 3) SetStartupEnabled invokes startup handler and marks config dirty.
+        let flow = dispatch_user_command(
+            Command::SetStartupEnabled(true),
+            t0 + Duration::from_millis(40),
+            &mut ctx,
+        );
+        assert!(matches!(flow, ControlFlow::Continue(())));
+        assert!(ctx.sim.config().startup_enabled);
+        assert_eq!(ctx.host.startup_calls, vec![true]);
+        assert!(ctx.config_saver.is_dirty());
+
+        // 4) OpenSettings syncs and shows the settings window.
+        let flow = dispatch_user_command(
+            Command::OpenSettings,
+            t0 + Duration::from_millis(50),
+            &mut ctx,
+        );
+        assert!(matches!(flow, ControlFlow::Continue(())));
+        assert_eq!(ctx.host.show_settings_calls, 1);
+
+        // 5) TogglePause transitions Running -> Paused -> Resuming -> Paused.
+        let flow = dispatch_user_command(
+            Command::TogglePause,
+            t0 + Duration::from_millis(60),
+            &mut ctx,
+        );
+        assert!(matches!(flow, ControlFlow::Continue(())));
+        assert!(ctx.state.user_paused);
+        assert_eq!(ctx.state.mode, RunMode::Paused);
+        assert!(ctx.sim.is_paused());
+        assert!(!ctx.surface.visible);
+        assert_eq!(ctx.host.tray_paused.last().copied(), Some(true));
+
+        let flow = dispatch_user_command(
+            Command::TogglePause,
+            t0 + Duration::from_millis(70),
+            &mut ctx,
+        );
+        assert!(matches!(flow, ControlFlow::Continue(())));
+        assert!(!ctx.state.user_paused);
+        assert_eq!(ctx.state.mode, RunMode::Resuming);
+        assert_eq!(ctx.host.tray_paused.last().copied(), Some(false));
+
+        let flow = dispatch_user_command(
+            Command::TogglePause,
+            t0 + Duration::from_millis(80),
+            &mut ctx,
+        );
+        assert!(matches!(flow, ControlFlow::Continue(())));
+        assert!(ctx.state.user_paused);
+        assert_eq!(ctx.state.mode, RunMode::Paused);
+        assert!(ctx.sim.is_paused());
+
+        // 6) SetBatteryMode recomputes throttle immediately.
+        ctx.host.power_state = PowerState {
+            on_battery: true,
+            battery_saver: false,
+            battery_percent: Some(50),
+        };
+        let flow = dispatch_user_command(
+            Command::SetBatteryMode(BatteryMode::AutoThrottle),
+            t0 + Duration::from_millis(90),
+            &mut ctx,
+        );
+        assert!(matches!(flow, ControlFlow::Continue(())));
+        assert!(ctx.pacer.present_interval > PRESENT_INTERVAL);
+
+        // 7) Quit returns ControlFlow::Break(()).
+        let flow = dispatch_user_command(Command::Quit, t0 + Duration::from_millis(100), &mut ctx);
+        assert!(matches!(flow, ControlFlow::Break(())));
+    }
+
+    #[test]
+    fn config_saver_debounces_500ms_and_flushes_immediately_on_exit() {
+        let t0 = Instant::now();
+        let mut saver = ConfigSaver::new();
+        let mut saves = 0usize;
+
+        assert!(!saver.is_dirty());
+        assert!(!saver.flush_if_due(t0, || saves += 1));
+        assert!(!saver.flush_now(|| saves += 1));
+        assert_eq!(saves, 0);
+
+        saver.mark_dirty(t0);
+        assert!(saver.is_dirty());
+        assert!(!saver.flush_if_due(t0 + Duration::from_millis(499), || saves += 1));
+        assert_eq!(saves, 0);
+
+        // Continuous drag resets the 500ms window from the latest mark.
+        let t_drag = t0 + Duration::from_millis(300);
+        saver.mark_dirty(t_drag);
+        assert!(!saver.flush_if_due(t0 + Duration::from_millis(500), || saves += 1));
+        assert_eq!(saves, 0);
+        assert!(saver.is_dirty());
+
+        // 500ms after the last drag flushes once.
+        assert!(saver.flush_if_due(t_drag + CONFIG_SAVE_DEBOUNCE, || saves += 1));
+        assert_eq!(saves, 1);
+        assert!(!saver.is_dirty());
+        assert!(!saver.flush_if_due(t_drag + Duration::from_secs(2), || saves += 1));
+        assert_eq!(saves, 1);
+
+        // Immediate flush on exit persists pending changes without waiting 500ms.
+        saver.mark_dirty(t_drag + Duration::from_secs(3));
+        assert!(saver.flush_now(|| saves += 1));
+        assert_eq!(saves, 2);
+        assert!(!saver.is_dirty());
+    }
+
+    #[test]
+    fn power_policy_scales_present_interval_and_preserves_user_pause() {
+        use wf_core::BatteryMode;
+
+        // Scaling and clamping behavior.
+        assert_eq!(effective_present_interval(1.0), PRESENT_INTERVAL);
+        assert_eq!(effective_present_interval(f32::NAN), PRESENT_INTERVAL);
+        assert_eq!(effective_present_interval(f32::INFINITY), PRESENT_INTERVAL);
+        assert_eq!(effective_present_interval(2.0), PRESENT_INTERVAL);
+        assert_eq!(effective_present_interval(0.5), PRESENT_INTERVAL * 2);
+        assert_eq!(effective_present_interval(0.0), PRESENT_INTERVAL * 4);
+
+        let t0 = Instant::now();
+        let mut pacer = FramePacer::new(t0);
+        pacer.set_present_interval(effective_present_interval(0.5));
+        pacer.mark_dirty();
+        assert!(!pacer.due_present(t0 + PRESENT_INTERVAL));
+        assert!(pacer.due_present(t0 + PRESENT_INTERVAL * 2));
+
+        let mut sim = Simulation::new(77);
+        let mut surface = MockSurface::new();
+        surface.visible = true;
+        let mut saver = ConfigSaver::new();
+        let mut host = MockCommandHost::new();
+        let mut state = LoopState {
+            mode: RunMode::Running,
+            user_paused: false,
+            power_paused: false,
+            last_power_poll: t0,
+        };
+        let mut ctx = DispatchContext {
+            sim: &mut sim,
+            surface: &mut surface,
+            pacer: &mut pacer,
+            config_saver: &mut saver,
+            host: &mut host,
+            state: &mut state,
+        };
+
+        // Switch to PauseOnBattery on AC -> still running.
+        let _ = dispatch_user_command(
+            Command::SetBatteryMode(BatteryMode::PauseOnBattery),
+            t0,
+            &mut ctx,
+        );
+        assert_eq!(ctx.state.mode, RunMode::Running);
+        assert!(!ctx.state.power_paused);
+
+        // Moving onto battery auto-pauses without marking user_paused.
+        let on_battery = PowerState {
+            on_battery: true,
+            battery_saver: false,
+            battery_percent: Some(60),
+        };
+        apply_power_policy(on_battery, t0 + Duration::from_secs(5), &mut ctx);
+        assert!(ctx.state.power_paused);
+        assert!(!ctx.state.user_paused);
+        assert_eq!(ctx.state.mode, RunMode::Paused);
+        assert!(ctx.sim.is_paused());
+        assert!(!ctx.surface.visible);
+        assert_eq!(ctx.host.tray_paused.last().copied(), Some(false));
+
+        // Returning to AC auto-resumes when user did not pause.
+        let on_ac = PowerState {
+            on_battery: false,
+            battery_saver: false,
+            battery_percent: Some(65),
+        };
+        apply_power_policy(on_ac, t0 + Duration::from_secs(10), &mut ctx);
+        assert!(!ctx.state.power_paused);
+        assert_eq!(ctx.state.mode, RunMode::Resuming);
+
+        // If the user paused manually, AC recovery must NOT auto-resume.
+        ctx.state.mode = RunMode::Paused;
+        ctx.state.user_paused = true;
+        ctx.state.power_paused = true;
+        apply_power_policy(on_ac, t0 + Duration::from_secs(15), &mut ctx);
+        assert!(!ctx.state.power_paused);
+        assert!(ctx.state.user_paused);
+        assert_eq!(ctx.state.mode, RunMode::Paused);
+    }
+
+    #[test]
+    fn sample_and_apply_cursor_forwards_active_samples_and_handles_disabled_or_error() {
+        use wf_core::CursorSample;
+
+        let monitor = Rect::new(0, 0, 1920, 1080);
+        let mut sim = Simulation::with_config(
+            55,
+            SimConfig {
+                auto_spawn: false,
+                ..SimConfig::default()
+            },
+        );
+        sim.apply_scene(Scene {
+            monitors: vec![monitor],
+            surfaces: vec![WindowSurface::app(
+                WindowId(3),
+                Rect::new(100, 200, 400, 400),
+                true,
+            )],
+            cursor: None,
+        });
+        for x in (180..=260).step_by(4) {
+            sim.spawn_ambient_flake(Flake::basic(x as f32, 195.0, 3.0, 0, 255), 0.0, 120.0);
+        }
+        sim.step(0.1);
+        let initial_mass = sim.owner_drift_mass(WindowId(3));
+        assert!(initial_mass > 0);
+
+        // When disabled, source is not sampled and drift mass stays intact.
+        let _ = sim.apply_command(Command::SetCursorBrushEnabled(false));
+        let mut disabled_source = ScriptedCursorSource {
+            responses: VecDeque::from([Ok(CursorSample {
+                x: 200,
+                y: 198,
+                active: true,
+            })]),
+            calls: 0,
+        };
+        sample_and_apply_cursor(&mut disabled_source, &mut sim, SIM_DT_SECS);
+        assert_eq!(disabled_source.calls, 0);
+        assert_eq!(sim.owner_drift_mass(WindowId(3)), initial_mass);
+
+        // Source errors pass None cleanly without panicking or altering drift.
+        let _ = sim.apply_command(Command::SetCursorBrushEnabled(true));
+        let mut err_source = ScriptedCursorSource {
+            responses: VecDeque::from([Err("cursor query denied")]),
+            calls: 0,
+        };
+        sample_and_apply_cursor(&mut err_source, &mut sim, SIM_DT_SECS);
+        assert_eq!(err_source.calls, 1);
+        assert_eq!(sim.owner_drift_mass(WindowId(3)), initial_mass);
+
+        // Rapid active cursor sweep across the top ledge brushes away settled snow.
+        let mut sweep_source = ScriptedCursorSource {
+            responses: VecDeque::from([
+                Ok(CursorSample {
+                    x: 150,
+                    y: 198,
+                    active: true,
+                }),
+                Ok(CursorSample {
+                    x: 280,
+                    y: 198,
+                    active: true,
+                }),
+            ]),
+            calls: 0,
+        };
+        sample_and_apply_cursor(&mut sweep_source, &mut sim, SIM_DT_SECS);
+        sample_and_apply_cursor(&mut sweep_source, &mut sim, SIM_DT_SECS);
+        assert_eq!(sweep_source.calls, 2);
+        assert!(
+            sim.owner_drift_mass(WindowId(3)) < initial_mass,
+            "expected cursor sweep to brush snow off window ledge"
+        );
     }
 }

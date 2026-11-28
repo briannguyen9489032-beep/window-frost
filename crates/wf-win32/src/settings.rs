@@ -158,6 +158,8 @@ mod imp {
     const ID_BTN_CLEAR: u16 = 113;
     const ID_BTN_PAUSE: u16 = 114;
     const ID_BTN_CLOSE: u16 = 115;
+    /// Dialog cancel command ID (`IDCANCEL`), sent by `IsDialogMessageW` on Escape.
+    const ID_DIALOG_CANCEL: u16 = 2;
 
     const ID_LBL_PRESET: u16 = 201;
     const ID_LBL_INTENSITY: u16 = 202;
@@ -764,7 +766,7 @@ mod imp {
             )),
             ID_BTN_CLEAR if notif == BN_CLICKED as u16 => Some(Command::ClearSnow),
             ID_BTN_PAUSE if notif == BN_CLICKED as u16 => Some(Command::TogglePause),
-            ID_BTN_CLOSE if notif == BN_CLICKED as u16 => {
+            id if id == ID_DIALOG_CANCEL || (id == ID_BTN_CLOSE && notif == BN_CLICKED as u16) => {
                 // SAFETY: `hwnd` is the settings window; hiding avoids destroying or quitting.
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_HIDE);
@@ -1413,6 +1415,29 @@ mod tests {
             Instant::now(),
             win.dialog_hwnd_raw()
         ));
+
+        // Escape / IDCANCEL (ctrl_id == 2) via WM_COMMAND must also hide without quitting.
+        let cancel_hwnd = win
+            .dialog_hwnd_raw()
+            .expect("re-shown settings window should expose dialog HWND");
+        // SAFETY: `cancel_hwnd` is the live window handle owned by `win` for the test scope.
+        unsafe {
+            let _ = SendMessageW(
+                HWND(cancel_hwnd as *mut c_void),
+                windows::Win32::UI::WindowsAndMessaging::WM_COMMAND,
+                Some(WPARAM(2)),
+                Some(LPARAM(0)),
+            );
+        }
+        assert!(!win.is_visible());
+        assert_eq!(win.dialog_hwnd_raw(), None);
+        assert!(crate::pump_messages_until_with_dialog(
+            Instant::now(),
+            win.dialog_hwnd_raw()
+        ));
+
+        win.show();
+        assert!(win.is_visible());
 
         win.hide();
         assert!(!win.is_visible());
