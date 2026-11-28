@@ -11,15 +11,21 @@ pub mod wind;
 use std::collections::{HashMap, HashSet};
 
 use wf_core::{
-    CascadeClump, DriftSegment, FallingShard, Flake, Frame, Icicle, Rect, Scene, SnowmanState,
-    SnowplowState, WindowId,
+    AppConfig, CascadeClump, Command, CommandOutcome, CursorSample, DepthLayer, DriftSegment, Edge,
+    Facing, FallingShard, Flake, Frame, Icicle, Rect, Scene, SnowmanState, SnowplowState,
+    SurfaceKind, WindowId, WindowSurface,
 };
 
+use cascade::{CascadeEngine, MotionKind, WindowMotionTracker};
+use cursor::{BrushedParticle, CursorBrushEngine};
+use icicles::IcicleEngine;
 pub use occlusion::{
     DEFAULT_MAX_DRIFT_HEIGHT, ExposedLedge, compute_exposed_ledges,
     compute_exposed_ledges_with_limit,
 };
 use rng::SplitMix64;
+use toys::{TaskbarSurfaceSpan, ToySprayParticle, ToysEngine};
+use wind::{WindField, pick_depth_layer, profile_for_layer};
 
 /// Tunable simulation parameters.
 #[derive(Debug, Clone)]
@@ -33,20 +39,22 @@ pub struct SimConfig {
     pub detach_ttl_secs: f32,
     pub pass_through_ratio: f32,
     pub auto_spawn: bool,
+    pub enable_monitor_bottom_fallback: bool,
 }
 
 impl Default for SimConfig {
     fn default() -> Self {
         Self {
             max_drift_height: DEFAULT_MAX_DRIFT_HEIGHT,
-            flakes_per_megapixel: 120.0,
+            flakes_per_megapixel: 240.0,
             min_flakes: 100,
-            max_flakes: 450,
+            max_flakes: 700,
             gravity_px_per_sec: 72.0,
             detach_gravity_px_per_sec: 260.0,
             detach_ttl_secs: 1.6,
             pass_through_ratio: 0.40,
             auto_spawn: true,
+            enable_monitor_bottom_fallback: false,
         }
     }
 }
@@ -74,6 +82,10 @@ struct AmbientFlake {
     sprite: u8,
     alpha: u8,
     pass_through: bool,
+    depth: DepthLayer,
+    rotation_rad: f32,
+    rot_speed: f32,
+    flutter_phase: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -93,6 +105,7 @@ struct DetachedFlake {
 #[derive(Debug, Clone)]
 pub struct Simulation {
     config: SimConfig,
+    app_config: AppConfig,
     rng: SplitMix64,
     paused: bool,
     sim_time: f32,
@@ -101,6 +114,17 @@ pub struct Simulation {
     owners: HashMap<WindowId, OwnerPile>,
     ambient: Vec<AmbientFlake>,
     detached: Vec<DetachedFlake>,
+    wind_field: WindField,
+    motion_tracker: WindowMotionTracker,
+    cascade: CascadeEngine,
+    cursor_brush: CursorBrushEngine,
+    icicles: IcicleEngine,
+    toys: ToysEngine,
+    last_cursor: Option<CursorSample>,
+    taskbar_spans: Vec<TaskbarSurfaceSpan>,
+    scratch_span_masses: Vec<u32>,
+    scratch_brush_spray: Vec<BrushedParticle>,
+    scratch_toy_spray: Vec<ToySprayParticle>,
     frame_flakes: Vec<Flake>,
     frame_drifts: Vec<DriftSegment>,
     frame_drift_contour: Vec<u8>,
@@ -119,8 +143,11 @@ impl Simulation {
 
     /// Creates a new simulation with an explicit configuration.
     pub fn with_config(seed: u64, config: SimConfig) -> Self {
+        let app_config = AppConfig::default();
         Self {
+            wind_field: WindField::new(app_config.wind),
             config,
+            app_config,
             rng: SplitMix64::new(seed),
             paused: false,
             sim_time: 0.0,
@@ -129,6 +156,16 @@ impl Simulation {
             owners: HashMap::new(),
             ambient: Vec::new(),
             detached: Vec::new(),
+            motion_tracker: WindowMotionTracker::new(),
+            cascade: CascadeEngine::new(),
+            cursor_brush: CursorBrushEngine::new(),
+            icicles: IcicleEngine::new(),
+            toys: ToysEngine::new(),
+            last_cursor: None,
+            taskbar_spans: Vec::new(),
+            scratch_span_masses: Vec::new(),
+            scratch_brush_spray: Vec::new(),
+            scratch_toy_spray: Vec::new(),
             frame_flakes: Vec::new(),
             frame_drifts: Vec::new(),
             frame_drift_contour: Vec::new(),
@@ -138,6 +175,153 @@ impl Simulation {
             frame_snowplows: Vec::new(),
             frame_snowmen: Vec::new(),
         }
+    }
+
+    /// Returns the active user configuration state.
+    pub fn config(&self) -> AppConfig {
+        self.app_config
+    }
+
+    /// Enables or disables synthesized monitor-bottom snow ledges when no taskbar is present.
+    pub fn set_monitor_bottom_fallback(&mut self, enabled: bool) {
+        self.config.enable_monitor_bottom_fallback = enabled;
+    }
+
+    /// Applies an [`AppConfig`] snapshot to simulation density, wind, and feature flags.
+    pub fn apply_config(&mut self, cfg: AppConfig) {
+        let cfg = cfg.sanitized();
+        self.app_config = cfg;
+        self.config.flakes_per_megapixel = 80.0 + cfg.intensity * 440.0;
+        self.config.min_flakes = (40.0 + cfg.intensity * 180.0).round() as usize;
+        self.config.max_flakes = (180.0 + cfg.intensity * 720.0).round() as usize;
+        self.wind_field.set_wind(cfg.wind);
+        self.toys.set_enabled(cfg.toys_enabled);
+
+        if !cfg.accumulation_enabled {
+            for owner in self.owners.values_mut() {
+                owner.cells.fill(0);
+                owner.jitter_stash.clear();
+            }
+            self.cascade.clear();
+        }
+        if !cfg.taskbar_snow_enabled {
+            self.taskbar_spans.clear();
+        }
+        if !self.paused && self.config.auto_spawn && !self.monitors.is_empty() {
+            self.sync_ambient_population();
+        }
+        self.rebuild_frame();
+    }
+
+    /// Applies a canonical [`Command`] to both configuration and live simulation state.
+    pub fn apply_command(&mut self, cmd: Command) -> CommandOutcome {
+        let outcome = self.app_config.apply_command(cmd);
+        match cmd {
+            Command::ClearSnow => {
+                for owner in self.owners.values_mut() {
+                    owner.cells.fill(0);
+                    owner.jitter_stash.clear();
+                }
+                self.detached.clear();
+                self.cascade.clear();
+                self.icicles.clear();
+                self.toys.clear();
+                self.rebuild_frame();
+            }
+            Command::TogglePause => {
+                self.paused = !self.paused;
+            }
+            _ => {
+                self.apply_config(self.app_config);
+            }
+        }
+        outcome
+    }
+
+    /// Returns the active attached icicle count.
+    pub fn icicle_count(&self) -> usize {
+        self.icicles.icicle_count()
+    }
+
+    /// Returns the active falling cascade clump count.
+    pub fn clump_count(&self) -> usize {
+        self.cascade.clump_count()
+    }
+
+    /// Triggers a snowplow patrol along the primary taskbar/bottom span for showcase/tests.
+    pub fn trigger_snowplow_for_test(&mut self) {
+        if let Some(&span) = self.taskbar_spans.first() {
+            self.toys.trigger_snowplow_for_test(span, Facing::Right);
+            self.rebuild_frame();
+        }
+    }
+
+    /// Applies a physical cursor sample for snow brushing and snowman knock-down.
+    pub fn apply_cursor(&mut self, sample: Option<CursorSample>, dt_secs: f32) {
+        let prev_cursor = self.last_cursor;
+        self.cursor_brush.update_sample(sample, dt_secs);
+        self.last_cursor = sample;
+        if self.paused {
+            return;
+        }
+
+        if self.app_config.cursor_brush_enabled && self.app_config.accumulation_enabled {
+            let mut owner_ids: Vec<WindowId> = self.owners.keys().copied().collect();
+            owner_ids.sort_unstable();
+            self.scratch_brush_spray.clear();
+            for owner_id in owner_ids {
+                if let Some(owner) = self.owners.get_mut(&owner_id) {
+                    if owner.moving {
+                        continue;
+                    }
+                    let _ = self.cursor_brush.brush_drift_columns(
+                        owner.rect.left,
+                        owner.rect.top,
+                        &mut owner.cells,
+                        &mut self.rng,
+                        &mut self.scratch_brush_spray,
+                    );
+                }
+            }
+            for p in self.scratch_brush_spray.drain(..) {
+                self.detached.push(DetachedFlake {
+                    x: p.x,
+                    y: p.y,
+                    vx: p.vx,
+                    vy: p.vy,
+                    radius: p.radius,
+                    sprite: p.sprite,
+                    alpha: p.alpha,
+                    ttl: p.ttl,
+                    max_ttl: p.max_ttl,
+                });
+            }
+        }
+
+        if self.app_config.toys_enabled {
+            self.scratch_toy_spray.clear();
+            let _ = self.toys.apply_cursor_knock(
+                sample,
+                prev_cursor,
+                &mut self.rng,
+                &mut self.scratch_toy_spray,
+            );
+            for p in self.scratch_toy_spray.drain(..) {
+                self.detached.push(DetachedFlake {
+                    x: p.x,
+                    y: p.y,
+                    vx: p.vx,
+                    vy: p.vy,
+                    radius: p.radius,
+                    sprite: p.sprite,
+                    alpha: p.alpha,
+                    ttl: p.ttl,
+                    max_ttl: p.max_ttl,
+                });
+            }
+        }
+
+        self.rebuild_frame();
     }
 
     /// Pauses or resumes the simulation.
@@ -194,26 +378,97 @@ impl Simulation {
             sprite: flake.sprite,
             alpha: flake.alpha,
             pass_through: false,
+            depth: flake.depth,
+            rotation_rad: flake.rotation_rad,
+            rot_speed: 0.0,
+            flutter_phase: flake.flutter_phase_rad,
         });
         self.rebuild_frame();
     }
 
     /// Reconciles the simulation against a new desktop scene snapshot.
     pub fn apply_scene(&mut self, scene: Scene) {
-        let active_ids: HashSet<WindowId> = scene
+        let mut effective_scene = scene;
+        for surface in &mut effective_scene.surfaces {
+            if !self.app_config.accumulation_enabled
+                || (surface.kind == SurfaceKind::Taskbar && !self.app_config.taskbar_snow_enabled)
+            {
+                surface.can_settle = false;
+            }
+        }
+
+        if self.config.enable_monitor_bottom_fallback
+            && self.app_config.accumulation_enabled
+            && self.app_config.taskbar_snow_enabled
+        {
+            for (idx, &monitor) in effective_scene.monitors.iter().enumerate() {
+                if monitor.is_empty() {
+                    continue;
+                }
+                let has_bottom_taskbar = effective_scene.surfaces.iter().any(|s| {
+                    s.kind == SurfaceKind::Taskbar
+                        && s.can_settle
+                        && s.rect.intersect(monitor).is_some()
+                        && s.rect.bottom >= monitor.bottom - 120
+                        && s.rect.top >= monitor.top + monitor.height() / 2
+                });
+                if !has_bottom_taskbar {
+                    effective_scene.surfaces.push(WindowSurface {
+                        id: WindowId(0xFFFF_0000_0000_0000 | idx as u64),
+                        rect: Rect::new(
+                            monitor.left,
+                            monitor.bottom - 1,
+                            monitor.right,
+                            monitor.bottom,
+                        ),
+                        kind: SurfaceKind::MonitorBottom,
+                        settle_edge: Edge::Top,
+                        can_settle: true,
+                    });
+                }
+            }
+        }
+
+        let active_ids: HashSet<WindowId> = effective_scene
             .surfaces
             .iter()
             .filter(|s| s.can_settle && !s.rect.is_empty())
             .map(|s| s.id)
             .collect();
 
+        if !self.paused && self.app_config.accumulation_enabled {
+            let mut vanished: Vec<WindowId> = self
+                .owners
+                .keys()
+                .copied()
+                .filter(|id| !active_ids.contains(id))
+                .collect();
+            vanished.sort_unstable();
+            for id in vanished {
+                if let Some(owner) = self.owners.get(&id)
+                    && owner.cells.iter().any(|&h| h > 0)
+                {
+                    self.cascade.spawn_from_closed_pile(
+                        owner.rect.top,
+                        owner.rect.left,
+                        &owner.cells,
+                        &mut self.rng,
+                    );
+                }
+            }
+        }
+
         // Purge vanished, minimized, or cloaked window owners immediately.
         self.owners.retain(|id, _| active_ids.contains(id));
+        self.motion_tracker.retain(|id| active_ids.contains(id));
 
-        for surface in &scene.surfaces {
+        for surface in &effective_scene.surfaces {
             if !surface.can_settle || surface.rect.is_empty() {
                 continue;
             }
+            let motion = self
+                .motion_tracker
+                .update(surface.id, surface.rect, 1.0 / 20.0);
             let width = surface.rect.width() as usize;
             if let Some(owner) = self.owners.get_mut(&surface.id) {
                 if surface.rect != owner.rect {
@@ -314,7 +569,18 @@ impl Simulation {
                             owner.caps.resize(width, 0);
                             owner.rect = surface.rect;
                         } else {
-                            // Top or left edge moved beyond 1px jitter: detach existing snow once at old coords.
+                            // Top or left edge moved beyond 1px jitter: shed clumps on vigorous shake
+                            // and detach remaining snow once at old coords.
+                            if motion.kind == MotionKind::VigorousShake {
+                                let _ = self.cascade.spawn_from_shake(
+                                    owner.rect.top,
+                                    owner.rect.left,
+                                    &mut owner.cells,
+                                    motion.shake_impulse,
+                                    (motion.vx, motion.vy),
+                                    &mut self.rng,
+                                );
+                            }
                             Self::detach_owner_pile(
                                 owner,
                                 &mut self.detached,
@@ -359,7 +625,25 @@ impl Simulation {
         }
 
         self.exposed_ledges =
-            compute_exposed_ledges_with_limit(&scene, self.config.max_drift_height);
+            compute_exposed_ledges_with_limit(&effective_scene, self.config.max_drift_height);
+
+        self.taskbar_spans.clear();
+        if self.app_config.taskbar_snow_enabled {
+            for ledge in &self.exposed_ledges {
+                let is_taskbar_surface = effective_scene.surfaces.iter().any(|s| {
+                    s.id == ledge.owner
+                        && matches!(s.kind, SurfaceKind::Taskbar | SurfaceKind::MonitorBottom)
+                });
+                if is_taskbar_surface {
+                    self.taskbar_spans.push(TaskbarSurfaceSpan {
+                        owner: ledge.owner,
+                        x0: ledge.x0,
+                        x1: ledge.x1,
+                        baseline_y: ledge.y,
+                    });
+                }
+            }
+        }
 
         for owner in self.owners.values_mut() {
             owner.caps.fill(0);
@@ -388,7 +672,16 @@ impl Simulation {
             }
         }
 
-        self.monitors = scene.monitors;
+        self.icicles.apply_scene(
+            &effective_scene,
+            self.app_config.icicles_enabled,
+            self.paused,
+        );
+
+        self.monitors = effective_scene.monitors;
+        if let Some(cursor) = effective_scene.cursor {
+            self.apply_cursor(Some(cursor), 1.0 / 20.0);
+        }
         if !self.paused && self.config.auto_spawn {
             self.sync_ambient_population();
         }
@@ -410,6 +703,99 @@ impl Simulation {
 
         self.step_detached(dt);
         self.step_ambient(dt);
+
+        if self.app_config.accumulation_enabled && self.cascade.clump_count() > 0 {
+            let mut landed_hits: Vec<(WindowId, i32, u8)> = Vec::new();
+            self.cascade.step(
+                dt,
+                self.sim_time,
+                &self.wind_field,
+                &self.monitors,
+                &self.exposed_ledges,
+                |owner, hit_x, mass| {
+                    landed_hits.push((owner, hit_x, mass));
+                },
+            );
+            for (owner_id, hit_x, mass) in landed_hits {
+                if let Some(owner) = self.owners.get_mut(&owner_id) {
+                    let deposits = usize::from((mass / 2).clamp(1, 4));
+                    for _ in 0..deposits {
+                        deposit_and_relax(owner, hit_x);
+                    }
+                }
+            }
+        }
+
+        let snowfall_active = self.config.auto_spawn || !self.ambient.is_empty();
+        self.icicles.step(
+            dt,
+            &self.monitors,
+            snowfall_active,
+            self.app_config.icicles_enabled,
+            &mut self.rng,
+        );
+
+        if self.app_config.toys_enabled && self.app_config.taskbar_snow_enabled {
+            self.scratch_span_masses.clear();
+            for span in &self.taskbar_spans {
+                let mass = self
+                    .owners
+                    .get(&span.owner)
+                    .map(|owner| {
+                        let start = (i64::from(span.x0) - i64::from(owner.rect.left))
+                            .clamp(0, owner.cells.len() as i64)
+                            as usize;
+                        let end = (i64::from(span.x1) - i64::from(owner.rect.left))
+                            .clamp(0, owner.cells.len() as i64)
+                            as usize;
+                        owner.cells[start..end].iter().map(|&h| u32::from(h)).sum()
+                    })
+                    .unwrap_or(0);
+                self.scratch_span_masses.push(mass);
+            }
+            self.scratch_toy_spray.clear();
+            let owners = &mut self.owners;
+            self.toys.step_toys(
+                dt,
+                &self.taskbar_spans,
+                &self.scratch_span_masses,
+                |owner_id, x0, x1| {
+                    let Some(owner) = owners.get_mut(&owner_id) else {
+                        return 0;
+                    };
+                    let start = (i64::from(x0) - i64::from(owner.rect.left))
+                        .clamp(0, owner.cells.len() as i64)
+                        as usize;
+                    let end = (i64::from(x1) - i64::from(owner.rect.left))
+                        .clamp(0, owner.cells.len() as i64) as usize;
+                    if start >= end {
+                        return 0;
+                    }
+                    let mut cleared = 0u32;
+                    for slot in &mut owner.cells[start..end] {
+                        cleared = cleared.saturating_add(u32::from(*slot));
+                        *slot = 0;
+                    }
+                    cleared
+                },
+                &mut self.rng,
+                &mut self.scratch_toy_spray,
+            );
+            for p in self.scratch_toy_spray.drain(..) {
+                self.detached.push(DetachedFlake {
+                    x: p.x,
+                    y: p.y,
+                    vx: p.vx,
+                    vy: p.vy,
+                    radius: p.radius,
+                    sprite: p.sprite,
+                    alpha: p.alpha,
+                    ttl: p.ttl,
+                    max_ttl: p.max_ttl,
+                });
+            }
+        }
+
         self.rebuild_frame();
     }
 
@@ -511,13 +897,29 @@ impl Simulation {
         for (idx, flake) in self.ambient.iter_mut().enumerate() {
             let prev_x = flake.x;
             let prev_y = flake.y;
-            let wind = if flake.sway_amp > 0.0 {
+            let sway = if flake.sway_amp > 0.0 {
                 (self.sim_time * 1.4 + flake.sway_phase).sin() * flake.sway_amp
             } else {
                 0.0
             };
-            let next_x = prev_x + (flake.vx + wind) * dt;
-            let next_y = prev_y + flake.vy * dt;
+            let wind_vx = if self.config.auto_spawn {
+                self.wind_field
+                    .sample_vx(self.sim_time, prev_x, prev_y, flake.depth)
+            } else {
+                0.0
+            };
+            let (wake_vx, wake_vy) = if self.app_config.cursor_brush_enabled {
+                self.cursor_brush
+                    .flake_wake_impulse(prev_x, prev_y, flake.depth)
+            } else {
+                (0.0, 0.0)
+            };
+            let next_x = prev_x + (flake.vx + sway + wind_vx + wake_vx) * dt;
+            let next_y = prev_y + (flake.vy + wake_vy) * dt;
+            flake.rotation_rad =
+                (flake.rotation_rad + flake.rot_speed * dt).rem_euclid(std::f32::consts::TAU);
+            flake.flutter_phase =
+                (flake.flutter_phase + dt * 2.2).rem_euclid(std::f32::consts::TAU);
 
             let mut best_hit: Option<(f32, usize, usize, f32)> = None;
             if !flake.pass_through && next_y > prev_y {
@@ -658,15 +1060,20 @@ impl Simulation {
         } else {
             monitor.top as f32 - self.rng.range_f32(2.0, 24.0)
         };
-        let scale = self.rng.range_f32(0.65, 1.35);
-        let vy = self.config.gravity_px_per_sec * scale;
-        let vx = self.rng.range_f32(-12.0, 12.0);
+        let depth = pick_depth_layer(self.rng.next_f32());
+        let profile = profile_for_layer(depth);
+        let speed_jitter = self.rng.range_f32(0.85, 1.15);
+        let vy = self.config.gravity_px_per_sec * profile.speed_scale * speed_jitter;
+        let vx = self.rng.range_f32(-10.0, 10.0);
         let sway_phase = self.rng.range_f32(0.0, std::f32::consts::TAU);
-        let sway_amp = self.rng.range_f32(6.0, 18.0);
-        let radius = self.rng.range_f32(2.0, 5.2);
-        let sprite = (self.rng.next_u64() & 3) as u8;
-        let alpha = self.rng.range_f32(135.0, 245.0).round() as u8;
-        let pass_through = self.rng.next_f32() < self.config.pass_through_ratio;
+        let sway_amp = self.rng.range_f32(6.0, 18.0) * profile.wind_sensitivity;
+        let radius = profile.sample_radius(self.rng.next_f32());
+        let sprite = (self.rng.next_u64() & 7) as u8;
+        let alpha = profile.sample_alpha(self.rng.next_f32());
+        let pass_through = self.rng.next_f32() < profile.pass_through_prob;
+        let rotation_rad = self.rng.range_f32(0.0, std::f32::consts::TAU);
+        let rot_speed = self.rng.range_f32(-0.9, 0.9);
+        let flutter_phase = self.rng.range_f32(0.0, std::f32::consts::TAU);
 
         Some(AmbientFlake {
             x,
@@ -679,6 +1086,10 @@ impl Simulation {
             sprite,
             alpha,
             pass_through,
+            depth,
+            rotation_rad,
+            rot_speed,
+            flutter_phase,
         })
     }
 
@@ -688,13 +1099,16 @@ impl Simulation {
             .reserve(self.ambient.len() + self.detached.len());
 
         for flake in &self.ambient {
-            self.frame_flakes.push(Flake::basic(
-                flake.x,
-                flake.y,
-                flake.radius,
-                flake.sprite,
-                flake.alpha,
-            ));
+            self.frame_flakes.push(Flake {
+                x: flake.x,
+                y: flake.y,
+                radius: flake.radius,
+                sprite: flake.sprite,
+                alpha: flake.alpha,
+                depth: flake.depth,
+                rotation_rad: flake.rotation_rad,
+                flutter_phase_rad: flake.flutter_phase,
+            });
         }
         for flake in &self.detached {
             self.frame_flakes.push(Flake::basic(
@@ -705,6 +1119,12 @@ impl Simulation {
                 flake.alpha,
             ));
         }
+
+        self.cascade.fill_frame_clumps(&mut self.frame_clumps);
+        self.icicles
+            .fill_frame(&mut self.frame_icicles, &mut self.frame_shards);
+        self.toys
+            .fill_frame(&mut self.frame_snowplows, &mut self.frame_snowmen);
 
         self.frame_drifts.clear();
         self.frame_drift_contour.clear();
@@ -930,7 +1350,7 @@ fn deposit_and_relax(owner: &mut OwnerPile, hit_x: i32) {
         run_end += 1;
     }
 
-    for (offset, amount) in [(0isize, 2u8), (-1, 2), (1, 2), (-2, 1), (2, 1)] {
+    for (offset, amount) in [(0isize, 3u8), (-1, 2), (1, 2), (-2, 1), (2, 1)] {
         let pos = center as isize + offset;
         if pos >= run_start as isize && pos < run_end as isize {
             let idx = pos as usize;
@@ -945,7 +1365,7 @@ fn deposit_and_relax(owner: &mut OwnerPile, hit_x: i32) {
         return;
     }
 
-    for _ in 0..2 {
+    for _ in 0..3 {
         for idx in relax_start..relax_end {
             let next_idx = idx + 1;
             let left_h = owner.cells[idx];
@@ -2831,5 +3251,132 @@ mod tests {
             "shrunk columns >= 180 must not resurrect on regrowth: {:?}",
             sim_combo.frame().drifts
         );
+    }
+
+    #[test]
+    fn command_clear_snow_and_presets_update_simulation_state() {
+        let mut sim = Simulation::new(101);
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface::app(
+                WindowId(1),
+                Rect::new(200, 200, 600, 500),
+                true,
+            )],
+            cursor: None,
+        });
+        for _ in 0..300 {
+            sim.step(1.0 / 60.0);
+        }
+        assert!(sim.owner_drift_mass(WindowId(1)) > 0);
+
+        let before_blizzard = sim.frame().flakes.len();
+        sim.apply_command(Command::SetPreset(wf_core::WeatherPreset::Blizzard));
+        let after_blizzard = sim.frame().flakes.len();
+        assert!(after_blizzard >= before_blizzard);
+
+        sim.apply_command(Command::ClearSnow);
+        assert_eq!(sim.owner_drift_mass(WindowId(1)), 0);
+        assert_eq!(sim.icicle_count(), 0);
+        assert_eq!(sim.clump_count(), 0);
+    }
+
+    #[test]
+    fn closing_upper_window_cascades_snow_onto_lower_window() {
+        let mut sim = Simulation::with_config(202, static_sim_config());
+        let upper = WindowSurface::app(WindowId(1), Rect::new(200, 120, 400, 220), true);
+        let lower = WindowSurface::app(WindowId(2), Rect::new(150, 260, 450, 500), true);
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![upper, lower],
+            cursor: None,
+        });
+
+        for _ in 0..10 {
+            sim.spawn_ambient_flake(test_flake(300.0, 115.0), 0.0, 120.0);
+        }
+        sim.step(0.1);
+        assert!(sim.owner_drift_mass(WindowId(1)) > 0);
+        let lower_before = sim.owner_drift_mass(WindowId(2));
+
+        // Close upper window -> spawns cascade clumps that fall onto lower window.
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![lower],
+            cursor: None,
+        });
+        assert!(sim.clump_count() > 0);
+
+        for _ in 0..90 {
+            sim.step(1.0 / 60.0);
+        }
+        assert!(
+            sim.owner_drift_mass(WindowId(2)) > lower_before,
+            "expected cascade from closed upper window to land on lower window"
+        );
+    }
+
+    #[test]
+    fn cursor_sweep_brushes_window_drift_and_emits_spray() {
+        let mut sim = Simulation::with_config(303, static_sim_config());
+        let win = WindowSurface::app(WindowId(1), Rect::new(200, 200, 400, 400), true);
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![win],
+            cursor: None,
+        });
+        for _ in 0..8 {
+            sim.spawn_ambient_flake(test_flake(300.0, 195.0), 0.0, 120.0);
+        }
+        sim.step(0.1);
+        let mass_before = sim.owner_drift_mass(WindowId(1));
+        assert!(mass_before > 0);
+
+        sim.apply_cursor(
+            Some(CursorSample {
+                x: 260,
+                y: 196,
+                active: true,
+            }),
+            1.0 / 60.0,
+        );
+        sim.apply_cursor(
+            Some(CursorSample {
+                x: 340,
+                y: 196,
+                active: true,
+            }),
+            1.0 / 60.0,
+        );
+
+        assert!(sim.owner_drift_mass(WindowId(1)) < mass_before);
+        assert!(sim.detached_count() > 0);
+    }
+
+    #[test]
+    fn stationary_window_grows_icicles_and_move_snaps_to_shards() {
+        let mut sim = Simulation::new(404);
+        let win = WindowSurface::app(WindowId(1), Rect::new(200, 160, 600, 360), true);
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![win],
+            cursor: None,
+        });
+        for _ in 0..360 {
+            sim.step(1.0 / 60.0);
+        }
+        assert!(sim.icicle_count() > 0);
+
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface::app(
+                WindowId(1),
+                Rect::new(240, 190, 640, 390),
+                true,
+            )],
+            cursor: None,
+        });
+        assert_eq!(sim.icicle_count(), 0);
+        assert!(!sim.frame().shards.is_empty());
     }
 }
