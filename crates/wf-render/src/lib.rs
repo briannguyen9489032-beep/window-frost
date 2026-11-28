@@ -29,33 +29,35 @@ impl SoftwareRasterizer {
         if drift.height == 0 || drift.x1 <= drift.x0 {
             return;
         }
-        let target_w = target.screen.width();
-        let target_h = target.screen.height();
+        let target_w = i64::from(target.screen.width());
+        let target_h = i64::from(target.screen.height());
+        let screen_left = i64::from(target.screen.left);
+        let screen_top = i64::from(target.screen.top);
 
-        let local_x0 = (drift.x0 - target.screen.left).max(0);
-        let local_x1 = (drift.x1 - target.screen.left).min(target_w);
+        let local_x0 = (i64::from(drift.x0) - screen_left).clamp(0, target_w) as i32;
+        let local_x1 = (i64::from(drift.x1) - screen_left).clamp(0, target_w) as i32;
         if local_x1 <= local_x0 {
             return;
         }
 
-        let base_y = drift.y - target.screen.top;
-        let col_h = i32::from(drift.height);
+        let base_y = i64::from(drift.y) - screen_top;
+        let col_h = i64::from(drift.height);
         let top_y = base_y - col_h;
-        let y_start = top_y.max(0);
-        let y_end = base_y.min(target_h);
+        let y_start = top_y.clamp(0, target_h) as i32;
+        let y_end = base_y.clamp(0, target_h) as i32;
         if y_end <= y_start {
             return;
         }
 
         for ly in y_start..y_end {
-            let row_from_top = (ly - top_y) as f32;
+            let row_from_top = (i64::from(ly) - top_y) as f32;
             let frac = if col_h <= 1 {
                 0.0
             } else {
                 (row_from_top / ((col_h - 1) as f32)).clamp(0.0, 1.0)
             };
 
-            let (r, g, b, alpha) = if ly == top_y {
+            let (r, g, b, alpha) = if i64::from(ly) == top_y {
                 (255u8, 255u8, 255u8, 208u8)
             } else {
                 let r = (255.0 - 31.0 * frac).round() as u8;
@@ -74,25 +76,25 @@ impl SoftwareRasterizer {
     }
 
     fn draw_flake(&self, flake: &Flake, target: &mut BgraTarget<'_>) {
-        if flake.alpha == 0 || flake.radius <= 0.0 {
+        if !flake.x.is_finite()
+            || !flake.y.is_finite()
+            || !flake.radius.is_finite()
+            || flake.alpha == 0
+            || flake.radius <= 0.0
+        {
             return;
         }
         let target_w = target.screen.width();
         let target_h = target.screen.height();
 
-        let local_cx = flake.x - target.screen.left as f32;
-        let local_cy = flake.y - target.screen.top as f32;
-        let r = flake.radius.max(0.5);
+        let local_cx = f64::from(flake.x) - f64::from(target.screen.left);
+        let local_cy = f64::from(flake.y) - f64::from(target.screen.top);
+        let r = f64::from(flake.radius).clamp(0.5, 128.0);
 
-        let x0 = (local_cx - r).floor() as i32;
-        let y0 = (local_cy - r).floor() as i32;
-        let x1 = (local_cx + r).ceil() as i32;
-        let y1 = (local_cy + r).ceil() as i32;
-
-        let cx0 = x0.max(0);
-        let cy0 = y0.max(0);
-        let cx1 = x1.min(target_w);
-        let cy1 = y1.min(target_h);
+        let cx0 = (local_cx - r).floor().clamp(0.0, f64::from(target_w)) as i32;
+        let cy0 = (local_cy - r).floor().clamp(0.0, f64::from(target_h)) as i32;
+        let cx1 = (local_cx + r).ceil().clamp(0.0, f64::from(target_w)) as i32;
+        let cy1 = (local_cy + r).ceil().clamp(0.0, f64::from(target_h)) as i32;
         if cx1 <= cx0 || cy1 <= cy0 {
             return;
         }
@@ -101,18 +103,18 @@ impl SoftwareRasterizer {
         let inv_diam = 1.0 / (2.0 * r);
 
         for ly in cy0..cy1 {
-            let v = ((ly as f32 + 0.5) - (local_cy - r)) * inv_diam;
+            let v = ((f64::from(ly) + 0.5) - (local_cy - r)) * inv_diam;
             if !(0.0..1.0).contains(&v) {
                 continue;
             }
             let row_offset = (ly as usize) * target.stride;
 
             for lx in cx0..cx1 {
-                let u = ((lx as f32 + 0.5) - (local_cx - r)) * inv_diam;
+                let u = ((f64::from(lx) + 0.5) - (local_cx - r)) * inv_diam;
                 if !(0.0..1.0).contains(&u) {
                     continue;
                 }
-                let mask_alpha = sample_sprite_bilinear(sprite, u, v);
+                let mask_alpha = sample_sprite_bilinear(sprite, u as f32, v as f32);
                 if mask_alpha == 0 {
                     continue;
                 }
@@ -677,5 +679,66 @@ mod tests {
             cb > ca + 0.1 && cb < ca + 0.4,
             "expected +0.25px centroid shift via draw(), got ca={ca}, cb={cb}"
         );
+    }
+
+    #[test]
+    fn extreme_signed_and_non_finite_primitives_do_not_overflow_or_panic() {
+        let mut raster = SoftwareRasterizer::new();
+        let screen = Rect::new(-1000, -1000, -968, -968);
+        let stride = 32 * 4;
+        let mut bytes = vec![0u8; 32 * stride];
+
+        let drifts = [
+            DriftSegment {
+                owner: WindowId(1),
+                x0: i32::MIN,
+                x1: i32::MAX,
+                y: i32::MIN,
+                height: 18,
+            },
+            DriftSegment {
+                owner: WindowId(2),
+                x0: i32::MAX - 10,
+                x1: i32::MAX,
+                y: i32::MAX,
+                height: 18,
+            },
+        ];
+        let flakes = [
+            Flake {
+                x: f32::NAN,
+                y: 0.0,
+                radius: 4.0,
+                sprite: 0,
+                alpha: 255,
+            },
+            Flake {
+                x: f32::INFINITY,
+                y: f32::NEG_INFINITY,
+                radius: 4.0,
+                sprite: 1,
+                alpha: 255,
+            },
+            Flake {
+                x: -984.0,
+                y: -984.0,
+                radius: f32::INFINITY,
+                sprite: 2,
+                alpha: 255,
+            },
+        ];
+
+        raster.draw(
+            Frame {
+                flakes: &flakes,
+                drifts: &drifts,
+            },
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut bytes,
+            },
+        );
+        assert!(bytes.iter().all(|&b| b == 0));
     }
 }

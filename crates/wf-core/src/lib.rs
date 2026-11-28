@@ -22,14 +22,26 @@ impl Rect {
 
     /// Returns the non-negative width in physical pixels.
     pub const fn width(self) -> i32 {
-        let w = self.right.saturating_sub(self.left);
-        if w > 0 { w } else { 0 }
+        let w = self.right as i64 - self.left as i64;
+        if w <= 0 {
+            0
+        } else if w > i32::MAX as i64 {
+            i32::MAX
+        } else {
+            w as i32
+        }
     }
 
     /// Returns the non-negative height in physical pixels.
     pub const fn height(self) -> i32 {
-        let h = self.bottom.saturating_sub(self.top);
-        if h > 0 { h } else { 0 }
+        let h = self.bottom as i64 - self.top as i64;
+        if h <= 0 {
+            0
+        } else if h > i32::MAX as i64 {
+            i32::MAX
+        } else {
+            h as i32
+        }
     }
 
     /// Returns `true` when the rectangle covers zero pixels.
@@ -178,5 +190,18 @@ mod tests {
 
         let touching = Rect::new(100, 0, 200, 50);
         assert_eq!(a.intersect(touching), None);
+    }
+
+    #[test]
+    fn rect_extreme_signed_bounds_do_not_overflow() {
+        let huge = Rect::new(i32::MIN, -100, i32::MAX, 100);
+        assert_eq!(huge.width(), i32::MAX);
+        assert_eq!(huge.height(), 200);
+        assert!(!huge.is_empty());
+
+        let inverted = Rect::new(i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        assert_eq!(inverted.width(), 0);
+        assert_eq!(inverted.height(), 0);
+        assert!(inverted.is_empty());
     }
 }

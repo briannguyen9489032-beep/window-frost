@@ -46,8 +46,11 @@ impl Default for SimConfig {
 #[derive(Debug, Clone)]
 struct OwnerPile {
     rect: Rect,
+    anchor_left: i32,
+    anchor_top: i32,
     moving: bool,
     cells: Vec<u8>,
+    caps: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -151,6 +154,14 @@ impl Simulation {
 
     /// Spawns a specific ambient flake (primarily for deterministic simulation tests).
     pub fn spawn_ambient_flake(&mut self, flake: Flake, vx: f32, vy: f32) {
+        if !flake.x.is_finite()
+            || !flake.y.is_finite()
+            || !flake.radius.is_finite()
+            || !vx.is_finite()
+            || !vy.is_finite()
+        {
+            return;
+        }
         self.ambient.push(AmbientFlake {
             x: flake.x,
             y: flake.y,
@@ -189,20 +200,24 @@ impl Simulation {
                         // Do not spawn stale detached bursts for moves that happened while paused.
                         owner.cells.clear();
                         owner.cells.resize(width, 0);
+                        owner.caps.clear();
+                        owner.caps.resize(width, 0);
                         owner.rect = surface.rect;
+                        owner.anchor_left = surface.rect.left;
+                        owner.anchor_top = surface.rect.top;
                         owner.moving = false;
-                    } else if surface.rect.left == owner.rect.left
-                        && surface.rect.top == owner.rect.top
-                    {
-                        if surface.rect.right == owner.rect.right || owner.moving {
-                            // Bottom-edge-only resize preserves top-edge snow; an already-moving
-                            // window stays cleared until an equal stationary snapshot arrives.
-                            owner.rect = surface.rect;
-                            if owner.moving {
-                                owner.cells.clear();
-                                owner.cells.resize(width, 0);
-                            }
-                        } else {
+                    } else if owner.moving {
+                        owner.cells.clear();
+                        owner.cells.resize(width, 0);
+                        owner.caps.clear();
+                        owner.caps.resize(width, 0);
+                        owner.rect = surface.rect;
+                        owner.anchor_left = surface.rect.left;
+                        owner.anchor_top = surface.rect.top;
+                    } else {
+                        let dx = i64::from(surface.rect.left) - i64::from(owner.anchor_left);
+                        let dy = i64::from(surface.rect.top) - i64::from(owner.anchor_top);
+                        if dx == 0 && dy == 0 {
                             if width < owner.cells.len() {
                                 Self::detach_cells_slice(
                                     owner.rect.left + width as i32,
@@ -215,33 +230,52 @@ impl Simulation {
                                 );
                             }
                             owner.cells.resize(width, 0);
+                            owner.caps.resize(width, 0);
                             owner.rect = surface.rect;
+                        } else if dx.abs() <= 1 && dy.abs() <= 1 {
+                            // Debounce 1px DWM jitter while keeping fixed anchor so multi-step drags still detach.
+                            owner.cells = shift_cells_for_jitter(
+                                &owner.cells,
+                                owner.rect.left,
+                                surface.rect.left,
+                                width,
+                            );
+                            owner.caps.resize(width, 0);
+                            owner.rect = surface.rect;
+                        } else {
+                            // Top or left edge moved beyond 1px jitter: detach existing snow once at old coords.
+                            Self::detach_owner_pile(
+                                owner,
+                                &mut self.detached,
+                                &mut self.rng,
+                                self.config.detach_ttl_secs,
+                                self.paused,
+                            );
+                            owner.cells.clear();
+                            owner.cells.resize(width, 0);
+                            owner.caps.clear();
+                            owner.caps.resize(width, 0);
+                            owner.rect = surface.rect;
+                            owner.anchor_left = surface.rect.left;
+                            owner.anchor_top = surface.rect.top;
+                            owner.moving = true;
                         }
-                    } else {
-                        // Top or left edge moved: detach existing accumulation once at its old
-                        // coords and suspend further settling until a matching stationary snapshot.
-                        Self::detach_owner_pile(
-                            owner,
-                            &mut self.detached,
-                            &mut self.rng,
-                            self.config.detach_ttl_secs,
-                            self.paused,
-                        );
-                        owner.cells.clear();
-                        owner.cells.resize(width, 0);
-                        owner.rect = surface.rect;
-                        owner.moving = true;
                     }
                 } else {
                     owner.moving = false;
+                    owner.anchor_left = owner.rect.left;
+                    owner.anchor_top = owner.rect.top;
                 }
             } else {
                 self.owners.insert(
                     surface.id,
                     OwnerPile {
                         rect: surface.rect,
+                        anchor_left: surface.rect.left,
+                        anchor_top: surface.rect.top,
                         moving: false,
                         cells: vec![0; width],
+                        caps: vec![0; width],
                     },
                 );
             }
@@ -250,21 +284,30 @@ impl Simulation {
         self.exposed_ledges =
             compute_exposed_ledges_with_limit(&scene, self.config.max_drift_height);
 
+        for owner in self.owners.values_mut() {
+            owner.caps.fill(0);
+        }
+        let max_height_limit = self.config.max_drift_height;
+        for ledge in &self.exposed_ledges {
+            if let Some(owner) = self.owners.get_mut(&ledge.owner) {
+                let start = (i64::from(ledge.x0) - i64::from(owner.rect.left))
+                    .clamp(0, owner.caps.len() as i64) as usize;
+                let end = (i64::from(ledge.x1) - i64::from(owner.rect.left))
+                    .clamp(0, owner.caps.len() as i64) as usize;
+                let cap = max_height_limit.min(ledge.max_height);
+                for slot in &mut owner.caps[start..end] {
+                    *slot = cap;
+                }
+            }
+        }
+
         // Immediately purge any accumulated cells that are now covered, off-monitor,
         // or taller than the upward clearance below a higher-z window or monitor top.
-        for (&id, owner) in &mut self.owners {
-            for (i, cell) in owner.cells.iter_mut().enumerate() {
-                if *cell == 0 {
-                    continue;
+        for owner in self.owners.values_mut() {
+            for (cell, &cap) in owner.cells.iter_mut().zip(owner.caps.iter()) {
+                if *cell > cap {
+                    *cell = cap;
                 }
-                let x = owner.rect.left + i as i32;
-                let max_allowed = self
-                    .exposed_ledges
-                    .iter()
-                    .find(|ledge| ledge.owner == id && x >= ledge.x0 && x < ledge.x1)
-                    .map(|ledge| ledge.max_height)
-                    .unwrap_or(0);
-                *cell = (*cell).min(max_allowed);
             }
         }
 
@@ -277,14 +320,11 @@ impl Simulation {
 
     /// Advances the simulation by `dt_secs`. Paused ticks do nothing and consume zero RNG.
     pub fn step(&mut self, dt_secs: f32) {
-        if self.paused {
+        if self.paused || !dt_secs.is_finite() || dt_secs <= 0.0 {
             return;
         }
 
-        let dt = dt_secs.clamp(0.0, 0.1);
-        if dt <= 0.0 {
-            return;
-        }
+        let dt = dt_secs.min(0.1);
         self.sim_time += dt;
 
         if self.config.auto_spawn && self.ambient.len() < self.target_flake_count() {
@@ -386,8 +426,7 @@ impl Simulation {
 
     fn step_ambient(&mut self, dt: f32) {
         let auto_spawn = self.config.auto_spawn;
-        let max_height = self.config.max_drift_height;
-        let mut hits: Vec<(WindowId, usize, i32, i32)> = Vec::new();
+        let mut hits: Vec<(WindowId, i32)> = Vec::new();
         let mut respawns: Vec<usize> = Vec::new();
         let mut removals: Vec<usize> = Vec::new();
 
@@ -435,7 +474,7 @@ impl Simulation {
             if let Some((_, _, ledge_idx, cross_x)) = best_hit {
                 let ledge = self.exposed_ledges[ledge_idx];
                 let hit_x = (cross_x.floor() as i32).clamp(ledge.x0, ledge.x1 - 1);
-                hits.push((ledge.owner, ledge_idx, hit_x, ledge.x0));
+                hits.push((ledge.owner, hit_x));
                 if auto_spawn {
                     respawns.push(idx);
                 } else {
@@ -456,11 +495,9 @@ impl Simulation {
             }
         }
 
-        for (owner_id, ledge_idx, hit_x, _) in hits {
-            let ledge = self.exposed_ledges[ledge_idx];
-            let cap = max_height.min(ledge.max_height);
+        for (owner_id, hit_x) in hits {
             if let Some(owner) = self.owners.get_mut(&owner_id) {
-                deposit_and_relax(owner, ledge.x0, ledge.x1, hit_x, cap);
+                deposit_and_relax(owner, hit_x);
             }
         }
 
@@ -497,12 +534,17 @@ impl Simulation {
             .filter(|m| !m.is_empty())
             .map(|m| (m.width() as u64) * (m.height() as u64))
             .sum();
-        if total_area == 0 {
+        if total_area == 0
+            || !self.config.flakes_per_megapixel.is_finite()
+            || self.config.flakes_per_megapixel <= 0.0
+        {
             return 0;
         }
         let raw = ((total_area as f64 / 1_000_000.0) * f64::from(self.config.flakes_per_megapixel))
             .round() as usize;
-        raw.clamp(self.config.min_flakes, self.config.max_flakes)
+        let lo = self.config.min_flakes.min(self.config.max_flakes);
+        let hi = self.config.min_flakes.max(self.config.max_flakes);
+        raw.clamp(lo, hi)
     }
 
     fn spawn_random_flake(&mut self, random_y: bool) -> Option<AmbientFlake> {
@@ -668,52 +710,74 @@ fn is_flake_within_monitors(x: f32, y: f32, monitors: &[Rect]) -> bool {
     }
 }
 
-fn deposit_and_relax(owner: &mut OwnerPile, x0: i32, x1: i32, hit_x: i32, cap: u8) {
-    if cap == 0 || x0 >= x1 {
+fn shift_cells_for_jitter(cells: &[u8], old_left: i32, new_left: i32, new_width: usize) -> Vec<u8> {
+    let mut shifted = vec![0u8; new_width];
+    let offset = i64::from(old_left) - i64::from(new_left);
+    for (old_idx, &h) in cells.iter().enumerate() {
+        if h == 0 {
+            continue;
+        }
+        let new_idx = old_idx as i64 + offset;
+        if new_idx >= 0 && new_idx < new_width as i64 {
+            shifted[new_idx as usize] = h;
+        }
+    }
+    shifted
+}
+
+fn deposit_and_relax(owner: &mut OwnerPile, hit_x: i32) {
+    if owner.cells.is_empty() || owner.cells.len() != owner.caps.len() {
         return;
     }
-    let clamped_x = hit_x.clamp(x0, x1 - 1);
-    deposit_cell(owner, clamped_x, 2, cap);
-    for (offset, amount) in [(-1, 2u8), (1, 2u8), (-2, 1u8), (2, 1u8)] {
-        let nx = clamped_x + offset;
-        if nx >= x0 && nx < x1 {
-            deposit_cell(owner, nx, amount, cap);
+    let hit_rel = i64::from(hit_x) - i64::from(owner.rect.left);
+    if hit_rel < 0 || hit_rel >= owner.cells.len() as i64 {
+        return;
+    }
+    let center = hit_rel as usize;
+    if owner.caps[center] == 0 {
+        return;
+    }
+
+    // Relax only across contiguous exposed columns (caps > 0) so snow never crosses occluded gaps.
+    let mut run_start = center;
+    while run_start > 0 && owner.caps[run_start - 1] > 0 {
+        run_start -= 1;
+    }
+    let mut run_end = center + 1;
+    while run_end < owner.caps.len() && owner.caps[run_end] > 0 {
+        run_end += 1;
+    }
+
+    for (offset, amount) in [(0isize, 2u8), (-1, 2), (1, 2), (-2, 1), (2, 1)] {
+        let pos = center as isize + offset;
+        if pos >= run_start as isize && pos < run_end as isize {
+            let idx = pos as usize;
+            let cap = owner.caps[idx];
+            owner.cells[idx] = owner.cells[idx].saturating_add(amount).min(cap);
         }
     }
 
-    let relax_start = (clamped_x - 10).max(x0);
-    let relax_end = (clamped_x + 10).min(x1 - 1);
+    let relax_start = center.saturating_sub(10).max(run_start);
+    let relax_end = (center + 10).min(run_end.saturating_sub(1));
     if relax_start >= relax_end {
         return;
     }
 
     for _ in 0..2 {
-        for x in relax_start..relax_end {
-            let idx = (x - owner.rect.left) as usize;
+        for idx in relax_start..relax_end {
             let next_idx = idx + 1;
-            if next_idx >= owner.cells.len() {
-                break;
-            }
             let left_h = owner.cells[idx];
             let right_h = owner.cells[next_idx];
-            if left_h >= right_h.saturating_add(2) && right_h < cap {
+            let left_cap = owner.caps[idx];
+            let right_cap = owner.caps[next_idx];
+            if left_h >= right_h.saturating_add(2) && right_h < right_cap {
                 owner.cells[idx] = left_h - 1;
                 owner.cells[next_idx] = right_h + 1;
-            } else if right_h >= left_h.saturating_add(2) && left_h < cap {
+            } else if right_h >= left_h.saturating_add(2) && left_h < left_cap {
                 owner.cells[next_idx] = right_h - 1;
                 owner.cells[idx] = left_h + 1;
             }
         }
-    }
-}
-
-fn deposit_cell(owner: &mut OwnerPile, x: i32, amount: u8, max_height: u8) {
-    if x < owner.rect.left || x >= owner.rect.right {
-        return;
-    }
-    let idx = (x - owner.rect.left) as usize;
-    if let Some(cell) = owner.cells.get_mut(idx) {
-        *cell = cell.saturating_add(amount).min(max_height);
     }
 }
 
@@ -1584,5 +1648,282 @@ mod tests {
             }
         }
         fragmented.step(1.0 / 60.0);
+    }
+
+    #[test]
+    fn sweep_line_occlusion_matches_bruteforce_and_meets_200_window_budget() {
+        use std::time::Instant;
+
+        // Complex multi-monitor scene with vertical seam, overhang caps, and zero-clearance covers.
+        let complex = Scene {
+            monitors: vec![
+                Rect::new(-1920, 0, 0, 1080),
+                Rect::new(0, 0, 2560, 1440),
+                Rect::new(0, 1440, 2560, 2520),
+            ],
+            surfaces: vec![
+                WindowSurface {
+                    id: WindowId(1),
+                    rect: Rect::new(-100, 100, 150, 200),
+                    can_settle: false,
+                },
+                WindowSurface {
+                    id: WindowId(2),
+                    rect: Rect::new(80, 120, 320, 194),
+                    can_settle: true,
+                },
+                WindowSurface {
+                    id: WindowId(3),
+                    rect: Rect::new(260, 140, 520, 198),
+                    can_settle: false,
+                },
+                WindowSurface {
+                    id: WindowId(4),
+                    rect: Rect::new(-200, 200, 700, 600),
+                    can_settle: true,
+                },
+                WindowSurface {
+                    id: WindowId(5),
+                    rect: Rect::new(100, 1440, 600, 1800),
+                    can_settle: true,
+                },
+            ],
+        };
+        let ledges = compute_exposed_ledges(&complex);
+
+        // Brute-force per-column oracle for target WindowId(4) at y=200 across [-200, 700).
+        for x in -200..700i32 {
+            let mut oracle: u8 = if complex
+                .monitors
+                .iter()
+                .any(|m| x >= m.left && x < m.right && 199 >= m.top && 200 < m.bottom)
+            {
+                let top = complex
+                    .monitors
+                    .iter()
+                    .filter(|m| x >= m.left && x < m.right && 199 >= m.top && 200 < m.bottom)
+                    .map(|m| m.top)
+                    .min()
+                    .unwrap_or(200);
+                (200 - top).clamp(0, i32::from(DEFAULT_MAX_DRIFT_HEIGHT)) as u8
+            } else {
+                0
+            };
+            for front in &complex.surfaces[..3] {
+                if x >= front.rect.left && x < front.rect.right {
+                    if front.rect.top <= 200 && front.rect.bottom >= 200 {
+                        oracle = 0;
+                    } else if front.rect.bottom < 200 {
+                        oracle = oracle.min((200 - front.rect.bottom) as u8);
+                    }
+                }
+            }
+            let got = ledges
+                .iter()
+                .find(|l| l.owner == WindowId(4) && x >= l.x0 && x < l.x1)
+                .map_or(0, |l| l.max_height);
+            assert_eq!(got, oracle, "mismatch at x={x}");
+        }
+
+        // 200 overlapping windows scale cleanly within step-time budget.
+        let mut sim = Simulation::new(77);
+        let surfaces: Vec<WindowSurface> = (0..200)
+            .map(|i| WindowSurface {
+                id: WindowId((i + 1) as u64),
+                rect: Rect::new(
+                    20 + (i * 9) % 1000,
+                    40 + (i * 6) % 700,
+                    600 + (i * 9) % 1000,
+                    500 + (i * 6) % 700,
+                ),
+                can_settle: true,
+            })
+            .collect();
+        let scene = Scene {
+            monitors: vec![Rect::new(0, 0, 2560, 1440)],
+            surfaces,
+        };
+        let start = Instant::now();
+        sim.apply_scene(scene);
+        sim.step(1.0 / 60.0);
+        let elapsed = start.elapsed();
+        let budget_ms = if cfg!(debug_assertions) { 500 } else { 50 };
+        assert!(
+            elapsed.as_millis() <= budget_ms,
+            "200-window apply+step exceeded {budget_ms}ms budget: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn one_pixel_jitter_preserves_snow_while_two_pixel_drag_detaches() {
+        let mut sim = Simulation::with_config(19, static_sim_config());
+        let id = WindowId(55);
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface {
+                id,
+                rect: Rect::new(100, 100, 200, 300),
+                can_settle: true,
+            }],
+        });
+        sim.spawn_ambient_flake(test_flake(150.0, 95.0), 0.0, 120.0);
+        sim.step(0.1);
+        let mass = sim.owner_drift_mass(id);
+        assert!(mass > 0);
+
+        // 1px jitter from anchor (100, 100) -> (101, 101) keeps snow with zero detached flakes.
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface {
+                id,
+                rect: Rect::new(101, 101, 201, 301),
+                can_settle: true,
+            }],
+        });
+        assert_eq!(sim.owner_drift_mass(id), mass);
+        assert_eq!(sim.detached_count(), 0);
+
+        // Jittering back to (100, 100) keeps snow.
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface {
+                id,
+                rect: Rect::new(100, 100, 200, 300),
+                can_settle: true,
+            }],
+        });
+        assert_eq!(sim.owner_drift_mass(id), mass);
+        assert_eq!(sim.detached_count(), 0);
+
+        // Two consecutive 1px steps reaching (102, 100) (2px from anchor) trigger real detach!
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface {
+                id,
+                rect: Rect::new(101, 100, 201, 300),
+                can_settle: true,
+            }],
+        });
+        assert_eq!(sim.owner_drift_mass(id), mass);
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface {
+                id,
+                rect: Rect::new(102, 100, 202, 300),
+                can_settle: true,
+            }],
+        });
+        assert_eq!(sim.owner_drift_mass(id), 0);
+        assert!(sim.detached_count() > 0);
+    }
+
+    #[test]
+    fn relaxation_crosses_cap_transition_without_leaking_across_occluded_gap() {
+        let mut sim = Simulation::with_config(23, static_sim_config());
+        // Target spans [100, 200) at y=200.
+        // Overhang front window covers [130, 160) with bottom=196 -> clearance cap=4 on [130, 160).
+        // Solid blocker covers [160, 175) with bottom=220 -> occluded gap cap=0 on [160, 175).
+        let overhang = WindowSurface {
+            id: WindowId(1),
+            rect: Rect::new(130, 50, 160, 196),
+            can_settle: false,
+        };
+        let blocker = WindowSurface {
+            id: WindowId(2),
+            rect: Rect::new(160, 50, 175, 220),
+            can_settle: false,
+        };
+        let target = WindowSurface {
+            id: WindowId(3),
+            rect: Rect::new(100, 200, 200, 400),
+            can_settle: true,
+        };
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![overhang, blocker, target],
+        });
+
+        // Build a tall mound just left of the cap=18 -> cap=4 boundary (x=129) AND hit right next to the gap (x=159).
+        for _ in 0..8 {
+            sim.spawn_ambient_flake(test_flake(129.0, 195.0), 0.0, 120.0);
+            sim.step(0.1);
+        }
+        // Columns in [130, 160) should receive relaxed snow across the cap transition without exceeding 4.
+        let low_cap_mass: u32 = sim
+            .frame()
+            .drifts
+            .iter()
+            .filter(|d| d.owner == WindowId(3) && d.x0 >= 130 && d.x1 <= 160)
+            .map(|d| u32::from(d.height) * (d.x1 - d.x0) as u32)
+            .sum();
+        assert!(
+            low_cap_mass > 0,
+            "snow should relax seamlessly across cap=18..cap=4 boundary"
+        );
+        for d in sim.frame().drifts.iter().filter(|d| d.owner == WindowId(3)) {
+            if d.x0 >= 130 && d.x1 <= 160 {
+                assert!(d.height <= 4, "drift in [130,160) exceeded cap=4: {:?}", d);
+            }
+            // Occluded gap [160, 175) and isolated right span [175, 200) must stay completely empty.
+            assert!(
+                d.x1 <= 160,
+                "snow leaked into occluded gap or across to [175, 200): {:?}",
+                d
+            );
+        }
+    }
+
+    #[test]
+    fn non_finite_dt_and_reversed_flake_limits_do_not_poison_or_panic() {
+        let mut sim = Simulation::with_config(
+            5,
+            SimConfig {
+                min_flakes: 300,
+                max_flakes: 100,
+                ..SimConfig::default()
+            },
+        );
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![],
+        });
+        assert!(sim.frame().flakes.len() <= 300);
+
+        let before = sim.rng_state();
+        sim.step(f32::NAN);
+        sim.step(f32::INFINITY);
+        sim.step(-0.5);
+        assert_eq!(sim.rng_state(), before);
+
+        sim.spawn_ambient_flake(
+            Flake {
+                x: f32::NAN,
+                y: 10.0,
+                radius: 2.0,
+                sprite: 0,
+                alpha: 200,
+            },
+            0.0,
+            50.0,
+        );
+        assert!(
+            sim.frame()
+                .flakes
+                .iter()
+                .all(|f| f.x.is_finite() && f.y.is_finite() && f.radius.is_finite())
+        );
+
+        let mut nan_density = Simulation::with_config(
+            6,
+            SimConfig {
+                flakes_per_megapixel: f32::NAN,
+                ..SimConfig::default()
+            },
+        );
+        nan_density.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![],
+        });
+        assert!(nan_density.frame().flakes.is_empty());
     }
 }

@@ -31,6 +31,7 @@ pub fn compute_exposed_ledges_with_limit(scene: &Scene, max_drift_height: u8) ->
 
     let mut ledges: Vec<ExposedLedge> = Vec::new();
     let mut x_cuts: Vec<i32> = Vec::new();
+    let mut events: Vec<(i32, i8, u8)> = Vec::new();
     let mut y_spans: Vec<(i32, i32)> = Vec::new();
 
     for (z_index, surface) in scene.surfaces.iter().enumerate() {
@@ -39,37 +40,78 @@ pub fn compute_exposed_ledges_with_limit(scene: &Scene, max_drift_height: u8) ->
         }
 
         let y = surface.rect.top;
+        if y == i32::MIN {
+            continue;
+        }
         let left = surface.rect.left;
         let right = surface.rect.right;
-        let min_y = y.saturating_sub(i32::from(max_drift_height));
+        let min_y = i64::from(y) - i64::from(max_drift_height);
 
         x_cuts.clear();
         x_cuts.push(left);
         x_cuts.push(right);
 
         for monitor in &scene.monitors {
-            if monitor.is_empty() || monitor.bottom <= min_y || monitor.top > y {
+            if monitor.is_empty()
+                || i64::from(monitor.bottom) <= min_y
+                || i64::from(monitor.top) > i64::from(y)
+            {
                 continue;
             }
             x_cuts.push(monitor.left.clamp(left, right));
             x_cuts.push(monitor.right.clamp(left, right));
         }
 
+        events.clear();
         for front in &scene.surfaces[..z_index] {
-            if front.rect.is_empty() || front.rect.top > y || front.rect.bottom <= min_y {
+            if front.rect.is_empty()
+                || front.rect.top > y
+                || i64::from(front.rect.bottom) <= min_y
+                || front.rect.right <= left
+                || front.rect.left >= right
+            {
                 continue;
             }
-            x_cuts.push(front.rect.left.clamp(left, right));
-            x_cuts.push(front.rect.right.clamp(left, right));
+            let fx0 = front.rect.left.max(left);
+            let fx1 = front.rect.right.min(right);
+            if fx0 >= fx1 {
+                continue;
+            }
+            let cap = if front.rect.bottom >= y {
+                0u8
+            } else {
+                (i64::from(y) - i64::from(front.rect.bottom)).clamp(0, i64::from(max_drift_height))
+                    as u8
+            };
+            x_cuts.push(fx0);
+            x_cuts.push(fx1);
+            events.push((fx0, 1, cap));
+            events.push((fx1, -1, cap));
         }
 
         x_cuts.sort_unstable();
         x_cuts.dedup();
+        events.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+
+        let mut active_caps = [0u32; 256];
+        let mut event_idx = 0usize;
 
         for pair in x_cuts.windows(2) {
             let ax = pair[0];
             let bx = pair[1];
-            if ax >= bx {
+
+            while event_idx < events.len() && events[event_idx].0 <= ax {
+                let (_, delta, cap) = events[event_idx];
+                let idx = usize::from(cap);
+                if delta > 0 {
+                    active_caps[idx] += 1;
+                } else {
+                    active_caps[idx] = active_caps[idx].saturating_sub(1);
+                }
+                event_idx += 1;
+            }
+
+            if ax >= bx || active_caps[0] > 0 {
                 continue;
             }
 
@@ -79,24 +121,16 @@ pub fn compute_exposed_ledges_with_limit(scene: &Scene, max_drift_height: u8) ->
                 continue;
             }
 
-            for front in &scene.surfaces[..z_index] {
-                if front.rect.is_empty() || ax < front.rect.left || ax >= front.rect.right {
-                    continue;
-                }
-                if front.rect.top <= y && front.rect.bottom >= y {
-                    clearance = 0;
+            for (cap, &count) in active_caps
+                .iter()
+                .enumerate()
+                .take(usize::from(clearance))
+                .skip(1)
+            {
+                if count > 0 {
+                    clearance = cap as u8;
                     break;
                 }
-                if front.rect.bottom < y {
-                    let gap = y
-                        .saturating_sub(front.rect.bottom)
-                        .clamp(0, i32::from(u8::MAX)) as u8;
-                    clearance = clearance.min(gap);
-                }
-            }
-
-            if clearance == 0 {
-                continue;
             }
 
             if let Some(prev) = ledges.last_mut()
@@ -160,7 +194,7 @@ fn monitor_vertical_clearance(
 
     for &(top, bottom) in y_spans.iter() {
         if probe_y >= top && y < bottom {
-            return y.saturating_sub(top).clamp(0, i32::from(max_drift_height)) as u8;
+            return (i64::from(y) - i64::from(top)).clamp(0, i64::from(max_drift_height)) as u8;
         }
     }
     0
