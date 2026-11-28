@@ -3,7 +3,7 @@
 use wf_core::config::{
     DEFAULT_FLAKE_SIZE, DEFAULT_FROST_VIGNETTE, DEFAULT_MELT_SPEED, DEFAULT_SNOW_DEPTH,
 };
-use wf_core::{BatteryMode, WeatherPreset, WinterTheme};
+use wf_core::{BatteryMode, Rect, WeatherPreset, WinterTheme};
 
 const BATTERY_MODES: [BatteryMode; 3] = [
     BatteryMode::AutoThrottle,
@@ -164,6 +164,34 @@ pub const fn is_dark_theme_reg_value(apps_use_light_theme: Option<u32>) -> bool 
     matches!(apps_use_light_theme, Some(0))
 }
 
+/// Clamps `window` into `work_area` so moved or disconnected off-monitor windows remain visible.
+///
+/// When `window` fits within `work_area` along an axis, its entire span stays inside `work_area`.
+/// When `window` exceeds `work_area` along an axis, its top/left edge is aligned to `work_area`.
+pub(crate) fn clamp_window_rect_to_work_area(window: Rect, work_area: Rect) -> (i32, i32) {
+    if work_area.is_empty() {
+        return (window.left, window.top);
+    }
+    let win_w = window.width();
+    let win_h = window.height();
+    let work_w = work_area.width();
+    let work_h = work_area.height();
+
+    let x = if win_w <= work_w {
+        let max_left = (work_area.right as i64 - win_w as i64) as i32;
+        window.left.clamp(work_area.left, max_left)
+    } else {
+        work_area.left
+    };
+    let y = if win_h <= work_h {
+        let max_top = (work_area.bottom as i64 - win_h as i64) as i32;
+        window.top.clamp(work_area.top, max_top)
+    } else {
+        work_area.top
+    };
+    (x, y)
+}
+
 fn format_percent_clamped(slider_pos: i32, min: i32, max: i32) -> String {
     let pct = slider_pos.clamp(min, max);
     format!("{pct}%")
@@ -188,7 +216,7 @@ mod imp {
     use std::ffi::c_void;
     use std::sync::Once;
 
-    use wf_core::{AppConfig, BatteryMode, Command, WeatherPreset, WinterTheme};
+    use wf_core::{AppConfig, BatteryMode, Command, Rect, WeatherPreset, WinterTheme};
     use windows::Win32::Foundation::{
         COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WIN32_ERROR, WPARAM,
     };
@@ -196,8 +224,9 @@ mod imp {
     use windows::Win32::Graphics::Gdi::{
         CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_BTNFACE, CreateFontW, CreateSolidBrush,
         DEFAULT_CHARSET, DEFAULT_PITCH, DeleteObject, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD,
-        FillRect, HBRUSH, HDC, HFONT, InvalidateRect, OPAQUE, OUT_DEFAULT_PRECIS, SetBkColor,
-        SetBkMode, SetTextColor,
+        FillRect, GetMonitorInfoW, HBRUSH, HDC, HFONT, InvalidateRect, MONITOR_DEFAULTTONEAREST,
+        MONITORINFO, MonitorFromWindow, OPAQUE, OUT_DEFAULT_PRECIS, SetBkColor, SetBkMode,
+        SetTextColor,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Registry::{
@@ -206,31 +235,33 @@ mod imp {
     };
     use windows::Win32::UI::Controls::{
         ICC_BAR_CLASSES, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
-        TBM_SETPOS, TBM_SETRANGE, TBM_SETTICFREQ, TBS_AUTOTICKS, TRACKBAR_CLASSW,
+        SetWindowTheme, TBM_SETPOS, TBM_SETRANGE, TBM_SETTICFREQ, TBS_AUTOTICKS, TRACKBAR_CLASSW,
     };
     use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
     use windows::Win32::UI::WindowsAndMessaging::{
         BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CB_ADDSTRING,
         CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, CREATESTRUCTW, CW_USEDEFAULT,
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect,
-        GetWindowLongPtrW, HMENU, IDC_ARROW, IsIconic, IsWindowVisible, LoadCursorW,
-        RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
-        SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-        ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
+        CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, GWLP_USERDATA, GetClientRect,
+        GetWindowLongPtrW, GetWindowRect, HICON, HMENU, ICON_BIG, ICON_SMALL, IDC_ARROW, IsIconic,
+        IsWindowVisible, LoadCursorW, RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
+        SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
+        WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
         WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_ERASEBKGND, WM_HSCROLL, WM_NCCREATE, WM_SETFONT,
-        WM_SETTINGCHANGE, WM_USER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX,
+        WM_SETICON, WM_SETTINGCHANGE, WM_USER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX,
         WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
     };
     use windows::core::{PCWSTR, w};
 
     use super::{
-        BATTERY_MODES, battery_mode_from_combo_index, combo_index_for_battery_mode,
-        combo_index_for_preset, combo_index_for_theme, flake_size_to_slider,
-        format_intensity_percent, format_percent_clamped, format_wind_percent,
-        frost_vignette_to_slider, intensity_to_slider, is_dark_theme_reg_value,
-        melt_speed_to_slider, preset_from_combo_index, scale_dpi, slider_to_flake_size,
-        slider_to_frost_vignette, slider_to_intensity, slider_to_melt_speed, slider_to_snow_depth,
-        slider_to_wind, snow_depth_to_slider, theme_from_combo_index, wind_to_slider,
+        BATTERY_MODES, battery_mode_from_combo_index, clamp_window_rect_to_work_area,
+        combo_index_for_battery_mode, combo_index_for_preset, combo_index_for_theme,
+        flake_size_to_slider, format_intensity_percent, format_percent_clamped,
+        format_wind_percent, frost_vignette_to_slider, intensity_to_slider,
+        is_dark_theme_reg_value, melt_speed_to_slider, preset_from_combo_index, scale_dpi,
+        slider_to_flake_size, slider_to_frost_vignette, slider_to_intensity, slider_to_melt_speed,
+        slider_to_snow_depth, slider_to_wind, snow_depth_to_slider, theme_from_combo_index,
+        wind_to_slider,
     };
     use crate::error::Win32Error;
 
@@ -374,7 +405,6 @@ mod imp {
     fn apply_dwm_chrome(hwnd: HWND, is_dark: bool) {
         let dark_mode: i32 = i32::from(is_dark);
         let corner_round: i32 = 2; // DWMWCP_ROUND
-        let mica_backdrop: i32 = 2; // DWMSBT_MAINWINDOW
         // SAFETY: `hwnd` is a valid top-level window and each attribute pointer points to a
         // stack-allocated `i32` (`4` bytes) for the call duration; failures on older Windows builds are ignored.
         unsafe {
@@ -390,13 +420,68 @@ mod imp {
                 (&raw const corner_round).cast(),
                 size_of::<i32>() as u32,
             );
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWINDOWATTRIBUTE(38),
-                (&raw const mica_backdrop).cast(),
-                size_of::<i32>() as u32,
-            );
         }
+    }
+
+    fn set_theme_for_controls(hwnds: &[HWND], sub_app: PCWSTR, sub_id: PCWSTR) {
+        for &child in hwnds {
+            if !child.0.is_null() {
+                // SAFETY: `child` is a valid child HWND and `sub_app`/`sub_id` are null or static null-terminated UTF-16 literals.
+                unsafe {
+                    let _ = SetWindowTheme(child, sub_app, sub_id);
+                }
+            }
+        }
+    }
+
+    fn apply_control_themes(controls: &ChildControls, is_dark: bool) {
+        let explorer_theme = if is_dark {
+            w!("DarkMode_Explorer")
+        } else {
+            w!("Explorer")
+        };
+        let explorer_controls = [
+            controls.btn_snowplow,
+            controls.btn_snowman,
+            controls.btn_shake,
+            controls.btn_clear,
+            controls.btn_pause,
+            controls.btn_close,
+            controls.intensity_slider,
+            controls.wind_slider,
+            controls.flake_size_slider,
+            controls.snow_depth_slider,
+            controls.melt_speed_slider,
+            controls.frost_vignette_slider,
+        ];
+        set_theme_for_controls(&explorer_controls, explorer_theme, PCWSTR::null());
+
+        let combo_theme = if is_dark {
+            w!("DarkMode_CFD")
+        } else {
+            PCWSTR::null()
+        };
+        let combo_controls = [
+            controls.preset_combo,
+            controls.theme_combo,
+            controls.battery_combo,
+        ];
+        set_theme_for_controls(&combo_controls, combo_theme, PCWSTR::null());
+
+        let (chk_app, chk_id) = if is_dark {
+            (w!(""), w!(""))
+        } else {
+            (PCWSTR::null(), PCWSTR::null())
+        };
+        let checkbox_controls = [
+            controls.chk_accumulation,
+            controls.chk_taskbar_snow,
+            controls.chk_cursor_brush,
+            controls.chk_icicles,
+            controls.chk_toys,
+            controls.chk_startup,
+        ];
+        set_theme_for_controls(&checkbox_controls, chk_app, chk_id);
     }
 
     static REGISTER_SETTINGS_CLASS: Once = Once::new();
@@ -1393,6 +1478,8 @@ mod imp {
             }
         }
         apply_dwm_chrome(hwnd, is_dark);
+        let controls = cell.borrow().controls;
+        apply_control_themes(&controls, is_dark);
         // SAFETY: `hwnd` is a valid top-level window invalidated to repaint with updated theme colors.
         unsafe {
             let _ = InvalidateRect(Some(hwnd), None, true);
@@ -1465,6 +1552,30 @@ mod imp {
         layout_children(&controls, dpi);
     }
 
+    fn apply_ctl_colors(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        brush: HBRUSH,
+        bg: COLORREF,
+        fg: COLORREF,
+    ) -> LRESULT {
+        if !brush.0.is_null() {
+            let hdc = HDC(wparam.0 as *mut c_void);
+            // SAFETY: `hdc` is the device context provided by Windows for `WM_CTLCOLOR*`.
+            unsafe {
+                SetTextColor(hdc, fg);
+                SetBkColor(hdc, bg);
+                SetBkMode(hdc, OPAQUE);
+            }
+            LRESULT(brush.0 as isize)
+        } else {
+            // SAFETY: No custom brush available; delegate to `DefWindowProcW`.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+    }
+
     unsafe extern "system" fn settings_wndproc(
         hwnd: HWND,
         msg: u32,
@@ -1507,49 +1618,19 @@ mod imp {
                 // SAFETY: Fallback to `DefWindowProcW` if custom erase could not paint.
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
-            WM_CTLCOLORSTATIC => {
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLORLISTBOX | WM_CTLCOLOREDIT => {
                 let (brush, palette, controls) = {
                     let st = cell.borrow();
                     (st.bg_brush, st.palette, st.controls)
                 };
-                if !brush.0.is_null() {
-                    let hdc = HDC(wparam.0 as *mut c_void);
-                    let child = HWND(lparam.0 as *mut c_void);
-                    let fg = if controls.is_section_heading(child) {
-                        palette.muted
-                    } else {
-                        palette.fg
-                    };
-                    // SAFETY: `hdc` is the device context provided by Windows for `WM_CTLCOLORSTATIC`.
-                    unsafe {
-                        SetTextColor(hdc, fg);
-                        SetBkColor(hdc, palette.bg);
-                        SetBkMode(hdc, OPAQUE);
-                    }
-                    LRESULT(brush.0 as isize)
+                let fg = if msg == WM_CTLCOLORSTATIC
+                    && controls.is_section_heading(HWND(lparam.0 as *mut c_void))
+                {
+                    palette.muted
                 } else {
-                    // SAFETY: No custom brush available; delegate to `DefWindowProcW`.
-                    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-                }
-            }
-            WM_CTLCOLORBTN => {
-                let (brush, palette) = {
-                    let st = cell.borrow();
-                    (st.bg_brush, st.palette)
+                    palette.fg
                 };
-                if !brush.0.is_null() {
-                    let hdc = HDC(wparam.0 as *mut c_void);
-                    // SAFETY: `hdc` is the device context provided by Windows for `WM_CTLCOLORBTN`.
-                    unsafe {
-                        SetTextColor(hdc, palette.fg);
-                        SetBkColor(hdc, palette.bg);
-                        SetBkMode(hdc, OPAQUE);
-                    }
-                    LRESULT(brush.0 as isize)
-                } else {
-                    // SAFETY: No custom brush available; delegate to `DefWindowProcW`.
-                    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-                }
+                apply_ctl_colors(hwnd, msg, wparam, lparam, brush, palette.bg, fg)
             }
             WM_SETTINGCHANGE => {
                 let is_dark = detect_dark_theme();
@@ -1678,10 +1759,54 @@ mod imp {
         }
     }
 
+    fn clamp_window_to_nearest_work_area(hwnd: HWND) {
+        let mut win_rc = RECT::default();
+        // SAFETY: `hwnd` is a valid top-level window and `win_rc` is stack-allocated.
+        if unsafe { GetWindowRect(hwnd, &mut win_rc) }.is_err() {
+            return;
+        }
+        // SAFETY: `hwnd` is a valid window handle and `MONITOR_DEFAULTTONEAREST` resolves the nearest active monitor.
+        let hmonitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        if hmonitor.0.is_null() {
+            return;
+        }
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `hmonitor` is non-null from `MonitorFromWindow` and `mi` has `cbSize` initialized.
+        if !unsafe { GetMonitorInfoW(hmonitor, &mut mi) }.as_bool() {
+            return;
+        }
+        let window_rect = Rect::new(win_rc.left, win_rc.top, win_rc.right, win_rc.bottom);
+        let work_area = Rect::new(
+            mi.rcWork.left,
+            mi.rcWork.top,
+            mi.rcWork.right,
+            mi.rcWork.bottom,
+        );
+        let (clamped_x, clamped_y) = clamp_window_rect_to_work_area(window_rect, work_area);
+        if clamped_x != win_rc.left || clamped_y != win_rc.top {
+            // SAFETY: `hwnd` is a valid top-level window repositioned inside the nearest monitor work area.
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    clamped_x,
+                    clamped_y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+
     /// Modeless, Per-Monitor DPI-aware native Win32 Settings window.
     pub struct SettingsWindow {
         hwnd: HWND,
         state: *mut RefCell<SettingsState>,
+        window_icon: Option<HICON>,
     }
 
     impl SettingsWindow {
@@ -1767,12 +1892,35 @@ mod imp {
                 st.section_font = section_font;
             }
 
+            apply_control_themes(&controls, is_dark);
             apply_fonts_to_children(&controls, font, section_font);
             layout_children(&controls, dpi);
+
+            let window_icon = crate::tray::create_frost_icon()
+                .ok()
+                .filter(|icon| !icon.0.is_null());
+            if let Some(icon) = window_icon {
+                // SAFETY: `hwnd` is a valid top-level window and `icon` is owned by `SettingsWindow` for its lifetime.
+                unsafe {
+                    let _ = SendMessageW(
+                        hwnd,
+                        WM_SETICON,
+                        Some(WPARAM(ICON_BIG as usize)),
+                        Some(LPARAM(icon.0 as isize)),
+                    );
+                    let _ = SendMessageW(
+                        hwnd,
+                        WM_SETICON,
+                        Some(WPARAM(ICON_SMALL as usize)),
+                        Some(LPARAM(icon.0 as isize)),
+                    );
+                }
+            }
 
             let mut window = Self {
                 hwnd,
                 state: state_ptr,
+                window_icon,
             };
             window.sync_config(initial, false);
             Ok(window)
@@ -1784,13 +1932,17 @@ mod imp {
                 return;
             }
             // SAFETY: `self.hwnd` is a valid top-level window owned by this `SettingsWindow`.
+            let was_iconic = unsafe { IsIconic(self.hwnd).as_bool() };
+            if !was_iconic {
+                clamp_window_to_nearest_work_area(self.hwnd);
+            }
+            // SAFETY: `self.hwnd` is a valid top-level window owned by this `SettingsWindow`.
             unsafe {
-                let cmd = if IsIconic(self.hwnd).as_bool() {
-                    SW_RESTORE
-                } else {
-                    SW_SHOW
-                };
+                let cmd = if was_iconic { SW_RESTORE } else { SW_SHOW };
                 let _ = ShowWindow(self.hwnd, cmd);
+                if was_iconic {
+                    clamp_window_to_nearest_work_area(self.hwnd);
+                }
                 let _ = SetForegroundWindow(self.hwnd);
             }
         }
@@ -1882,6 +2034,14 @@ mod imp {
                 }
                 self.state = std::ptr::null_mut();
             }
+            if let Some(icon) = self.window_icon.take()
+                && !icon.0.is_null()
+            {
+                // SAFETY: `icon` is uniquely owned by `SettingsWindow` and `self.hwnd` has already been destroyed.
+                unsafe {
+                    let _ = DestroyIcon(icon);
+                }
+            }
         }
     }
 }
@@ -1930,16 +2090,17 @@ impl SettingsWindow {
 
 #[cfg(test)]
 mod tests {
-    use wf_core::{BatteryMode, WeatherPreset, WinterTheme};
+    use wf_core::{BatteryMode, Rect, WeatherPreset, WinterTheme};
 
     use super::{
-        SettingsWindow, battery_mode_from_combo_index, combo_index_for_battery_mode,
-        combo_index_for_preset, combo_index_for_theme, flake_size_to_slider,
-        format_intensity_percent, format_percent_clamped, format_wind_percent,
-        frost_vignette_to_slider, intensity_to_slider, is_dark_theme_reg_value,
-        melt_speed_to_slider, preset_from_combo_index, scale_dpi, slider_to_flake_size,
-        slider_to_frost_vignette, slider_to_intensity, slider_to_melt_speed, slider_to_snow_depth,
-        slider_to_wind, snow_depth_to_slider, theme_from_combo_index, wind_to_slider,
+        SettingsWindow, battery_mode_from_combo_index, clamp_window_rect_to_work_area,
+        combo_index_for_battery_mode, combo_index_for_preset, combo_index_for_theme,
+        flake_size_to_slider, format_intensity_percent, format_percent_clamped,
+        format_wind_percent, frost_vignette_to_slider, intensity_to_slider,
+        is_dark_theme_reg_value, melt_speed_to_slider, preset_from_combo_index, scale_dpi,
+        slider_to_flake_size, slider_to_frost_vignette, slider_to_intensity, slider_to_melt_speed,
+        slider_to_snow_depth, slider_to_wind, snow_depth_to_slider, theme_from_combo_index,
+        wind_to_slider,
     };
 
     #[test]
@@ -2108,6 +2269,47 @@ mod tests {
         assert!(!is_dark_theme_reg_value(Some(1)));
         assert!(!is_dark_theme_reg_value(Some(2)));
         assert!(!is_dark_theme_reg_value(None));
+    }
+
+    #[test]
+    fn clamp_window_rect_keeps_in_bounds_and_recovers_off_monitor_windows() {
+        let primary = Rect::new(0, 0, 1920, 1040);
+
+        // Already inside work area: stays unchanged.
+        let inside = Rect::new(200, 120, 720, 700);
+        assert_eq!(clamp_window_rect_to_work_area(inside, primary), (200, 120));
+
+        // Disconnected right-side monitor: clamped fully inside primary work area.
+        let disconnected_right = Rect::new(2400, 150, 2920, 730);
+        let (x, y) = clamp_window_rect_to_work_area(disconnected_right, primary);
+        assert_eq!((x, y), (1920 - 520, 150));
+        assert!(x >= primary.left && x + disconnected_right.width() <= primary.right);
+        assert!(y >= primary.top && y + disconnected_right.height() <= primary.bottom);
+
+        // Partially past bottom-right corner (e.g. taskbar overlap): pulled back into work area.
+        let partial_br = Rect::new(1600, 700, 2120, 1280);
+        let (x, y) = clamp_window_rect_to_work_area(partial_br, primary);
+        assert_eq!((x, y), (1400, 460));
+        assert!(x >= primary.left && x + partial_br.width() <= primary.right);
+        assert!(y >= primary.top && y + partial_br.height() <= primary.bottom);
+
+        // Negative-origin left monitor: off-left/off-top clamps to work area bounds.
+        let left_monitor = Rect::new(-1920, 0, 0, 1040);
+        let off_left = Rect::new(-2200, -100, -1680, 480);
+        let (x, y) = clamp_window_rect_to_work_area(off_left, left_monitor);
+        assert_eq!((x, y), (-1920, 0));
+        assert!(left_monitor.contains(x, y));
+
+        // Oversized window larger than work area pins top-left inside work area without panicking.
+        let oversized = Rect::new(-400, 900, 1200, 1900);
+        let small_work = Rect::new(100, 50, 900, 650);
+        let (x, y) = clamp_window_rect_to_work_area(oversized, small_work);
+        assert_eq!((x, y), (100, 50));
+        assert!(small_work.contains(x, y));
+
+        // Empty work area leaves coordinates untouched.
+        let empty = Rect::new(100, 100, 100, 100);
+        assert_eq!(clamp_window_rect_to_work_area(inside, empty), (200, 120));
     }
 
     #[cfg(windows)]

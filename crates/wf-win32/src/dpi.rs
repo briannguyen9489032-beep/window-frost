@@ -17,6 +17,8 @@ pub fn init_dpi_awareness() -> bool {
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetThreadDpiAwarenessContext,
             PROCESS_PER_MONITOR_DPI_AWARE, SetProcessDpiAwareness, SetProcessDpiAwarenessContext,
         };
+        // SAFETY: Executed once via `DPI_INIT` before any HWND creation, passing valid
+        // Win32 DPI-awareness constants with no pointer dereferences.
         unsafe {
             if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_ok() {
                 DPI_READY.store(true, Ordering::Release);

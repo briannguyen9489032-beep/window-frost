@@ -565,7 +565,7 @@ mod imp {
     }
 
     /// Creates an original 32x32 anti-aliased 6-pointed frost crystal `HICON` programmatically.
-    fn create_frost_icon() -> Result<HICON, Win32Error> {
+    pub(crate) fn create_frost_icon() -> Result<HICON, Win32Error> {
         const SIZE: i32 = 32;
         // SAFETY: Passing `None` creates a screen-compatible memory DC owned by this function.
         let mem_dc = unsafe { CreateCompatibleDC(None) };
@@ -881,6 +881,8 @@ mod imp {
 
 #[cfg(windows)]
 pub use imp::TrayHost;
+#[cfg(windows)]
+pub(crate) use imp::create_frost_icon;
 
 #[cfg(not(windows))]
 pub struct TrayHost;
