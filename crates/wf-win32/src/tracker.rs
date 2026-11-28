@@ -1,0 +1,375 @@
+//! Z-ordered desktop window tracker with DWM bounds, cloak filtering, and destroy hook.
+
+use std::collections::{HashMap, HashSet};
+
+use wf_core::WindowId;
+#[cfg(not(windows))]
+use wf_core::{Rect, Scene, SceneSource, WindowSurface};
+
+#[cfg(not(windows))]
+use crate::error::Win32Error;
+
+/// Unique handle + thread/process identity so recycled HWNDs never inherit stale snow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct WindowIdentity {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub tid: u32,
+}
+
+/// Allocates monotonic `WindowId`s and retires identities when absent or destroyed.
+#[derive(Debug, Default)]
+pub(crate) struct IdentityTable {
+    next_id: u64,
+    known: HashMap<WindowIdentity, WindowId>,
+}
+
+impl IdentityTable {
+    pub fn retire_hwnds(&mut self, destroyed_hwnds: &[isize]) {
+        if destroyed_hwnds.is_empty() {
+            return;
+        }
+        self.known
+            .retain(|identity, _| !destroyed_hwnds.contains(&identity.hwnd));
+    }
+
+    pub fn id_for(&mut self, identity: WindowIdentity) -> WindowId {
+        if let Some(&id) = self.known.get(&identity) {
+            return id;
+        }
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let id = WindowId(self.next_id);
+        self.known.insert(identity, id);
+        id
+    }
+
+    pub fn retain_present(&mut self, present: &HashSet<WindowIdentity>) {
+        self.known.retain(|identity, _| present.contains(identity));
+    }
+}
+
+#[cfg(windows)]
+mod imp {
+    use std::collections::HashSet;
+    use std::ffi::c_void;
+    use std::sync::{Mutex, OnceLock};
+
+    use wf_core::{Rect, Scene, SceneSource, WindowSurface};
+    use windows::Win32::Foundation::{
+        ERROR_INVALID_WINDOW_HANDLE, GetLastError, HWND, RECT, SetLastError,
+    };
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+    };
+    use windows::Win32::System::Threading::GetCurrentProcessId;
+    use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EVENT_OBJECT_DESTROY, GA_ROOT, GW_HWNDNEXT, GWL_EXSTYLE, GWL_STYLE, GetAncestor,
+        GetClassNameW, GetDesktopWindow, GetShellWindow, GetTopWindow, GetWindow,
+        GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_CHILD, WS_EX_APPWINDOW,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    };
+
+    use super::{IdentityTable, WindowIdentity};
+    use crate::error::Win32Error;
+    use crate::monitors::enumerate_monitors;
+
+    const MAX_TRAVERSAL_STEPS: usize = 4096;
+    const MAX_TRAVERSAL_RETRIES: usize = 3;
+
+    static DESTROYED_HWNDS: OnceLock<Mutex<Vec<isize>>> = OnceLock::new();
+
+    fn destroyed_queue() -> &'static Mutex<Vec<isize>> {
+        DESTROYED_HWNDS.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    unsafe extern "system" fn on_object_destroy(
+        _hook: HWINEVENTHOOK,
+        event: u32,
+        hwnd: HWND,
+        id_object: i32,
+        id_child: i32,
+        _event_thread: u32,
+        _event_time: u32,
+    ) {
+        if event == EVENT_OBJECT_DESTROY
+            && id_object == OBJID_WINDOW.0
+            && id_child == 0
+            && !hwnd.0.is_null()
+            && let Ok(mut queue) = destroyed_queue().lock()
+        {
+            queue.push(hwnd.0 as isize);
+        }
+    }
+
+    /// Captures visible, uncloaked desktop windows front-to-back using DWM bounds.
+    pub struct DesktopTracker {
+        self_pid: u32,
+        identities: IdentityTable,
+        destroy_hook: HWINEVENTHOOK,
+    }
+
+    impl DesktopTracker {
+        /// Creates a new tracker and installs an out-of-context top-level destroy hook.
+        pub fn new() -> Result<Self, Win32Error> {
+            let self_pid = unsafe { GetCurrentProcessId() };
+            let destroy_hook = unsafe {
+                SetWinEventHook(
+                    EVENT_OBJECT_DESTROY,
+                    EVENT_OBJECT_DESTROY,
+                    None,
+                    Some(on_object_destroy),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                )
+            };
+            if destroy_hook.0.is_null() {
+                return Err(Win32Error::last_error("SetWinEventHook failed"));
+            }
+            Ok(Self {
+                self_pid,
+                identities: IdentityTable::default(),
+                destroy_hook,
+            })
+        }
+
+        fn drain_destroyed(&mut self) {
+            if let Ok(mut queue) = destroyed_queue().lock()
+                && !queue.is_empty()
+            {
+                let drained: Vec<isize> = queue.drain(..).collect();
+                self.identities.retire_hwnds(&drained);
+            }
+        }
+
+        fn traverse_top_level(
+            &self,
+            desktop: HWND,
+            shell: HWND,
+        ) -> Result<Vec<(WindowIdentity, Rect, bool)>, Win32Error> {
+            let mut visited: HashSet<isize> = HashSet::with_capacity(256);
+            let mut collected: Vec<(WindowIdentity, Rect, bool)> = Vec::with_capacity(64);
+
+            for attempt in 0..MAX_TRAVERSAL_RETRIES {
+                visited.clear();
+                collected.clear();
+
+                let mut current = unsafe { GetTopWindow(None) }.ok();
+                let mut retry = false;
+
+                while let Some(hwnd) = current {
+                    if visited.len() >= MAX_TRAVERSAL_STEPS || !visited.insert(hwnd.0 as isize) {
+                        break;
+                    }
+
+                    unsafe { SetLastError(windows::Win32::Foundation::WIN32_ERROR(0)) };
+                    let mut pid = 0u32;
+                    let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+                    if tid == 0 {
+                        let err = unsafe { GetLastError() };
+                        if err == ERROR_INVALID_WINDOW_HANDLE && attempt + 1 < MAX_TRAVERSAL_RETRIES
+                        {
+                            retry = true;
+                            break;
+                        }
+                    } else if let Some((rect, can_settle)) =
+                        self.inspect_window(hwnd, pid, desktop, shell)
+                    {
+                        collected.push((
+                            WindowIdentity {
+                                hwnd: hwnd.0 as isize,
+                                pid,
+                                tid,
+                            },
+                            rect,
+                            can_settle,
+                        ));
+                    }
+
+                    unsafe { SetLastError(windows::Win32::Foundation::WIN32_ERROR(0)) };
+                    match unsafe { GetWindow(hwnd, GW_HWNDNEXT) } {
+                        Ok(next) => current = Some(next),
+                        Err(e) => {
+                            if e.code() == ERROR_INVALID_WINDOW_HANDLE.into()
+                                && attempt + 1 < MAX_TRAVERSAL_RETRIES
+                            {
+                                retry = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                if !retry {
+                    return Ok(collected);
+                }
+            }
+
+            Ok(collected)
+        }
+
+        fn inspect_window(
+            &self,
+            hwnd: HWND,
+            pid: u32,
+            desktop: HWND,
+            shell: HWND,
+        ) -> Option<(Rect, bool)> {
+            if pid == self.self_pid || hwnd == desktop || hwnd == shell {
+                return None;
+            }
+            if unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd {
+                return None;
+            }
+
+            let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+            if (style & WS_CHILD.0) != 0 {
+                return None;
+            }
+            if !unsafe { IsWindowVisible(hwnd).as_bool() } {
+                return None;
+            }
+            if unsafe { IsIconic(hwnd).as_bool() } {
+                return None;
+            }
+
+            let mut cloaked: u32 = 0;
+            let cloak_res = unsafe {
+                DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_CLOAKED,
+                    (&raw mut cloaked).cast::<c_void>(),
+                    size_of::<u32>() as u32,
+                )
+            };
+            if cloak_res.is_ok() && cloaked != 0 {
+                return None;
+            }
+
+            let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+            if (ex_style & WS_EX_LAYERED.0) != 0 && (ex_style & WS_EX_TRANSPARENT.0) != 0 {
+                return None;
+            }
+
+            let class_name = read_class_name(hwnd);
+            if matches!(class_name.as_str(), "Progman" | "WorkerW") {
+                return None;
+            }
+
+            let rect = read_physical_bounds(hwnd)?;
+            if rect.is_empty() {
+                return None;
+            }
+
+            let is_shell_or_tool_class = matches!(
+                class_name.as_str(),
+                "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "NotifyIconOverflowWindow"
+                    | "Windows.UI.Core.CoreWindow"
+            );
+            let is_tool_only =
+                (ex_style & WS_EX_TOOLWINDOW.0) != 0 && (ex_style & WS_EX_APPWINDOW.0) == 0;
+            let is_noactivate = (ex_style & WS_EX_NOACTIVATE.0) != 0;
+
+            let can_settle = !(is_shell_or_tool_class || is_tool_only || is_noactivate);
+            Some((rect, can_settle))
+        }
+    }
+
+    impl Drop for DesktopTracker {
+        fn drop(&mut self) {
+            if !self.destroy_hook.0.is_null() {
+                unsafe {
+                    let _ = UnhookWinEvent(self.destroy_hook);
+                }
+                self.destroy_hook = HWINEVENTHOOK(std::ptr::null_mut());
+            }
+        }
+    }
+
+    impl SceneSource for DesktopTracker {
+        type Error = Win32Error;
+
+        fn snapshot(&mut self) -> Result<Scene, Self::Error> {
+            self.drain_destroyed();
+            let monitors = enumerate_monitors()?;
+            let desktop = unsafe { GetDesktopWindow() };
+            let shell = unsafe { GetShellWindow() };
+            let entries = self.traverse_top_level(desktop, shell)?;
+
+            let mut present = HashSet::with_capacity(entries.len());
+            let mut surfaces = Vec::with_capacity(entries.len());
+            for (identity, rect, can_settle) in entries {
+                present.insert(identity);
+                let id = self.identities.id_for(identity);
+                surfaces.push(WindowSurface {
+                    id,
+                    rect,
+                    can_settle,
+                });
+            }
+            self.identities.retain_present(&present);
+
+            Ok(Scene { monitors, surfaces })
+        }
+    }
+
+    fn read_class_name(hwnd: HWND) -> String {
+        let mut buf = [0u16; 128];
+        let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+        if len <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+
+    fn read_physical_bounds(hwnd: HWND) -> Option<Rect> {
+        let mut rect = RECT::default();
+        let dwm_res = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&raw mut rect).cast::<c_void>(),
+                size_of::<RECT>() as u32,
+            )
+        };
+        if dwm_res.is_ok() {
+            return Some(Rect::new(rect.left, rect.top, rect.right, rect.bottom));
+        }
+        if unsafe { GetWindowRect(hwnd, &mut rect).is_ok() } {
+            return Some(Rect::new(rect.left, rect.top, rect.right, rect.bottom));
+        }
+        None
+    }
+}
+
+#[cfg(windows)]
+pub use imp::DesktopTracker;
+
+#[cfg(not(windows))]
+pub struct DesktopTracker;
+
+#[cfg(not(windows))]
+impl DesktopTracker {
+    pub fn new() -> Result<Self, Win32Error> {
+        Err(Win32Error::new(
+            "DesktopTracker::new",
+            "unsupported on non-Windows hosts",
+        ))
+    }
+}
+
+#[cfg(not(windows))]
+impl SceneSource for DesktopTracker {
+    type Error = Win32Error;
+
+    fn snapshot(&mut self) -> Result<Scene, Self::Error> {
+        Err(Win32Error::new(
+            "DesktopTracker::snapshot",
+            "unsupported on non-Windows hosts",
+        ))
+    }
+}

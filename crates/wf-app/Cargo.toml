@@ -1,0 +1,18 @@
+[package]
+name = "wf-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "window-frost"
+path = "src/main.rs"
+
+[dependencies]
+wf-core = { path = "../wf-core" }
+wf-render = { path = "../wf-render" }
+wf-sim = { path = "../wf-sim" }
+wf-win32 = { path = "../wf-win32" }
+
+[lints]
+workspace = true

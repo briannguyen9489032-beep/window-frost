@@ -1169,4 +1169,60 @@ mod tests {
         sim.step(0.1);
         assert!(sim.owner_drift_mass(WindowId(1)) > 0);
     }
+
+    #[test]
+    fn occlusion_staggered_monitor_seam_requires_both_y_and_y_minus_1() {
+        let upper = Rect::new(-100, -100, 100, 0);
+        let lower = Rect::new(0, 0, 100, 100);
+        let window = WindowSurface {
+            id: WindowId(1),
+            rect: Rect::new(-50, 0, 50, 50),
+            can_settle: true,
+        };
+        let scene = Scene {
+            monitors: vec![upper, lower],
+            surfaces: vec![window],
+        };
+        assert_eq!(
+            compute_exposed_ledges(&scene),
+            vec![ExposedLedge {
+                owner: WindowId(1),
+                z_index: 0,
+                x0: 0,
+                x1: 50,
+                y: 0,
+                max_height: DEFAULT_MAX_DRIFT_HEIGHT,
+            }]
+        );
+    }
+
+    #[test]
+    fn occlusion_extreme_negative_foreground_bottom_does_not_overflow() {
+        let monitor = Rect::new(0, 0, 1000, 1000);
+        let foreground = WindowSurface {
+            id: WindowId(1),
+            rect: Rect::new(0, i32::MIN, 200, i32::MIN + 1),
+            can_settle: false,
+        };
+        let rear = WindowSurface {
+            id: WindowId(2),
+            rect: Rect::new(0, 257, 200, 500),
+            can_settle: true,
+        };
+        let scene = Scene {
+            monitors: vec![monitor],
+            surfaces: vec![foreground, rear],
+        };
+        assert_eq!(
+            compute_exposed_ledges(&scene),
+            vec![ExposedLedge {
+                owner: WindowId(2),
+                z_index: 1,
+                x0: 0,
+                x1: 200,
+                y: 257,
+                max_height: DEFAULT_MAX_DRIFT_HEIGHT,
+            }]
+        );
+    }
 }

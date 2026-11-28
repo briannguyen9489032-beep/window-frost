@@ -1,0 +1,118 @@
+//! Windows 11 desktop integration for Window Frost.
+
+pub mod dpi;
+pub mod error;
+pub mod monitors;
+pub mod overlay;
+pub mod tracker;
+pub mod tray;
+
+use std::time::Instant;
+
+pub use dpi::init_dpi_awareness;
+pub use error::Win32Error;
+pub use monitors::enumerate_monitors;
+pub use overlay::OverlayPresenter;
+pub use tracker::DesktopTracker;
+pub use tray::{TrayCommand, TrayHost};
+
+/// Drains queued Win32 messages and sleeps until `deadline` or new input arrives.
+/// Returns `false` if `WM_QUIT` was received.
+#[cfg(windows)]
+pub fn pump_messages_until(deadline: Instant) -> bool {
+    use windows::Win32::Foundation::WAIT_OBJECT_0;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
+        PeekMessageW, QS_ALLINPUT, TranslateMessage, WM_QUIT,
+    };
+
+    loop {
+        let mut msg = MSG::default();
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() } {
+            if msg.message == WM_QUIT {
+                return false;
+            }
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        let wait_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .min(u128::from(u32::MAX - 1)) as u32;
+        if wait_ms == 0 {
+            return true;
+        }
+
+        let wake =
+            unsafe { MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+        if wake != WAIT_OBJECT_0 {
+            return true;
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn pump_messages_until(deadline: Instant) -> bool {
+    let now = Instant::now();
+    if deadline > now {
+        std::thread::sleep(deadline - now);
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use wf_core::WindowId;
+
+    use crate::tracker::{IdentityTable, WindowIdentity};
+
+    #[test]
+    fn identity_table_retires_destroyed_and_absent_hwnds() {
+        let mut table = IdentityTable::default();
+        let a = WindowIdentity {
+            hwnd: 1001,
+            pid: 42,
+            tid: 7,
+        };
+        let b = WindowIdentity {
+            hwnd: 1002,
+            pid: 42,
+            tid: 8,
+        };
+        let id_a = table.id_for(a);
+        let id_b = table.id_for(b);
+        assert_ne!(id_a, id_b);
+        assert_eq!(table.id_for(a), id_a);
+
+        // Out-of-context destroy retires HWND 1001; a reused handle gets a fresh ID.
+        table.retire_hwnds(&[1001]);
+        let id_a_reused = table.id_for(a);
+        assert_ne!(id_a_reused, id_a);
+        assert!(id_a_reused > WindowId(0));
+
+        // Absent entries are retired on snapshot reconciliation.
+        let mut present = HashSet::new();
+        present.insert(b);
+        table.retain_present(&present);
+        let id_a_again = table.id_for(a);
+        assert_ne!(id_a_again, id_a_reused);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn monitor_enumeration_returns_non_empty_physical_monitors() {
+        crate::init_dpi_awareness();
+        let monitors = crate::enumerate_monitors().expect("monitor enumeration should succeed");
+        assert!(!monitors.is_empty());
+        assert!(monitors.iter().all(|m| !m.is_empty()));
+    }
+}

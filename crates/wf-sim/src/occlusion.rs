@@ -48,7 +48,7 @@ pub fn compute_exposed_ledges_with_limit(scene: &Scene, max_drift_height: u8) ->
         x_cuts.push(right);
 
         for monitor in &scene.monitors {
-            if monitor.is_empty() || monitor.bottom <= min_y || monitor.top >= y {
+            if monitor.is_empty() || monitor.bottom <= min_y || monitor.top > y {
                 continue;
             }
             x_cuts.push(monitor.left.clamp(left, right));
@@ -88,7 +88,9 @@ pub fn compute_exposed_ledges_with_limit(scene: &Scene, max_drift_height: u8) ->
                     break;
                 }
                 if front.rect.bottom < y {
-                    let gap = (y - front.rect.bottom).min(i32::from(u8::MAX)) as u8;
+                    let gap = y
+                        .saturating_sub(front.rect.bottom)
+                        .clamp(0, i32::from(u8::MAX)) as u8;
                     clearance = clearance.min(gap);
                 }
             }
@@ -157,8 +159,8 @@ fn monitor_vertical_clearance(
     };
 
     for &(top, bottom) in y_spans.iter() {
-        if probe_y >= top && probe_y < bottom {
-            return (y - top).clamp(0, i32::from(max_drift_height)) as u8;
+        if probe_y >= top && y < bottom {
+            return y.saturating_sub(top).clamp(0, i32::from(max_drift_height)) as u8;
         }
     }
     0
