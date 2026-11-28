@@ -1,0 +1,1163 @@
+//! Autonomous winter desktop toys: taskbar mini snowplow and interactive miniature snowman.
+
+use std::f32::consts::TAU;
+
+use wf_core::{
+    CursorSample, Facing, SnowmanPose, SnowmanState, SnowplowPose, SnowplowState, WindowId,
+};
+
+use crate::rng::SplitMix64;
+
+/// Minimum horizontal span width in physical pixels required for toys to operate.
+pub const MIN_TOY_SPAN_WIDTH: i32 = 48;
+
+/// Accumulated taskbar drift mass required to dispatch the snowplow automatically.
+pub const PLOW_DRIFT_MASS_THRESHOLD: u32 = 120;
+
+/// Cooldown in seconds between completed/retired snowplow patrols.
+pub const PLOW_COOLDOWN_SECS: f32 = 30.0;
+
+/// Cooldown in seconds between retired/melted snowmen.
+pub const SNOWMAN_COOLDOWN_SECS: f32 = 24.0;
+
+/// Base radii in physical pixels for `[base, torso, head]` snowman tiers.
+pub const BASE_TIER_RADII: [f32; 3] = [10.0, 7.5, 5.2];
+
+const PLOW_OFFSCREEN_MARGIN: f32 = 32.0;
+const PLOW_SPEED_PX_PER_SEC: f32 = 72.0;
+const PLOW_TREAD_RAD_PER_PX: f32 = 0.28;
+const PLOW_BEACON_RAD_PER_SEC: f32 = 5.2;
+
+const SNOWMAN_EDGE_MARGIN: f32 = 20.0;
+const SNOWMAN_ROLLING_SECS: f32 = 1.2;
+const SNOWMAN_STACKING_SECS: f32 = 2.0;
+const SNOWMAN_IDLE_SECS: f32 = 16.0;
+const SNOWMAN_MELTING_SECS: f32 = 10.0;
+const SNOWMAN_SWAY_RAD_PER_SEC: f32 = 2.1;
+const SCARF_COLOR_COUNT: u64 = 6;
+const HAT_STYLE_COUNT: u64 = 3;
+
+const MIN_KNOCK_SWEEP_PX: f32 = 12.0;
+const CURSOR_KNOCK_PADDING_PX: f32 = 4.0;
+
+/// Upward-tossed snow spray or snowball puff particle emitted by winter toys.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ToySprayParticle {
+    pub x: f32,
+    pub y: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub radius: f32,
+    pub sprite: u8,
+    pub alpha: u8,
+    pub ttl: f32,
+    pub max_ttl: f32,
+}
+
+/// Active horizontal taskbar or monitor-bottom ledge `[x0, x1)` along `baseline_y` where toys operate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskbarSurfaceSpan {
+    pub owner: WindowId,
+    pub x0: i32,
+    pub x1: i32,
+    pub baseline_y: i32,
+}
+
+impl TaskbarSurfaceSpan {
+    /// Returns the non-negative horizontal width in physical pixels.
+    pub const fn width(self) -> i32 {
+        let w = self.x1 as i64 - self.x0 as i64;
+        if w <= 0 {
+            0
+        } else if w > i32::MAX as i64 {
+            i32::MAX
+        } else {
+            w as i32
+        }
+    }
+
+    /// Returns `true` when the span covers zero horizontal pixels.
+    pub const fn is_empty(self) -> bool {
+        self.x1 <= self.x0
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SnowplowAgent {
+    span: TaskbarSurfaceSpan,
+    x: f32,
+    facing: Facing,
+    pose: SnowplowPose,
+    tread_phase: f32,
+    beacon_phase: f32,
+    cleared_cursor_x: i32,
+}
+
+impl SnowplowAgent {
+    fn new(span: TaskbarSurfaceSpan, facing: Facing) -> Self {
+        let (x, cleared_cursor_x) = match facing {
+            Facing::Right => (span.x0 as f32 - PLOW_OFFSCREEN_MARGIN, span.x0),
+            Facing::Left => (span.x1 as f32 + PLOW_OFFSCREEN_MARGIN, span.x1),
+        };
+        Self {
+            span,
+            x,
+            facing,
+            pose: SnowplowPose::Entering,
+            tread_phase: 0.0,
+            beacon_phase: 0.0,
+            cleared_cursor_x,
+        }
+    }
+
+    fn to_state(&self) -> SnowplowState {
+        SnowplowState {
+            x: self.x,
+            baseline_y: self.span.baseline_y as f32,
+            facing: self.facing,
+            pose: self.pose,
+            tread_phase: self.tread_phase,
+            beacon_phase: self.beacon_phase,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SnowmanAgent {
+    owner: WindowId,
+    x: f32,
+    baseline_y: f32,
+    facing: Facing,
+    pose: SnowmanPose,
+    visible_tiers: u8,
+    tier_radii: [f32; 3],
+    melt: f32,
+    sway_phase: f32,
+    scarf_color: u8,
+    hat_style: u8,
+    stage_elapsed: f32,
+    knocked: bool,
+}
+
+impl SnowmanAgent {
+    fn spawn(span: TaskbarSurfaceSpan, rng: &mut SplitMix64) -> Self {
+        let (min_x, max_x) = snowman_x_bounds(span);
+        let x = if (max_x - min_x).abs() <= f32::EPSILON {
+            min_x
+        } else {
+            rng.range_f32(min_x, max_x)
+        };
+        let facing = if rng.next_u64() & 1 == 0 {
+            Facing::Right
+        } else {
+            Facing::Left
+        };
+        let scarf_color = (rng.next_u64() % SCARF_COLOR_COUNT) as u8;
+        let hat_style = (rng.next_u64() % HAT_STYLE_COUNT) as u8;
+
+        Self {
+            owner: span.owner,
+            x,
+            baseline_y: span.baseline_y as f32,
+            facing,
+            pose: SnowmanPose::Rolling,
+            visible_tiers: 1,
+            tier_radii: BASE_TIER_RADII,
+            melt: 0.0,
+            sway_phase: 0.0,
+            scarf_color,
+            hat_style,
+            stage_elapsed: 0.0,
+            knocked: false,
+        }
+    }
+
+    fn to_state(&self) -> SnowmanState {
+        SnowmanState {
+            x: self.x,
+            baseline_y: self.baseline_y,
+            facing: self.facing,
+            pose: self.pose,
+            visible_tiers: self.visible_tiers,
+            tier_radii: self.tier_radii,
+            melt: self.melt,
+            sway_phase: self.sway_phase,
+            scarf_color: self.scarf_color,
+            hat_style: self.hat_style,
+        }
+    }
+
+    fn tier_center(&self, tier_index: usize) -> (f32, f32) {
+        let r0 = self.tier_radii[0];
+        let r1 = self.tier_radii[1];
+        let r2 = self.tier_radii[2];
+        let cy = match tier_index {
+            0 => self.baseline_y - r0,
+            1 => self.baseline_y - 2.0 * r0 - r1 * 0.8,
+            _ => self.baseline_y - 2.0 * r0 - 1.6 * r1 - r2 * 0.8,
+        };
+        (self.x, cy)
+    }
+}
+
+/// Deterministic coordinator for autonomous taskbar winter toys.
+#[derive(Debug, Clone)]
+pub struct ToysEngine {
+    enabled: bool,
+    snowplow: Option<SnowplowAgent>,
+    snowman: Option<SnowmanAgent>,
+    snowplow_cooldown: f32,
+    snowman_cooldown: f32,
+    last_clear_span: Option<(WindowId, i32, i32)>,
+}
+
+impl Default for ToysEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ToysEngine {
+    /// Creates an enabled toys engine ready to spawn companions when eligible spans appear.
+    pub fn new() -> Self {
+        Self {
+            enabled: true,
+            snowplow: None,
+            snowman: None,
+            snowplow_cooldown: 0.0,
+            snowman_cooldown: 0.0,
+            last_clear_span: None,
+        }
+    }
+
+    /// Returns whether autonomous winter toys are enabled.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Enables or disables winter toys; disabling retires all active toys immediately.
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.clear();
+        }
+    }
+
+    /// Retires all active toys and clears any pending plow sweep record.
+    pub fn clear(&mut self) {
+        self.snowplow = None;
+        self.snowman = None;
+        self.last_clear_span = None;
+    }
+
+    /// Immediately dispatches a snowplow along `span` with the given `facing` for deterministic tests.
+    pub fn trigger_snowplow_for_test(&mut self, span: TaskbarSurfaceSpan, facing: Facing) {
+        if !self.enabled || span.width() < MIN_TOY_SPAN_WIDTH {
+            return;
+        }
+        self.snowplow = Some(SnowplowAgent::new(span, facing));
+        self.snowplow_cooldown = 0.0;
+        self.last_clear_span = None;
+    }
+
+    /// Returns the half-open column span `(owner, x0, x1)` swept by the snowplow on its latest step.
+    pub fn plow_clear_span(&self) -> Option<(WindowId, i32, i32)> {
+        self.last_clear_span
+    }
+
+    /// Advances active toys, spawns eligible companions, clears swept drift columns, and emits spray.
+    pub fn step_toys<C>(
+        &mut self,
+        dt_secs: f32,
+        spans: &[TaskbarSurfaceSpan],
+        span_drift_masses: &[u32],
+        mut clear_columns: C,
+        rng: &mut SplitMix64,
+        out_spray: &mut Vec<ToySprayParticle>,
+    ) where
+        C: FnMut(WindowId, i32, i32) -> u32,
+    {
+        self.last_clear_span = None;
+        if !self.enabled || !dt_secs.is_finite() || dt_secs <= 0.0 {
+            return;
+        }
+        let dt = dt_secs.min(0.1);
+
+        self.step_snowplow(
+            dt,
+            spans,
+            span_drift_masses,
+            &mut clear_columns,
+            rng,
+            out_spray,
+        );
+        self.step_snowman(dt, spans, rng);
+    }
+
+    /// Tests whether a brisk cursor sweep hits the active snowman, knocking down one tier and emitting puff spray.
+    pub fn apply_cursor_knock(
+        &mut self,
+        cursor: Option<CursorSample>,
+        prev_cursor: Option<CursorSample>,
+        rng: &mut SplitMix64,
+        out_spray: &mut Vec<ToySprayParticle>,
+    ) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let (Some(cur), Some(prev)) = (cursor, prev_cursor) else {
+            return false;
+        };
+        if !cur.active || !prev.active {
+            return false;
+        }
+        let dx = (i64::from(cur.x) - i64::from(prev.x)) as f32;
+        let dy = (i64::from(cur.y) - i64::from(prev.y)) as f32;
+        let dist_sq = dx * dx + dy * dy;
+        if dist_sq < MIN_KNOCK_SWEEP_PX * MIN_KNOCK_SWEEP_PX {
+            return false;
+        }
+
+        let Some(snowman) = self.snowman.as_mut() else {
+            return false;
+        };
+        if snowman.visible_tiers == 0 {
+            self.snowman = None;
+            self.snowman_cooldown = SNOWMAN_COOLDOWN_SECS;
+            return false;
+        }
+
+        let ax = prev.x as f32;
+        let ay = prev.y as f32;
+        let bx = cur.x as f32;
+        let by = cur.y as f32;
+
+        let visible_count = usize::from(snowman.visible_tiers).min(3);
+        let hit = (0..visible_count).any(|idx| {
+            let (cx, cy) = snowman.tier_center(idx);
+            let hit_r = snowman.tier_radii[idx] + CURSOR_KNOCK_PADDING_PX;
+            segment_intersects_circle(ax, ay, bx, by, cx, cy, hit_r)
+        });
+        if !hit {
+            return false;
+        }
+
+        let top_idx = visible_count - 1;
+        let (puff_x, puff_y) = snowman.tier_center(top_idx);
+        let puff_radius = snowman.tier_radii[top_idx];
+
+        snowman.visible_tiers = snowman.visible_tiers.saturating_sub(1);
+        snowman.knocked = true;
+
+        let dist = dist_sq.sqrt().max(1.0);
+        let ux = dx / dist;
+        let uy = dy / dist;
+        spawn_snowman_puff_spray(puff_x, puff_y, puff_radius, ux, uy, rng, out_spray);
+
+        if snowman.visible_tiers == 0 {
+            self.snowman = None;
+            self.snowman_cooldown = SNOWMAN_COOLDOWN_SECS;
+        }
+        true
+    }
+
+    /// Writes currently active toys into caller-provided frame buffers.
+    pub fn fill_frame(
+        &self,
+        out_plows: &mut Vec<SnowplowState>,
+        out_snowmen: &mut Vec<SnowmanState>,
+    ) {
+        out_plows.clear();
+        out_snowmen.clear();
+        if !self.enabled {
+            return;
+        }
+        if let Some(plow) = &self.snowplow {
+            out_plows.push(plow.to_state());
+        }
+        if let Some(snowman) = &self.snowman
+            && snowman.visible_tiers > 0
+        {
+            out_snowmen.push(snowman.to_state());
+        }
+    }
+
+    fn step_snowplow<C>(
+        &mut self,
+        dt: f32,
+        spans: &[TaskbarSurfaceSpan],
+        span_drift_masses: &[u32],
+        clear_columns: &mut C,
+        rng: &mut SplitMix64,
+        out_spray: &mut Vec<ToySprayParticle>,
+    ) where
+        C: FnMut(WindowId, i32, i32) -> u32,
+    {
+        if self.snowplow.is_none() {
+            self.snowplow_cooldown = (self.snowplow_cooldown - dt).max(0.0);
+            if self.snowplow_cooldown <= 0.0
+                && let Some(span) = pick_plow_span(spans, span_drift_masses)
+            {
+                let facing = if rng.next_u64() & 1 == 0 {
+                    Facing::Right
+                } else {
+                    Facing::Left
+                };
+                self.snowplow = Some(SnowplowAgent::new(span, facing));
+            }
+        }
+
+        let Some(plow) = self.snowplow.as_mut() else {
+            return;
+        };
+
+        let Some(updated_span) = find_matching_span(spans, plow.span) else {
+            self.snowplow = None;
+            self.snowplow_cooldown = PLOW_COOLDOWN_SECS;
+            return;
+        };
+
+        plow.span = updated_span;
+        plow.cleared_cursor_x = plow
+            .cleared_cursor_x
+            .clamp(updated_span.x0, updated_span.x1);
+
+        let step_px = PLOW_SPEED_PX_PER_SEC * dt;
+        plow.tread_phase = (plow.tread_phase + step_px * PLOW_TREAD_RAD_PER_PX).rem_euclid(TAU);
+        plow.beacon_phase = (plow.beacon_phase + dt * PLOW_BEACON_RAD_PER_SEC).rem_euclid(TAU);
+
+        match plow.facing {
+            Facing::Right => plow.x += step_px,
+            Facing::Left => plow.x -= step_px,
+        }
+
+        if plow.pose == SnowplowPose::Entering {
+            match plow.facing {
+                Facing::Right if plow.x >= updated_span.x0 as f32 => {
+                    plow.pose = SnowplowPose::Plowing;
+                    plow.cleared_cursor_x = updated_span.x0;
+                }
+                Facing::Left if plow.x <= updated_span.x1 as f32 => {
+                    plow.pose = SnowplowPose::Plowing;
+                    plow.cleared_cursor_x = updated_span.x1;
+                }
+                _ => {}
+            }
+        }
+
+        if plow.pose == SnowplowPose::Plowing {
+            let mut swept: Option<(i32, i32)> = None;
+            match plow.facing {
+                Facing::Right => {
+                    let finish_plowing = plow.x >= updated_span.x1 as f32;
+                    let reach = if finish_plowing {
+                        updated_span.x1
+                    } else {
+                        (plow.x.floor() as i32 + 1).clamp(updated_span.x0, updated_span.x1)
+                    };
+                    if reach > plow.cleared_cursor_x {
+                        swept = Some((plow.cleared_cursor_x, reach));
+                        plow.cleared_cursor_x = reach;
+                    }
+                    if finish_plowing {
+                        plow.pose = SnowplowPose::Exiting;
+                    }
+                }
+                Facing::Left => {
+                    let finish_plowing = plow.x <= updated_span.x0 as f32;
+                    let reach = if finish_plowing {
+                        updated_span.x0
+                    } else {
+                        (plow.x.floor() as i32).clamp(updated_span.x0, updated_span.x1)
+                    };
+                    if reach < plow.cleared_cursor_x {
+                        swept = Some((reach, plow.cleared_cursor_x));
+                        plow.cleared_cursor_x = reach;
+                    }
+                    if finish_plowing {
+                        plow.pose = SnowplowPose::Exiting;
+                    }
+                }
+            }
+
+            if let Some((cx0, cx1)) = swept
+                && cx0 < cx1
+            {
+                self.last_clear_span = Some((updated_span.owner, cx0, cx1));
+                let cleared_mass = clear_columns(updated_span.owner, cx0, cx1);
+                if cleared_mass > 0 {
+                    spawn_plow_spray(
+                        plow.x,
+                        updated_span.baseline_y as f32,
+                        plow.facing,
+                        cleared_mass,
+                        rng,
+                        out_spray,
+                    );
+                }
+            }
+        }
+
+        if plow.pose == SnowplowPose::Exiting {
+            let exited = match plow.facing {
+                Facing::Right => plow.x >= updated_span.x1 as f32 + PLOW_OFFSCREEN_MARGIN,
+                Facing::Left => plow.x <= updated_span.x0 as f32 - PLOW_OFFSCREEN_MARGIN,
+            };
+            if exited {
+                self.snowplow = None;
+                self.snowplow_cooldown = PLOW_COOLDOWN_SECS;
+            }
+        }
+    }
+
+    fn step_snowman(&mut self, dt: f32, spans: &[TaskbarSurfaceSpan], rng: &mut SplitMix64) {
+        if self.snowman.is_none() {
+            self.snowman_cooldown = (self.snowman_cooldown - dt).max(0.0);
+            if self.snowman_cooldown <= 0.0
+                && let Some(span) = pick_snowman_span(spans, rng)
+            {
+                self.snowman = Some(SnowmanAgent::spawn(span, rng));
+            }
+        }
+
+        let Some(snowman) = self.snowman.as_mut() else {
+            return;
+        };
+
+        let Some(span) = find_matching_span_by_owner(spans, snowman.owner, snowman.x) else {
+            self.snowman = None;
+            self.snowman_cooldown = SNOWMAN_COOLDOWN_SECS;
+            return;
+        };
+
+        let (min_x, max_x) = snowman_x_bounds(span);
+        snowman.x = snowman.x.clamp(min_x, max_x);
+        snowman.baseline_y = span.baseline_y as f32;
+        snowman.sway_phase = (snowman.sway_phase + dt * SNOWMAN_SWAY_RAD_PER_SEC).rem_euclid(TAU);
+        snowman.stage_elapsed += dt;
+
+        match snowman.pose {
+            SnowmanPose::Rolling => {
+                if snowman.stage_elapsed >= SNOWMAN_ROLLING_SECS {
+                    snowman.stage_elapsed -= SNOWMAN_ROLLING_SECS;
+                    snowman.pose = SnowmanPose::Stacking;
+                    if !snowman.knocked {
+                        snowman.visible_tiers = snowman.visible_tiers.max(2);
+                    }
+                }
+            }
+            SnowmanPose::Stacking => {
+                if !snowman.knocked && snowman.stage_elapsed >= SNOWMAN_STACKING_SECS * 0.5 {
+                    snowman.visible_tiers = snowman.visible_tiers.max(3);
+                }
+                if snowman.stage_elapsed >= SNOWMAN_STACKING_SECS {
+                    snowman.stage_elapsed -= SNOWMAN_STACKING_SECS;
+                    snowman.pose = SnowmanPose::Idle;
+                    if !snowman.knocked {
+                        snowman.visible_tiers = 3;
+                    }
+                }
+            }
+            SnowmanPose::Idle => {
+                if snowman.stage_elapsed >= SNOWMAN_IDLE_SECS {
+                    snowman.stage_elapsed -= SNOWMAN_IDLE_SECS;
+                    snowman.pose = SnowmanPose::Melting;
+                }
+            }
+            SnowmanPose::Melting => {
+                snowman.melt = (snowman.stage_elapsed / SNOWMAN_MELTING_SECS).clamp(0.0, 1.0);
+                let scale = (1.0 - snowman.melt).max(0.0);
+                snowman.tier_radii = [
+                    BASE_TIER_RADII[0] * scale,
+                    BASE_TIER_RADII[1] * scale,
+                    BASE_TIER_RADII[2] * scale,
+                ];
+                if snowman.melt >= 1.0 {
+                    self.snowman = None;
+                    self.snowman_cooldown = SNOWMAN_COOLDOWN_SECS;
+                }
+            }
+        }
+    }
+}
+
+fn pick_plow_span(
+    spans: &[TaskbarSurfaceSpan],
+    span_drift_masses: &[u32],
+) -> Option<TaskbarSurfaceSpan> {
+    let mut best: Option<(u32, TaskbarSurfaceSpan)> = None;
+    for (idx, &span) in spans.iter().enumerate() {
+        if span.width() < MIN_TOY_SPAN_WIDTH {
+            continue;
+        }
+        let mass = span_drift_masses.get(idx).copied().unwrap_or(0);
+        if mass < PLOW_DRIFT_MASS_THRESHOLD {
+            continue;
+        }
+        match best {
+            None => best = Some((mass, span)),
+            Some((best_mass, _)) if mass > best_mass => best = Some((mass, span)),
+            _ => {}
+        }
+    }
+    best.map(|(_, span)| span)
+}
+
+fn pick_snowman_span(
+    spans: &[TaskbarSurfaceSpan],
+    rng: &mut SplitMix64,
+) -> Option<TaskbarSurfaceSpan> {
+    let eligible: Vec<TaskbarSurfaceSpan> = spans
+        .iter()
+        .copied()
+        .filter(|span| span.width() >= MIN_TOY_SPAN_WIDTH)
+        .collect();
+    if eligible.is_empty() {
+        return None;
+    }
+    let idx = rng.range_usize(eligible.len());
+    eligible.get(idx).copied()
+}
+
+fn find_matching_span(
+    spans: &[TaskbarSurfaceSpan],
+    prev: TaskbarSurfaceSpan,
+) -> Option<TaskbarSurfaceSpan> {
+    let mut best: Option<(i64, TaskbarSurfaceSpan)> = None;
+    for &span in spans {
+        if span.owner != prev.owner || span.width() < MIN_TOY_SPAN_WIDTH {
+            continue;
+        }
+        let overlap = (i64::from(span.x1.min(prev.x1)) - i64::from(span.x0.max(prev.x0))).max(0);
+        let y_penalty = (i64::from(span.baseline_y) - i64::from(prev.baseline_y)).abs();
+        let score = overlap * 1024 - y_penalty;
+        match best {
+            None => best = Some((score, span)),
+            Some((best_score, _)) if score > best_score => best = Some((score, span)),
+            _ => {}
+        }
+    }
+    best.map(|(_, span)| span)
+}
+
+fn find_matching_span_by_owner(
+    spans: &[TaskbarSurfaceSpan],
+    owner: WindowId,
+    x: f32,
+) -> Option<TaskbarSurfaceSpan> {
+    let mut best: Option<(f32, TaskbarSurfaceSpan)> = None;
+    for &span in spans {
+        if span.owner != owner || span.width() < MIN_TOY_SPAN_WIDTH {
+            continue;
+        }
+        let dist = if x < span.x0 as f32 {
+            span.x0 as f32 - x
+        } else if x > span.x1 as f32 {
+            x - span.x1 as f32
+        } else {
+            0.0
+        };
+        match best {
+            None => best = Some((dist, span)),
+            Some((best_dist, _)) if dist < best_dist => best = Some((dist, span)),
+            _ => {}
+        }
+    }
+    best.map(|(_, span)| span)
+}
+
+fn snowman_x_bounds(span: TaskbarSurfaceSpan) -> (f32, f32) {
+    let margin = SNOWMAN_EDGE_MARGIN.min(span.width() as f32 * 0.25);
+    let min_x = span.x0 as f32 + margin;
+    let max_x = span.x1 as f32 - margin;
+    if min_x >= max_x {
+        let mid = (span.x0 as f32 + span.x1 as f32) * 0.5;
+        (mid, mid)
+    } else {
+        (min_x, max_x)
+    }
+}
+
+fn segment_intersects_circle(
+    ax: f32,
+    ay: f32,
+    bx: f32,
+    by: f32,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+) -> bool {
+    let vx = bx - ax;
+    let vy = by - ay;
+    let wx = cx - ax;
+    let wy = cy - ay;
+    let len_sq = vx * vx + vy * vy;
+    let t = if len_sq <= f32::EPSILON {
+        0.0
+    } else {
+        ((wx * vx + wy * vy) / len_sq).clamp(0.0, 1.0)
+    };
+    let px = ax + t * vx;
+    let py = ay + t * vy;
+    let dx = cx - px;
+    let dy = cy - py;
+    dx * dx + dy * dy <= radius * radius
+}
+
+fn spawn_plow_spray(
+    blade_x: f32,
+    baseline_y: f32,
+    facing: Facing,
+    cleared_mass: u32,
+    rng: &mut SplitMix64,
+    out_spray: &mut Vec<ToySprayParticle>,
+) {
+    let count = (1 + cleared_mass / 5).clamp(1, 16) as usize;
+    let dir = match facing {
+        Facing::Right => 1.0,
+        Facing::Left => -1.0,
+    };
+    for _ in 0..count {
+        let max_ttl = rng.range_f32(0.45, 0.90);
+        out_spray.push(ToySprayParticle {
+            x: blade_x + rng.range_f32(-3.0, 3.0),
+            y: baseline_y - rng.range_f32(2.0, 6.0),
+            vx: dir * rng.range_f32(18.0, 72.0) + rng.range_f32(-18.0, 18.0),
+            vy: rng.range_f32(-145.0, -68.0),
+            radius: rng.range_f32(1.4, 3.1),
+            sprite: (rng.next_u64() % 4) as u8,
+            alpha: 235,
+            ttl: max_ttl,
+            max_ttl,
+        });
+    }
+}
+
+fn spawn_snowman_puff_spray(
+    cx: f32,
+    cy: f32,
+    tier_radius: f32,
+    sweep_ux: f32,
+    sweep_uy: f32,
+    rng: &mut SplitMix64,
+    out_spray: &mut Vec<ToySprayParticle>,
+) {
+    let count = 10usize;
+    let spread = tier_radius.max(3.0) * 0.65;
+    for _ in 0..count {
+        let max_ttl = rng.range_f32(0.40, 0.85);
+        out_spray.push(ToySprayParticle {
+            x: cx + rng.range_f32(-spread, spread),
+            y: cy + rng.range_f32(-spread, spread),
+            vx: sweep_ux * rng.range_f32(35.0, 110.0) + rng.range_f32(-45.0, 45.0),
+            vy: sweep_uy * rng.range_f32(10.0, 45.0) - rng.range_f32(45.0, 115.0),
+            radius: (tier_radius * rng.range_f32(0.24, 0.44)).clamp(1.6, 4.2),
+            sprite: (rng.next_u64() % 4) as u8,
+            alpha: 235,
+            ttl: max_ttl,
+            max_ttl,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn span(owner: u64, x0: i32, x1: i32, baseline_y: i32) -> TaskbarSurfaceSpan {
+        TaskbarSurfaceSpan {
+            owner: WindowId(owner),
+            x0,
+            x1,
+            baseline_y,
+        }
+    }
+
+    fn clear_cell_slice(base_x: i32, cells: &mut [u8], x0: i32, x1: i32) -> u32 {
+        let start = (i64::from(x0) - i64::from(base_x)).clamp(0, cells.len() as i64) as usize;
+        let end = (i64::from(x1) - i64::from(base_x)).clamp(0, cells.len() as i64) as usize;
+        let mut cleared = 0u32;
+        for cell in &mut cells[start..end] {
+            cleared += u32::from(*cell);
+            *cell = 0;
+        }
+        cleared
+    }
+
+    #[test]
+    fn snowplow_patrols_span_clears_drift_spawns_upward_spray_and_exits_cleanly() {
+        let mut engine = ToysEngine::new();
+        let mut rng = SplitMix64::new(42);
+        let s = span(10, 100, 300, 1040);
+        let mut cells = vec![4u8; s.width() as usize];
+        let initial_mass: u32 = cells.iter().map(|&h| u32::from(h)).sum();
+        assert!(initial_mass >= PLOW_DRIFT_MASS_THRESHOLD);
+
+        let mut spray = Vec::new();
+        let mut plows = Vec::new();
+        let mut snowmen = Vec::new();
+        let mut seen_poses = Vec::new();
+        let mut prev_tread = None;
+        let mut prev_beacon = None;
+        let mut phases_advanced = false;
+        let mut saw_clear_span = false;
+
+        for _ in 0..400 {
+            let mass: u32 = cells.iter().map(|&h| u32::from(h)).sum();
+            engine.step_toys(
+                0.05,
+                &[s],
+                &[mass],
+                |owner, cx0, cx1| {
+                    assert_eq!(owner, s.owner);
+                    assert!(cx0 >= s.x0 && cx1 <= s.x1 && cx0 < cx1);
+                    clear_cell_slice(s.x0, &mut cells, cx0, cx1)
+                },
+                &mut rng,
+                &mut spray,
+            );
+            if engine.plow_clear_span().is_some() {
+                saw_clear_span = true;
+            }
+            engine.fill_frame(&mut plows, &mut snowmen);
+            if let Some(p) = plows.first() {
+                if seen_poses.last().copied() != Some(p.pose) {
+                    seen_poses.push(p.pose);
+                }
+                if let (Some(pt), Some(pb)) = (prev_tread, prev_beacon)
+                    && (p.tread_phase != pt || p.beacon_phase != pb)
+                {
+                    phases_advanced = true;
+                }
+                prev_tread = Some(p.tread_phase);
+                prev_beacon = Some(p.beacon_phase);
+            } else if seen_poses.contains(&SnowplowPose::Exiting) {
+                break;
+            }
+        }
+
+        assert_eq!(
+            seen_poses,
+            vec![
+                SnowplowPose::Entering,
+                SnowplowPose::Plowing,
+                SnowplowPose::Exiting,
+            ]
+        );
+        assert!(phases_advanced);
+        assert!(saw_clear_span);
+        assert_eq!(cells.iter().map(|&h| u32::from(h)).sum::<u32>(), 0);
+        assert!(!spray.is_empty());
+        assert!(spray.iter().all(|p| p.vy < 0.0 && p.ttl > 0.0));
+        engine.fill_frame(&mut plows, &mut snowmen);
+        assert!(plows.is_empty(), "plow must retire cleanly after exiting");
+    }
+
+    #[test]
+    fn snowplow_spray_scales_with_cleared_mass_and_works_leftward() {
+        let s = span(11, -400, -100, 900);
+
+        let run_for_height = |height: u8| -> usize {
+            let mut engine = ToysEngine::new();
+            let mut rng = SplitMix64::new(77);
+            let mut cells = vec![height; s.width() as usize];
+            let mut spray = Vec::new();
+            engine.trigger_snowplow_for_test(s, Facing::Left);
+            for _ in 0..250 {
+                engine.step_toys(
+                    0.05,
+                    &[s],
+                    &[0],
+                    |_, cx0, cx1| clear_cell_slice(s.x0, &mut cells, cx0, cx1),
+                    &mut rng,
+                    &mut spray,
+                );
+            }
+            assert_eq!(cells.iter().map(|&h| u32::from(h)).sum::<u32>(), 0);
+            spray.len()
+        };
+
+        let light_spray = run_for_height(1);
+        let heavy_spray = run_for_height(15);
+        assert!(light_spray > 0);
+        assert!(heavy_spray > light_spray);
+    }
+
+    #[test]
+    fn snowman_assembles_tiers_one_to_three_sways_and_melts_over_time() {
+        let mut engine = ToysEngine::new();
+        let mut rng = SplitMix64::new(123);
+        let s = span(20, 0, 500, 1000);
+        let mut spray = Vec::new();
+        let mut plows = Vec::new();
+        let mut snowmen = Vec::new();
+
+        let mut tier_progression = Vec::new();
+        let mut pose_progression = Vec::new();
+        let mut max_melt = 0.0f32;
+        let mut min_head_radius = f32::MAX;
+        let mut sway_changed = false;
+        let mut initial_sway: Option<f32> = None;
+        let mut retired_after_melt = false;
+
+        for _ in 0..900 {
+            engine.step_toys(0.05, &[s], &[0], |_, _, _| 0, &mut rng, &mut spray);
+            engine.fill_frame(&mut plows, &mut snowmen);
+            if let Some(m) = snowmen.first() {
+                if tier_progression.last().copied() != Some(m.visible_tiers) {
+                    tier_progression.push(m.visible_tiers);
+                }
+                if pose_progression.last().copied() != Some(m.pose) {
+                    pose_progression.push(m.pose);
+                }
+                if let Some(prev_s) = initial_sway {
+                    if (m.sway_phase - prev_s).abs() > f32::EPSILON {
+                        sway_changed = true;
+                    }
+                } else {
+                    initial_sway = Some(m.sway_phase);
+                }
+                max_melt = max_melt.max(m.melt);
+                min_head_radius = min_head_radius.min(m.tier_radii[2]);
+                if m.melt == 0.0 {
+                    assert_eq!(m.tier_radii, BASE_TIER_RADII);
+                }
+                assert!(m.x >= s.x0 as f32 && m.x <= s.x1 as f32);
+                assert_eq!(m.baseline_y, s.baseline_y as f32);
+            } else if pose_progression.contains(&SnowmanPose::Melting) {
+                retired_after_melt = true;
+                break;
+            }
+        }
+
+        assert_eq!(tier_progression, vec![1, 2, 3]);
+        assert_eq!(
+            pose_progression,
+            vec![
+                SnowmanPose::Rolling,
+                SnowmanPose::Stacking,
+                SnowmanPose::Idle,
+                SnowmanPose::Melting,
+            ]
+        );
+        assert!(sway_changed);
+        assert!(max_melt > 0.8);
+        assert!(min_head_radius < BASE_TIER_RADII[2]);
+        assert!(retired_after_melt);
+    }
+
+    #[test]
+    fn brisk_cursor_sweep_decrements_snowman_tiers_and_emits_spray() {
+        let mut engine = ToysEngine::new();
+        let mut rng = SplitMix64::new(999);
+        let s = span(30, 0, 400, 1000);
+        let mut spray = Vec::new();
+        let mut plows = Vec::new();
+        let mut snowmen = Vec::new();
+
+        // Advance until snowman reaches full 3-tier Idle state.
+        for _ in 0..80 {
+            engine.step_toys(0.05, &[s], &[0], |_, _, _| 0, &mut rng, &mut spray);
+        }
+        engine.fill_frame(&mut plows, &mut snowmen);
+        assert_eq!(snowmen.len(), 1);
+        let m = snowmen[0];
+        assert_eq!(m.visible_tiers, 3);
+        let mx = m.x.round() as i32;
+        let base_y = m.baseline_y as i32;
+
+        // Slow cursor movement does not knock down tiers.
+        let slow_hit = engine.apply_cursor_knock(
+            Some(CursorSample {
+                x: mx + 2,
+                y: base_y - 10,
+                active: true,
+            }),
+            Some(CursorSample {
+                x: mx - 2,
+                y: base_y - 10,
+                active: true,
+            }),
+            &mut rng,
+            &mut spray,
+        );
+        assert!(!slow_hit);
+        assert!(spray.is_empty());
+
+        // Brisk sweeps knock down 3 -> 2 -> 1 -> 0 and emit puff spray each time.
+        for expected_remaining in [2u8, 1u8] {
+            let before_spray = spray.len();
+            let hit = engine.apply_cursor_knock(
+                Some(CursorSample {
+                    x: mx + 24,
+                    y: base_y - 10,
+                    active: true,
+                }),
+                Some(CursorSample {
+                    x: mx - 24,
+                    y: base_y - 10,
+                    active: true,
+                }),
+                &mut rng,
+                &mut spray,
+            );
+            assert!(hit);
+            assert!(spray.len() > before_spray);
+            engine.fill_frame(&mut plows, &mut snowmen);
+            assert_eq!(snowmen.len(), 1);
+            assert_eq!(snowmen[0].visible_tiers, expected_remaining);
+        }
+
+        let before_final_spray = spray.len();
+        let final_hit = engine.apply_cursor_knock(
+            Some(CursorSample {
+                x: mx + 24,
+                y: base_y - 10,
+                active: true,
+            }),
+            Some(CursorSample {
+                x: mx - 24,
+                y: base_y - 10,
+                active: true,
+            }),
+            &mut rng,
+            &mut spray,
+        );
+        assert!(final_hit);
+        assert!(spray.len() > before_final_spray);
+        engine.fill_frame(&mut plows, &mut snowmen);
+        assert!(snowmen.is_empty(), "snowman must retire when tiers reach 0");
+    }
+
+    #[test]
+    fn surface_disappearance_and_disable_clear_both_toys_immediately() {
+        let mut engine = ToysEngine::new();
+        let mut rng = SplitMix64::new(555);
+        let s = span(40, 0, 500, 1000);
+        let mut spray = Vec::new();
+        let mut plows = Vec::new();
+        let mut snowmen = Vec::new();
+
+        engine.trigger_snowplow_for_test(s, Facing::Right);
+        engine.step_toys(0.05, &[s], &[0], |_, _, _| 0, &mut rng, &mut spray);
+        engine.fill_frame(&mut plows, &mut snowmen);
+        assert_eq!(plows.len(), 1);
+        assert_eq!(snowmen.len(), 1);
+
+        // Surface disappears -> both toys retire immediately.
+        engine.step_toys(0.05, &[], &[], |_, _, _| 0, &mut rng, &mut spray);
+        engine.fill_frame(&mut plows, &mut snowmen);
+        assert!(plows.is_empty());
+        assert!(snowmen.is_empty());
+
+        // Re-spawn both on a fresh engine, then disable -> clears immediately and stays inactive.
+        let mut engine = ToysEngine::new();
+        engine.trigger_snowplow_for_test(s, Facing::Left);
+        engine.step_toys(0.05, &[s], &[0], |_, _, _| 0, &mut rng, &mut spray);
+        engine.fill_frame(&mut plows, &mut snowmen);
+        assert_eq!(plows.len(), 1);
+        assert_eq!(snowmen.len(), 1);
+
+        engine.set_enabled(false);
+        assert!(!engine.is_enabled());
+        engine.fill_frame(&mut plows, &mut snowmen);
+        assert!(plows.is_empty());
+        assert!(snowmen.is_empty());
+        assert_eq!(engine.plow_clear_span(), None);
+
+        // Stepping while disabled spawns nothing and consumes zero RNG.
+        let rng_before = rng.state();
+        engine.step_toys(0.05, &[s], &[500], |_, _, _| 0, &mut rng, &mut spray);
+        assert_eq!(rng.state(), rng_before);
+        engine.fill_frame(&mut plows, &mut snowmen);
+        assert!(plows.is_empty());
+        assert!(snowmen.is_empty());
+    }
+
+    #[test]
+    fn span_shrink_regrounds_or_retires_and_respects_threshold_cooldown_and_seed() {
+        let mut engine = ToysEngine::new();
+        let mut rng = SplitMix64::new(2026);
+        let s = span(50, 0, 300, 1000);
+        let mut spray = Vec::new();
+        let mut plows = Vec::new();
+        let mut snowmen = Vec::new();
+
+        // Below threshold: snowplow does not activate, but snowman does.
+        engine.step_toys(
+            0.05,
+            &[s],
+            &[PLOW_DRIFT_MASS_THRESHOLD - 1],
+            |_, _, _| 0,
+            &mut rng,
+            &mut spray,
+        );
+        engine.fill_frame(&mut plows, &mut snowmen);
+        assert!(plows.is_empty());
+        assert_eq!(snowmen.len(), 1);
+        let first_snowman = snowmen[0];
+
+        // Identical seed produces identical deterministic snowman styling and placement.
+        let mut engine_b = ToysEngine::new();
+        let mut rng_b = SplitMix64::new(2026);
+        engine_b.step_toys(
+            0.05,
+            &[s],
+            &[PLOW_DRIFT_MASS_THRESHOLD - 1],
+            |_, _, _| 0,
+            &mut rng_b,
+            &mut spray,
+        );
+        let mut plows_b = Vec::new();
+        let mut snowmen_b = Vec::new();
+        engine_b.fill_frame(&mut plows_b, &mut snowmen_b);
+        assert_eq!(snowmen_b[0].scarf_color, first_snowman.scarf_color);
+        assert_eq!(snowmen_b[0].hat_style, first_snowman.hat_style);
+        assert_eq!(snowmen_b[0].x, first_snowman.x);
+        assert_eq!(snowmen_b[0].facing, first_snowman.facing);
+
+        // Above threshold: snowplow activates.
+        engine.step_toys(
+            0.05,
+            &[s],
+            &[PLOW_DRIFT_MASS_THRESHOLD],
+            |_, _, _| 0,
+            &mut rng,
+            &mut spray,
+        );
+        engine.fill_frame(&mut plows, &mut snowmen);
+        assert_eq!(plows.len(), 1);
+
+        // Partial shrink re-grounds snowman within new bounds and baseline_y.
+        let narrowed = span(50, 20, 120, 980);
+        engine.step_toys(0.05, &[narrowed], &[0], |_, _, _| 0, &mut rng, &mut spray);
+        engine.fill_frame(&mut plows, &mut snowmen);
+        assert_eq!(snowmen.len(), 1);
+        assert!(snowmen[0].x >= narrowed.x0 as f32 && snowmen[0].x <= narrowed.x1 as f32);
+        assert_eq!(snowmen[0].baseline_y, narrowed.baseline_y as f32);
+
+        // Non-finite dt does not mutate state or consume RNG.
+        let rng_before = rng.state();
+        engine.step_toys(
+            f32::NAN,
+            &[narrowed],
+            &[500],
+            |_, _, _| 0,
+            &mut rng,
+            &mut spray,
+        );
+        assert_eq!(rng.state(), rng_before);
+
+        // Shrinking below MIN_TOY_SPAN_WIDTH retires both toys immediately.
+        let tiny = span(50, 20, 20 + MIN_TOY_SPAN_WIDTH - 1, 980);
+        engine.step_toys(0.05, &[tiny], &[500], |_, _, _| 0, &mut rng, &mut spray);
+        engine.fill_frame(&mut plows, &mut snowmen);
+        assert!(plows.is_empty());
+        assert!(snowmen.is_empty());
+
+        // Cooldown prevents immediate snowplow re-dispatch right after retirement.
+        engine.step_toys(0.05, &[s], &[500], |_, _, _| 0, &mut rng, &mut spray);
+        engine.fill_frame(&mut plows, &mut snowmen);
+        assert!(plows.is_empty());
+    }
+}

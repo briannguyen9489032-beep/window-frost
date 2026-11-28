@@ -5,6 +5,7 @@ pub mod cursor;
 pub mod icicles;
 pub mod occlusion;
 pub mod rng;
+pub mod toys;
 pub mod wind;
 
 use std::collections::{HashMap, HashSet};
