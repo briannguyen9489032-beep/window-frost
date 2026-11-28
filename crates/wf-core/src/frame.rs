@@ -8,6 +8,7 @@ use crate::{Rect, WindowId};
 pub struct DirtyRegionState {
     pub last_screen: Option<Rect>,
     pub last_bounds: Option<Rect>,
+    pub last_frost_rects: [Rect; 4],
 }
 
 impl DirtyRegionState {
@@ -15,6 +16,7 @@ impl DirtyRegionState {
     pub fn invalidate(&mut self) {
         self.last_screen = None;
         self.last_bounds = None;
+        self.last_frost_rects = [Rect::default(); 4];
     }
 }
 
@@ -208,5 +210,29 @@ impl<'a> Frame<'a> {
         let len = usize::try_from(segment.contour_len).ok()?;
         let end = start.checked_add(len)?;
         self.drift_contour.get(start..end)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DirtyRegionState;
+    use crate::Rect;
+
+    #[test]
+    fn dirty_region_state_defaults_and_invalidates_frost_rects() {
+        let mut state = DirtyRegionState::default();
+        assert_eq!(state.last_screen, None);
+        assert_eq!(state.last_bounds, None);
+        assert_eq!(state.last_frost_rects, [Rect::default(); 4]);
+
+        let sample_rect = Rect::new(0, 0, 120, 120);
+        state.last_screen = Some(Rect::new(0, 0, 1920, 1080));
+        state.last_bounds = Some(Rect::new(10, 20, 30, 40));
+        state.last_frost_rects = [sample_rect; 4];
+
+        state.invalidate();
+        assert_eq!(state.last_screen, None);
+        assert_eq!(state.last_bounds, None);
+        assert_eq!(state.last_frost_rects, [Rect::default(); 4]);
     }
 }
