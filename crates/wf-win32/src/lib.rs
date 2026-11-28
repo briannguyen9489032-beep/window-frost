@@ -10,6 +10,7 @@ pub mod instance;
 pub mod monitors;
 pub mod overlay;
 pub mod power;
+pub mod settings;
 pub mod startup;
 pub mod tracker;
 pub mod tray;
@@ -24,26 +25,39 @@ pub use instance::SingleInstanceGuard;
 pub use monitors::enumerate_monitors;
 pub use overlay::OverlayPresenter;
 pub use power::{PowerState, PowerThrottle, effective_throttle, sample_power_state};
+pub use settings::SettingsWindow;
 pub use startup::{StartupEntry, format_startup_command};
 pub use tracker::DesktopTracker;
 pub use tray::{TrayCommand, TrayHost};
 
-/// Drains queued Win32 messages and sleeps until `deadline` or new input arrives.
+/// Drains queued Win32 messages (routing modeless dialog keyboard navigation to
+/// `dialog_hwnd` when provided) and sleeps until `deadline` or new input arrives.
 /// Returns `false` if `WM_QUIT` was received.
 #[cfg(windows)]
-pub fn pump_messages_until(deadline: Instant) -> bool {
-    use windows::Win32::Foundation::WAIT_OBJECT_0;
+pub fn pump_messages_until_with_dialog(deadline: Instant, dialog_hwnd: Option<isize>) -> bool {
+    use std::ffi::c_void;
+
+    use windows::Win32::Foundation::{HWND, WAIT_OBJECT_0};
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
-        PeekMessageW, QS_ALLINPUT, TranslateMessage, WM_QUIT,
+        DispatchMessageW, IsDialogMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
+        PM_REMOVE, PeekMessageW, QS_ALLINPUT, TranslateMessage, WM_QUIT,
     };
 
     loop {
         let mut msg = MSG::default();
+        // SAFETY: `msg` is a valid stack-allocated `MSG` struct passed to `PeekMessageW`.
         while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() } {
             if msg.message == WM_QUIT {
                 return false;
             }
+            if let Some(raw) = dialog_hwnd.filter(|&h| h != 0) {
+                let dlg = HWND(raw as *mut c_void);
+                // SAFETY: `dlg` is a non-null modeless dialog `HWND` provided by the caller and `msg` was populated by `PeekMessageW`.
+                if unsafe { IsDialogMessageW(dlg, &msg).as_bool() } {
+                    continue;
+                }
+            }
+            // SAFETY: `msg` is a valid dequeued message that was not consumed as a dialog message.
             unsafe {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -62,6 +76,7 @@ pub fn pump_messages_until(deadline: Instant) -> bool {
             return true;
         }
 
+        // SAFETY: Waits on the thread's message queue without handle array (`None`) until `wait_ms` elapses or input arrives.
         let wake =
             unsafe { MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
         if wake != WAIT_OBJECT_0 {
@@ -70,13 +85,27 @@ pub fn pump_messages_until(deadline: Instant) -> bool {
     }
 }
 
-#[cfg(not(windows))]
+/// Drains queued Win32 messages and sleeps until `deadline` or new input arrives.
+/// Returns `false` if `WM_QUIT` was received.
+#[cfg(windows)]
 pub fn pump_messages_until(deadline: Instant) -> bool {
+    pump_messages_until_with_dialog(deadline, None)
+}
+
+/// Sleeps until `deadline` on non-Windows hosts.
+#[cfg(not(windows))]
+pub fn pump_messages_until_with_dialog(deadline: Instant, _dialog_hwnd: Option<isize>) -> bool {
     let now = Instant::now();
     if deadline > now {
         std::thread::sleep(deadline - now);
     }
     true
+}
+
+/// Sleeps until `deadline` on non-Windows hosts.
+#[cfg(not(windows))]
+pub fn pump_messages_until(deadline: Instant) -> bool {
+    pump_messages_until_with_dialog(deadline, None)
 }
 
 #[cfg(test)]
