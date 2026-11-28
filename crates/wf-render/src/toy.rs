@@ -1,0 +1,1378 @@
+//! Procedural miniature winter companions: taskbar snowplow and 3-tier snowman.
+
+use wf_core::{BgraTarget, Facing, SnowmanState, SnowplowPose, SnowplowState};
+
+use crate::blend_premul_bgra;
+
+/// Clipped premultiplied-BGRA drawing surface over a validated [`BgraTarget`].
+struct Canvas<'a, 'b> {
+    target: &'a mut BgraTarget<'b>,
+    w: i32,
+    h: i32,
+    screen_left: f64,
+    screen_top: f64,
+}
+
+impl<'a, 'b> Canvas<'a, 'b> {
+    fn new(target: &'a mut BgraTarget<'b>) -> Option<Self> {
+        if target.screen.is_empty() {
+            return None;
+        }
+        let w = target.screen.width();
+        let h = target.screen.height();
+        let w_usize = usize::try_from(w).ok()?;
+        let h_usize = usize::try_from(h).ok()?;
+        let row_bytes = w_usize.checked_mul(4)?;
+        let required_bytes = h_usize.checked_mul(target.stride)?;
+        if target.stride < row_bytes || target.bytes.len() < required_bytes {
+            return None;
+        }
+        let screen_left = f64::from(target.screen.left);
+        let screen_top = f64::from(target.screen.top);
+        Some(Self {
+            target,
+            w,
+            h,
+            screen_left,
+            screen_top,
+        })
+    }
+
+    #[inline]
+    fn to_local(&self, sx: f64, sy: f64) -> (f64, f64) {
+        (sx - self.screen_left, sy - self.screen_top)
+    }
+
+    #[inline]
+    fn clip_box(&self, x0: f64, y0: f64, x1: f64, y1: f64) -> Option<(i32, i32, i32, i32)> {
+        if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+            return None;
+        }
+        let lx0 = x0.floor().clamp(0.0, f64::from(self.w)) as i32;
+        let ly0 = y0.floor().clamp(0.0, f64::from(self.h)) as i32;
+        let lx1 = x1.ceil().clamp(0.0, f64::from(self.w)) as i32;
+        let ly1 = y1.ceil().clamp(0.0, f64::from(self.h)) as i32;
+        if lx1 <= lx0 || ly1 <= ly0 {
+            None
+        } else {
+            Some((lx0, ly0, lx1, ly1))
+        }
+    }
+
+    #[inline]
+    fn blend(&mut self, lx: i32, ly: i32, b: u8, g: u8, r: u8, a: u8) {
+        if a == 0 || lx < 0 || ly < 0 || lx >= self.w || ly >= self.h {
+            return;
+        }
+        let offset = (ly as usize) * self.target.stride + (lx as usize) * 4;
+        blend_premul_bgra(&mut self.target.bytes[offset..offset + 4], b, g, r, a);
+    }
+
+    fn fill_circle_aa(&mut self, cx: f64, cy: f64, radius: f64, rgb: [u8; 3], alpha: u8) {
+        if radius <= 0.0 || alpha == 0 {
+            return;
+        }
+        let Some((x0, y0, x1, y1)) = self.clip_box(
+            cx - radius - 1.0,
+            cy - radius - 1.0,
+            cx + radius + 1.0,
+            cy + radius + 1.0,
+        ) else {
+            return;
+        };
+        let a_f = f64::from(alpha);
+        for ly in y0..y1 {
+            let dy = (f64::from(ly) + 0.5) - cy;
+            for lx in x0..x1 {
+                let dx = (f64::from(lx) + 0.5) - cx;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let cov = (radius - dist + 0.5).clamp(0.0, 1.0);
+                let src_a = (cov * a_f).clamp(0.0, 255.0).round() as u8;
+                self.blend(lx, ly, rgb[2], rgb[1], rgb[0], src_a);
+            }
+        }
+    }
+
+    fn fill_capsule_aa(
+        &mut self,
+        p0: [f64; 2],
+        p1: [f64; 2],
+        radius: f64,
+        rgb: [u8; 3],
+        alpha: u8,
+    ) {
+        if radius <= 0.0 || alpha == 0 {
+            return;
+        }
+        let [ax, ay] = p0;
+        let [bx, by] = p1;
+        let min_x = ax.min(bx) - radius - 1.0;
+        let min_y = ay.min(by) - radius - 1.0;
+        let max_x = ax.max(bx) + radius + 1.0;
+        let max_y = ay.max(by) + radius + 1.0;
+        let Some((x0, y0, x1, y1)) = self.clip_box(min_x, min_y, max_x, max_y) else {
+            return;
+        };
+
+        let abx = bx - ax;
+        let aby = by - ay;
+        let ab_len2 = abx * abx + aby * aby;
+        let a_f = f64::from(alpha);
+
+        for ly in y0..y1 {
+            let py = f64::from(ly) + 0.5;
+            for lx in x0..x1 {
+                let px = f64::from(lx) + 0.5;
+                let t = if ab_len2 <= 1e-9 {
+                    0.0
+                } else {
+                    (((px - ax) * abx + (py - ay) * aby) / ab_len2).clamp(0.0, 1.0)
+                };
+                let dx = px - (ax + abx * t);
+                let dy = py - (ay + aby * t);
+                let dist = (dx * dx + dy * dy).sqrt();
+                let cov = (radius - dist + 0.5).clamp(0.0, 1.0);
+                let src_a = (cov * a_f).clamp(0.0, 255.0).round() as u8;
+                self.blend(lx, ly, rgb[2], rgb[1], rgb[0], src_a);
+            }
+        }
+    }
+}
+
+#[inline]
+fn facing_sign(facing: Facing) -> f64 {
+    match facing {
+        Facing::Right => 1.0,
+        Facing::Left => -1.0,
+    }
+}
+
+#[inline]
+fn snowplow_bounds(
+    anchor_x: f64,
+    anchor_y: f64,
+    dir: f64,
+    cx0: f64,
+    cy0: f64,
+    cx1: f64,
+    cy1: f64,
+) -> (f64, f64, f64, f64) {
+    let sx_a = anchor_x + cx0 * dir;
+    let sx_b = anchor_x + cx1 * dir;
+    (
+        sx_a.min(sx_b),
+        anchor_y + cy0,
+        sx_a.max(sx_b),
+        anchor_y + cy1,
+    )
+}
+
+#[inline]
+fn rounded_box_sdf(px: f64, py: f64, cx0: f64, cy0: f64, cx1: f64, cy1: f64, r: f64) -> f64 {
+    let hx = (cx1 - cx0) * 0.5;
+    let hy = (cy1 - cy0) * 0.5;
+    let rr = r.min(hx).min(hy).max(0.0);
+    let dx = (px - (cx0 + hx)).abs() - (hx - rr);
+    let dy = (py - (cy0 + hy)).abs() - (hy - rr);
+    let ox = dx.max(0.0);
+    let oy = dy.max(0.0);
+    (ox * ox + oy * oy).sqrt() + dx.max(dy).min(0.0) - rr
+}
+
+/// Rasterizes the autonomous ~36x22 px miniature winter snowplow anchored at `(plow.x, plow.baseline_y)`.
+///
+/// Respects `plow.facing` horizontal orientation, animates rubber tread lugs via `plow.tread_phase`,
+/// pulses the amber roof beacon via `plow.beacon_phase`, and renders a soft warm headlight cone.
+pub fn draw_snowplow(plow: &SnowplowState, target: &mut BgraTarget<'_>) {
+    if !plow.x.is_finite()
+        || !plow.baseline_y.is_finite()
+        || !plow.tread_phase.is_finite()
+        || !plow.beacon_phase.is_finite()
+    {
+        return;
+    }
+    let Some(mut canvas) = Canvas::new(target) else {
+        return;
+    };
+
+    let (anchor_x, anchor_y) = canvas.to_local(f64::from(plow.x), f64::from(plow.baseline_y));
+    let dir = facing_sign(plow.facing);
+
+    // Quick coarse cull before layer passes.
+    let (bx0, by0, bx1, by1) = snowplow_bounds(anchor_x, anchor_y, dir, -18.0, -29.0, 36.0, 2.0);
+    if canvas.clip_box(bx0, by0, bx1, by1).is_none() {
+        return;
+    }
+
+    draw_plow_headlight_cone(&mut canvas, anchor_x, anchor_y, dir);
+    draw_plow_beacon(&mut canvas, anchor_x, anchor_y, dir, plow.beacon_phase);
+    draw_plow_body_and_cab(&mut canvas, anchor_x, anchor_y, dir);
+    draw_plow_treads(&mut canvas, anchor_x, anchor_y, dir, plow.tread_phase);
+    draw_plow_blade(&mut canvas, anchor_x, anchor_y, dir, plow.pose);
+}
+
+fn draw_plow_headlight_cone(canvas: &mut Canvas<'_, '_>, anchor_x: f64, anchor_y: f64, dir: f64) {
+    let (x0, y0, x1, y1) = snowplow_bounds(anchor_x, anchor_y, dir, 10.0, -16.0, 35.0, 0.5);
+    let Some((ix0, iy0, ix1, iy1)) = canvas.clip_box(x0, y0, x1, y1) else {
+        return;
+    };
+
+    let lamp_x = 10.4;
+    let lamp_y = -9.4;
+    let cone_len = 24.0;
+
+    for ly in iy0..iy1 {
+        let cy = (f64::from(ly) + 0.5) - anchor_y;
+        for lx in ix0..ix1 {
+            let cx = ((f64::from(lx) + 0.5) - anchor_x) * dir;
+            let dx = cx - lamp_x;
+            if dx < -0.5 || dx > cone_len {
+                continue;
+            }
+            let along = (dx / cone_len).clamp(0.0, 1.0);
+            let half_spread = 1.6 + 6.4 * along;
+            let center_y = lamp_y + 2.4 * along;
+            let dy = (cy - center_y).abs();
+            if dy >= half_spread {
+                continue;
+            }
+            let radial = (1.0 - dy / half_spread).powf(1.5);
+            let length_fade = (1.0 - along).powf(1.4);
+            let entry = (dx + 0.5).clamp(0.0, 1.0);
+            let src_a = (radial * length_fade * entry * 82.0)
+                .clamp(0.0, 255.0)
+                .round() as u8;
+            canvas.blend(lx, ly, 148, 228, 255, src_a);
+        }
+    }
+}
+
+fn draw_plow_beacon(
+    canvas: &mut Canvas<'_, '_>,
+    anchor_x: f64,
+    anchor_y: f64,
+    dir: f64,
+    beacon_phase: f32,
+) {
+    let pulse = 0.25 + 0.75 * (0.5 + 0.5 * f64::from(beacon_phase).sin());
+    let bx = -1.5;
+    let by = -20.0;
+
+    // Soft outer amber halo.
+    let halo_r = 6.5 + 2.0 * pulse;
+    let (x0, y0, x1, y1) = snowplow_bounds(
+        anchor_x,
+        anchor_y,
+        dir,
+        bx - halo_r,
+        by - halo_r,
+        bx + halo_r,
+        -17.5,
+    );
+    if let Some((ix0, iy0, ix1, iy1)) = canvas.clip_box(x0, y0, x1, y1) {
+        for ly in iy0..iy1 {
+            let cy = (f64::from(ly) + 0.5) - anchor_y;
+            for lx in ix0..ix1 {
+                let cx = ((f64::from(lx) + 0.5) - anchor_x) * dir;
+                let dist = ((cx - bx).powi(2) + (cy - by).powi(2)).sqrt();
+                if dist >= halo_r {
+                    continue;
+                }
+                let falloff = (1.0 - dist / halo_r).powf(2.1);
+                let src_a = (falloff * pulse * 96.0).clamp(0.0, 255.0).round() as u8;
+                canvas.blend(lx, ly, 48, 178, 255, src_a);
+            }
+        }
+    }
+
+    // Solid amber beacon dome sitting on the cab roof.
+    let (dx0, dy0, dx1, dy1) = snowplow_bounds(anchor_x, anchor_y, dir, -4.0, -23.0, 1.0, -18.0);
+    if let Some((ix0, iy0, ix1, iy1)) = canvas.clip_box(dx0, dy0, dx1, dy1) {
+        for ly in iy0..iy1 {
+            let cy = (f64::from(ly) + 0.5) - anchor_y;
+            if cy > -18.3 {
+                continue;
+            }
+            for lx in ix0..ix1 {
+                let cx = ((f64::from(lx) + 0.5) - anchor_x) * dir;
+                let dist = ((cx - bx).powi(2) + (cy - (-19.6)).powi(2)).sqrt();
+                let cov = (2.1 - dist + 0.5).clamp(0.0, 1.0);
+                if cov <= 0.0 {
+                    continue;
+                }
+                let core = (1.0 - dist / 2.1).clamp(0.0, 1.0) * pulse;
+                let r = 255u8;
+                let g = (165.0 + 78.0 * core).clamp(0.0, 255.0).round() as u8;
+                let b = (36.0 + 130.0 * core).clamp(0.0, 255.0).round() as u8;
+                let src_a = (cov * 250.0).clamp(0.0, 255.0).round() as u8;
+                canvas.blend(lx, ly, b, g, r, src_a);
+            }
+        }
+    }
+}
+
+fn draw_plow_body_and_cab(canvas: &mut Canvas<'_, '_>, anchor_x: f64, anchor_y: f64, dir: f64) {
+    let (x0, y0, x1, y1) = snowplow_bounds(anchor_x, anchor_y, dir, -16.5, -19.5, 12.5, -3.5);
+    let Some((ix0, iy0, ix1, iy1)) = canvas.clip_box(x0, y0, x1, y1) else {
+        return;
+    };
+
+    for ly in iy0..iy1 {
+        let cy = (f64::from(ly) + 0.5) - anchor_y;
+        for lx in ix0..ix1 {
+            let cx = ((f64::from(lx) + 0.5) - anchor_x) * dir;
+
+            // Rear exhaust pipe behind cab.
+            let pipe_sdf = rounded_box_sdf(cx, cy, -15.2, -15.2, -13.1, -8.0, 0.7);
+            if pipe_sdf < 0.5 {
+                let cov = (0.5 - pipe_sdf).clamp(0.0, 1.0);
+                let is_cap = cy < -14.0;
+                let (r, g, b) = if is_cap {
+                    (130, 138, 152)
+                } else {
+                    (68, 72, 82)
+                };
+                canvas.blend(lx, ly, b, g, r, (cov * 255.0).round() as u8);
+            }
+
+            // Main lower engine hood & chassis.
+            let hood_sdf = rounded_box_sdf(cx, cy, -14.0, -11.4, 10.6, -4.4, 1.5);
+            // Upper cab with slightly sloped windshield front.
+            let cab_top_t = ((cy - (-18.5)) / 7.5).clamp(0.0, 1.0);
+            let cab_right = 2.0 + 2.6 * cab_top_t;
+            let cab_sdf = rounded_box_sdf(cx, cy, -11.6, -18.5, cab_right, -10.4, 1.4);
+
+            let body_sdf = hood_sdf.min(cab_sdf);
+            if body_sdf < 0.5 {
+                let cov = (0.5 - body_sdf).clamp(0.0, 1.0);
+                let v_t = ((cy - (-18.5)) / 14.1).clamp(0.0, 1.0);
+
+                // Warm red/winter-orange gradient with roof trim & lower dark trim stripe.
+                let (r, g, b) = if cy < -17.3 {
+                    (250, 236, 218) // cozy frosted-cream cab roof trim
+                } else if cy > -6.0 {
+                    (92, 42, 38) // dark maroon lower bumper skirt
+                } else {
+                    let r = (244.0 - 42.0 * v_t).round() as u8;
+                    let g = (104.0 - 46.0 * v_t).round() as u8;
+                    let b = (48.0 - 14.0 * v_t).round() as u8;
+                    (r, g, b)
+                };
+                canvas.blend(lx, ly, b, g, r, (cov * 255.0).round() as u8);
+            }
+
+            // Warm yellow cab window with thin dark frame & diagonal glass highlight.
+            let win_right = 0.8 + 1.8 * ((cy - (-16.8)) / 4.8).clamp(0.0, 1.0);
+            let win_sdf = rounded_box_sdf(cx, cy, -8.8, -16.8, win_right, -12.0, 0.8);
+            if win_sdf < 0.6 {
+                let win_cov = (0.6 - win_sdf).clamp(0.0, 1.0);
+                if win_sdf > -0.65 {
+                    canvas.blend(lx, ly, 36, 44, 82, (win_cov * 255.0).round() as u8);
+                } else {
+                    let wy = ((cy - (-16.8)) / 4.8).clamp(0.0, 1.0);
+                    let streak =
+                        (1.0 - ((cx - (-3.5) + (cy - (-14.5)) * 1.1).abs() / 1.4)).clamp(0.0, 1.0);
+                    let r = 255u8;
+                    let g = (232.0 - 38.0 * wy + 18.0 * streak)
+                        .clamp(0.0, 255.0)
+                        .round() as u8;
+                    let b = (135.0 - 45.0 * wy + 75.0 * streak)
+                        .clamp(0.0, 255.0)
+                        .round() as u8;
+                    canvas.blend(lx, ly, b, g, r, (win_cov * 255.0).round() as u8);
+                }
+            }
+
+            // Front headlight lens dot.
+            let lamp_d = ((cx - 10.3).powi(2) + (cy - (-9.4)).powi(2)).sqrt();
+            if lamp_d < 1.9 {
+                let cov = (1.4 - lamp_d + 0.5).clamp(0.0, 1.0);
+                canvas.blend(lx, ly, 200, 248, 255, (cov * 245.0).round() as u8);
+            }
+        }
+    }
+}
+
+fn draw_plow_treads(
+    canvas: &mut Canvas<'_, '_>,
+    anchor_x: f64,
+    anchor_y: f64,
+    dir: f64,
+    tread_phase: f32,
+) {
+    let (x0, y0, x1, y1) = snowplow_bounds(anchor_x, anchor_y, dir, -14.0, -6.5, 9.0, 1.0);
+    let Some((ix0, iy0, ix1, iy1)) = canvas.clip_box(x0, y0, x1, y1) else {
+        return;
+    };
+
+    let left_ax = -10.2;
+    let right_ax = 4.8;
+    let mid_y = -2.75;
+    let track_r = 2.75;
+    let phase_px = f64::from(tread_phase) * 2.2;
+    let wheels = [-10.2_f64, -2.7, 4.8];
+
+    for ly in iy0..iy1 {
+        let cy = (f64::from(ly) + 0.5) - anchor_y;
+        for lx in ix0..ix1 {
+            let cx = ((f64::from(lx) + 0.5) - anchor_x) * dir;
+            let clamped_x = cx.clamp(left_ax, right_ax);
+            let dist = ((cx - clamped_x).powi(2) + (cy - mid_y).powi(2)).sqrt();
+            let cov = (track_r - dist + 0.5).clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                continue;
+            }
+
+            // Animated rubber tread lugs around the track perimeter.
+            let mut r = 36u8;
+            let mut g = 40u8;
+            let mut b = 48u8;
+
+            if dist > track_r - 1.25 {
+                // Perimeter coordinate increases clockwise so `tread_phase` slides lugs visibly.
+                let perim_pos = if cy >= mid_y {
+                    (cx - left_ax) - phase_px
+                } else {
+                    (right_ax - cx) - phase_px + 20.0
+                };
+                let lug_wave = (perim_pos * std::f64::consts::PI / 2.2).sin();
+                if lug_wave > 0.15 {
+                    r = 68;
+                    g = 74;
+                    b = 88;
+                } else {
+                    r = 22;
+                    g = 25;
+                    b = 31;
+                }
+            } else {
+                // Inner steel bogie wheels.
+                for &wx in &wheels {
+                    let wd = ((cx - wx).powi(2) + (cy - mid_y).powi(2)).sqrt();
+                    if wd < 1.75 {
+                        if wd < 0.7 {
+                            r = 185;
+                            g = 196;
+                            b = 212;
+                        } else {
+                            r = 114;
+                            g = 124;
+                            b = 140;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            canvas.blend(lx, ly, b, g, r, (cov * 255.0).round() as u8);
+        }
+    }
+}
+
+fn draw_plow_blade(
+    canvas: &mut Canvas<'_, '_>,
+    anchor_x: f64,
+    anchor_y: f64,
+    dir: f64,
+    pose: SnowplowPose,
+) {
+    // Push-arm linkage connecting chassis to blade back.
+    let arm_p0 = [anchor_x + 4.8 * dir, anchor_y - 4.8];
+    let arm_p1 = [anchor_x + 12.2 * dir, anchor_y - 5.6];
+    canvas.fill_capsule_aa(arm_p0, arm_p1, 1.1, [66, 74, 88], 255);
+
+    let (x0, y0, x1, y1) = snowplow_bounds(anchor_x, anchor_y, dir, 9.5, -13.5, 20.5, 0.5);
+    let Some((ix0, iy0, ix1, iy1)) = canvas.clip_box(x0, y0, x1, y1) else {
+        return;
+    };
+
+    let top_y = -12.4;
+    let bot_y = -0.3;
+    let height = bot_y - top_y;
+
+    for ly in iy0..iy1 {
+        let cy = (f64::from(ly) + 0.5) - anchor_y;
+        let top_cov = (cy - top_y + 0.5).clamp(0.0, 1.0);
+        let bot_cov = (bot_y - cy + 0.5).clamp(0.0, 1.0);
+        let v_cov = top_cov * bot_cov;
+        if v_cov <= 0.0 {
+            continue;
+        }
+
+        let t = ((cy - top_y) / height).clamp(0.0, 1.0);
+        // C-shaped curved blade: curls slightly forward at top and bottom scoop lip.
+        let front_x = 15.8 - 2.3 * (std::f64::consts::PI * t).sin() + 1.8 * t;
+        let back_x = front_x - (2.6 + 0.6 * (1.0 - t));
+
+        for lx in ix0..ix1 {
+            let cx = ((f64::from(lx) + 0.5) - anchor_x) * dir;
+            let left_cov = (cx - back_x + 0.5).clamp(0.0, 1.0);
+            let right_cov = (front_x - cx + 0.5).clamp(0.0, 1.0);
+            let cov = left_cov * right_cov * v_cov;
+            if cov <= 0.0 {
+                continue;
+            }
+
+            let dist_from_edge = (front_x - cx).max(0.0);
+            let is_scoop_lip = dist_from_edge < 1.25 || t > 0.87;
+            let is_plowing_snow = pose == SnowplowPose::Plowing && t > 0.52 && dist_from_edge < 1.9;
+
+            let (r, g, b) = if is_plowing_snow || is_scoop_lip {
+                (244, 250, 255) // bright snow-scoop edge
+            } else {
+                let sheen = (-((t - 0.32) / 0.28).powi(2)).exp();
+                let r = (118.0 + 72.0 * sheen).round() as u8;
+                let g = (132.0 + 74.0 * sheen).round() as u8;
+                let b = (152.0 + 74.0 * sheen).round() as u8;
+                (r, g, b)
+            };
+            canvas.blend(lx, ly, b, g, r, (cov * 255.0).round() as u8);
+        }
+    }
+}
+
+#[inline]
+fn scarf_palette(scarf_color: u8) -> ([u8; 3], [u8; 3]) {
+    match scarf_color % 5 {
+        0 => ([218, 56, 62], [246, 198, 108]), // cranberry red + warm gold stripe
+        1 => ([46, 138, 86], [232, 242, 234]), // evergreen pine + frost stripe
+        2 => ([52, 110, 198], [186, 224, 255]), // winter cobalt + ice-blue stripe
+        3 => ([154, 66, 152], [240, 186, 232]), // mulberry plum + lilac stripe
+        _ => ([232, 120, 42], [255, 224, 158]), // tangerine wool + cream stripe
+    }
+}
+
+/// Rasterizes the 3-tier miniature snowman anchored at `(snowman.x, snowman.baseline_y)`.
+///
+/// Renders `0..=3` visible tiers from `snowman.tier_radii`, applies vertical squash and fade from
+/// `snowman.melt`, gentle sway from `snowman.sway_phase`, 3D spherical snow shading, winter scarf,
+/// hat (`hat_style`), coal eyes & buttons, orange carrot nose, and forked twig arms.
+pub fn draw_snowman(snowman: &SnowmanState, target: &mut BgraTarget<'_>) {
+    if !snowman.x.is_finite()
+        || !snowman.baseline_y.is_finite()
+        || !snowman.melt.is_finite()
+        || !snowman.sway_phase.is_finite()
+        || snowman.tier_radii.iter().any(|r| !r.is_finite())
+    {
+        return;
+    }
+
+    let tiers = snowman.visible_tiers.min(3);
+    if tiers == 0 {
+        return;
+    }
+
+    let melt = f64::from(snowman.melt).clamp(0.0, 1.0);
+    let alpha_scale = (1.0 - melt).powf(0.42);
+    if alpha_scale <= 0.005 {
+        return;
+    }
+
+    let Some(mut canvas) = Canvas::new(target) else {
+        return;
+    };
+
+    let (anchor_x, anchor_y) = canvas.to_local(f64::from(snowman.x), f64::from(snowman.baseline_y));
+    let dir = facing_sign(snowman.facing);
+    let sway = f64::from(snowman.sway_phase).sin();
+
+    let squash_y = 1.0 - 0.50 * melt;
+    let spread_x = 1.0 + 0.12 * melt;
+
+    let r0 = f64::from(snowman.tier_radii[0]);
+    let r1 = f64::from(snowman.tier_radii[1]);
+    let r2 = f64::from(snowman.tier_radii[2]);
+    if r0 <= 0.0 {
+        return;
+    }
+
+    let rx0 = r0 * spread_x;
+    let ry0 = r0 * squash_y;
+    let cx0 = anchor_x;
+    let cy0 = anchor_y - ry0;
+
+    // Tier 0: Base snowball.
+    draw_shaded_snowball(&mut canvas, cx0, cy0, rx0, ry0, alpha_scale);
+
+    if tiers < 2 || r1 <= 0.0 {
+        return;
+    }
+
+    let rx1 = r1 * spread_x;
+    let ry1 = r1 * squash_y;
+    let cx1 = anchor_x + sway * (r1 * 0.09).min(1.5);
+    let cy1 = cy0 - ry0 * 0.78 - ry1 * 0.78;
+
+    // Twig arms behind/flanking torso, then torso snowball and coal buttons.
+    draw_twig_arms(&mut canvas, cx1, cy1, rx1, ry1, alpha_scale);
+    draw_shaded_snowball(&mut canvas, cx1, cy1, rx1, ry1, alpha_scale);
+    draw_coal_buttons(&mut canvas, cx1, cy1, rx1, ry1, dir, alpha_scale);
+
+    if tiers < 3 || r2 <= 0.0 {
+        return;
+    }
+
+    let rx2 = r2 * spread_x;
+    let ry2 = r2 * squash_y;
+    let cx2 = anchor_x + sway * (r2 * 0.18).min(2.6);
+    let cy2 = cy1 - ry1 * 0.78 - ry2 * 0.78;
+
+    let neck_y = cy1 - ry1 * 0.76;
+    let head = HeadGeom {
+        cx: cx2,
+        cy: cy2,
+        rx: rx2,
+        ry: ry2,
+        dir,
+        alpha_scale,
+    };
+    draw_snowman_scarf(&mut canvas, &head, neck_y, snowman.scarf_color);
+    draw_shaded_snowball(&mut canvas, cx2, cy2, rx2, ry2, alpha_scale);
+    draw_snowman_face(&mut canvas, &head);
+    draw_snowman_hat(&mut canvas, &head, snowman.hat_style, snowman.scarf_color);
+}
+
+struct HeadGeom {
+    cx: f64,
+    cy: f64,
+    rx: f64,
+    ry: f64,
+    dir: f64,
+    alpha_scale: f64,
+}
+
+fn draw_shaded_snowball(
+    canvas: &mut Canvas<'_, '_>,
+    cx: f64,
+    cy: f64,
+    rx: f64,
+    ry: f64,
+    alpha_scale: f64,
+) {
+    let Some((x0, y0, x1, y1)) =
+        canvas.clip_box(cx - rx - 1.5, cy - ry - 1.5, cx + rx + 1.5, cy + ry + 1.5)
+    else {
+        return;
+    };
+
+    // Normalized top-left key light direction.
+    let lx_dir = -0.52;
+    let ly_dir = -0.62;
+    let lz_dir = 0.587;
+    let min_r = rx.min(ry).max(0.5);
+
+    for ly in y0..y1 {
+        let dy = (f64::from(ly) + 0.5) - cy;
+        for lx in x0..x1 {
+            let dx = (f64::from(lx) + 0.5) - cx;
+            let nx = dx / rx;
+            let ny = dy / ry;
+            let r2 = nx * nx + ny * ny;
+            let radial = r2.sqrt();
+            let cov = ((1.0 - radial) * min_r + 0.5).clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                continue;
+            }
+
+            let nz = (1.0 - r2).max(0.0).sqrt();
+            let ndotl = (nx * lx_dir + ny * ly_dir + nz * lz_dir).clamp(0.0, 1.0);
+            let shade = (0.28 + 0.72 * ndotl).clamp(0.0, 1.0);
+            // Subtle cool rim crispness so white snowballs remain distinct against bright wallpapers.
+            let rim = if nz < 0.28 { (0.28 - nz) / 0.28 } else { 0.0 };
+
+            let r = (176.0 + 79.0 * shade - 24.0 * rim)
+                .clamp(0.0, 255.0)
+                .round() as u8;
+            let g = (200.0 + 55.0 * shade - 18.0 * rim)
+                .clamp(0.0, 255.0)
+                .round() as u8;
+            let b = (228.0 + 27.0 * shade - 8.0 * rim).clamp(0.0, 255.0).round() as u8;
+            let src_a = (cov * alpha_scale * 255.0).clamp(0.0, 255.0).round() as u8;
+            canvas.blend(lx, ly, b, g, r, src_a);
+        }
+    }
+}
+
+fn draw_twig_arms(
+    canvas: &mut Canvas<'_, '_>,
+    cx1: f64,
+    cy1: f64,
+    rx1: f64,
+    ry1: f64,
+    alpha_scale: f64,
+) {
+    let arm_a = (255.0 * alpha_scale).clamp(0.0, 255.0).round() as u8;
+    let arm_r = (0.11 * rx1).clamp(0.55, 1.4);
+    let twig_r = (arm_r * 0.72).max(0.45);
+    let bark = [112, 74, 44];
+
+    for side in [-1.0_f64, 1.0_f64] {
+        let sx = cx1 + side * rx1 * 0.85;
+        let sy = cy1 - ry1 * 0.12;
+        let ex = cx1 + side * rx1 * 1.95;
+        let ey = cy1 - ry1 * 0.82;
+        canvas.fill_capsule_aa([sx, sy], [ex, ey], arm_r, bark, arm_a);
+
+        // Forked upper and outer twig fingers.
+        let fx1 = ex + side * rx1 * 0.34;
+        let fy1 = ey - ry1 * 0.32;
+        let fx2 = ex + side * rx1 * 0.42;
+        let fy2 = ey + ry1 * 0.10;
+        canvas.fill_capsule_aa([ex, ey], [fx1, fy1], twig_r, bark, arm_a);
+        canvas.fill_capsule_aa([ex, ey], [fx2, fy2], twig_r, bark, arm_a);
+    }
+}
+
+fn draw_coal_buttons(
+    canvas: &mut Canvas<'_, '_>,
+    cx1: f64,
+    cy1: f64,
+    rx1: f64,
+    ry1: f64,
+    dir: f64,
+    alpha_scale: f64,
+) {
+    let coal_a = (255.0 * alpha_scale).clamp(0.0, 255.0).round() as u8;
+    let btn_r = (0.14 * rx1).clamp(0.75, 1.8);
+    let bx = cx1 + dir * rx1 * 0.16;
+    for offset in [-0.30_f64, 0.22_f64] {
+        canvas.fill_circle_aa(bx, cy1 + ry1 * offset, btn_r, [36, 40, 48], coal_a);
+    }
+}
+
+fn draw_snowman_scarf(canvas: &mut Canvas<'_, '_>, head: &HeadGeom, neck_y: f64, scarf_color: u8) {
+    let (main_rgb, stripe_rgb) = scarf_palette(scarf_color);
+    let a = (255.0 * head.alpha_scale).clamp(0.0, 255.0).round() as u8;
+    let band_r = (head.ry * 0.26).clamp(0.9, 2.4);
+
+    // Trailing scarf tail draping down the side opposite `facing`.
+    let tail_ax = head.cx - head.dir * head.rx * 0.68;
+    let tail_ay = neck_y + band_r * 0.4;
+    let tail_bx = head.cx - head.dir * head.rx * 1.15;
+    let tail_by = neck_y + head.ry * 1.35;
+    canvas.fill_capsule_aa(
+        [tail_ax, tail_ay],
+        [tail_bx, tail_by],
+        band_r * 0.85,
+        main_rgb,
+        a,
+    );
+    // Decorative contrast stripe near the tail tip.
+    let sx = tail_ax + (tail_bx - tail_ax) * 0.72;
+    let sy = tail_ay + (tail_by - tail_ay) * 0.72;
+    canvas.fill_circle_aa(sx, sy, band_r * 0.82, stripe_rgb, a);
+
+    // Snug neck band wrapped across the collar.
+    let band_hw = head.rx * 0.96;
+    canvas.fill_capsule_aa(
+        [head.cx - band_hw, neck_y],
+        [head.cx + band_hw, neck_y],
+        band_r,
+        main_rgb,
+        a,
+    );
+    canvas.fill_circle_aa(
+        head.cx - head.dir * head.rx * 0.55,
+        neck_y,
+        band_r * 0.75,
+        stripe_rgb,
+        a,
+    );
+}
+
+fn draw_snowman_face(canvas: &mut Canvas<'_, '_>, head: &HeadGeom) {
+    let coal_a = (255.0 * head.alpha_scale).clamp(0.0, 255.0).round() as u8;
+    let eye_r = (0.15 * head.rx).clamp(0.7, 1.6);
+    let eye_y = head.cy - head.ry * 0.24;
+    let eye_front_x = head.cx + head.dir * head.rx * 0.44;
+    let eye_back_x = head.cx - head.dir * head.rx * 0.08;
+    canvas.fill_circle_aa(eye_front_x, eye_y, eye_r, [32, 36, 44], coal_a);
+    canvas.fill_circle_aa(eye_back_x, eye_y, eye_r, [32, 36, 44], coal_a);
+
+    // Tapered orange carrot nose pointing in `facing` direction.
+    let nose_y = head.cy + head.ry * 0.04;
+    let nose_base_x = head.cx + head.dir * head.rx * 0.24;
+    let nose_len = (head.rx * 0.92).max(2.2);
+    let nose_half_h = (head.ry * 0.21).clamp(0.7, 1.8);
+    let nose_tip_x = nose_base_x + head.dir * nose_len;
+
+    let min_x = nose_base_x.min(nose_tip_x) - 1.0;
+    let max_x = nose_base_x.max(nose_tip_x) + 1.0;
+    let Some((x0, y0, x1, y1)) = canvas.clip_box(
+        min_x,
+        nose_y - nose_half_h - 1.0,
+        max_x,
+        nose_y + nose_half_h + 1.0,
+    ) else {
+        return;
+    };
+
+    for ly in y0..y1 {
+        let py = f64::from(ly) + 0.5;
+        for lx in x0..x1 {
+            let px = f64::from(lx) + 0.5;
+            let along = ((px - nose_base_x) * head.dir) / nose_len;
+            let end_cov = ((px - nose_base_x) * head.dir + 0.5).clamp(0.0, 1.0)
+                * ((nose_tip_x - px) * head.dir + 0.5).clamp(0.0, 1.0);
+            if end_cov <= 0.0 {
+                continue;
+            }
+            let t = along.clamp(0.0, 1.0);
+            let local_hh = nose_half_h * (1.0 - 0.85 * t);
+            let dy = (py - nose_y).abs();
+            let perp_cov = (local_hh - dy + 0.5).clamp(0.0, 1.0);
+            let src_a = (end_cov * perp_cov * head.alpha_scale * 255.0)
+                .clamp(0.0, 255.0)
+                .round() as u8;
+            let r = (246.0 - 20.0 * t).round() as u8;
+            let g = (134.0 - 34.0 * t).round() as u8;
+            let b = (34.0 - 12.0 * t).round() as u8;
+            canvas.blend(lx, ly, b, g, r, src_a);
+        }
+    }
+}
+
+fn draw_snowman_hat(canvas: &mut Canvas<'_, '_>, head: &HeadGeom, hat_style: u8, scarf_color: u8) {
+    let hat_base_y = head.cy - head.ry * 0.74;
+    let a = (255.0 * head.alpha_scale).clamp(0.0, 255.0).round() as u8;
+    let (accent_rgb, _) = scarf_palette(scarf_color);
+
+    if hat_style.is_multiple_of(2) {
+        // Classic charcoal top hat with colored ribbon band.
+        let brim_hw = head.rx * 1.15;
+        let brim_r = (head.ry * 0.16).clamp(0.65, 1.4);
+        canvas.fill_capsule_aa(
+            [head.cx - brim_hw, hat_base_y],
+            [head.cx + brim_hw, hat_base_y],
+            brim_r,
+            [36, 40, 48],
+            a,
+        );
+
+        let crown_hw = head.rx * 0.76;
+        let crown_top = hat_base_y - head.ry * 1.05;
+        let Some((x0, y0, x1, y1)) = canvas.clip_box(
+            head.cx - crown_hw - 1.0,
+            crown_top - 1.0,
+            head.cx + crown_hw + 1.0,
+            hat_base_y + 0.5,
+        ) else {
+            return;
+        };
+
+        let band_top = hat_base_y - head.ry * 0.34;
+        for ly in y0..y1 {
+            let py = f64::from(ly) + 0.5;
+            for lx in x0..x1 {
+                let px = f64::from(lx) + 0.5;
+                let sdf = rounded_box_sdf(
+                    px,
+                    py,
+                    head.cx - crown_hw,
+                    crown_top,
+                    head.cx + crown_hw,
+                    hat_base_y,
+                    0.8,
+                );
+                if sdf >= 0.5 {
+                    continue;
+                }
+                let cov = (0.5 - sdf).clamp(0.0, 1.0);
+                let src_a = (cov * head.alpha_scale * 255.0).clamp(0.0, 255.0).round() as u8;
+                let rgb = if py >= band_top {
+                    accent_rgb
+                } else {
+                    [42, 46, 56]
+                };
+                canvas.blend(lx, ly, rgb[2], rgb[1], rgb[0], src_a);
+            }
+        }
+    } else {
+        // Cozy knitted winter beanie with ribbed cuff and fluffy pom-pom.
+        let dome_rx = head.rx * 0.94;
+        let dome_ry = head.ry * 0.85;
+        let Some((x0, y0, x1, y1)) = canvas.clip_box(
+            head.cx - dome_rx - 1.0,
+            hat_base_y - dome_ry - 1.0,
+            head.cx + dome_rx + 1.0,
+            hat_base_y + 1.0,
+        ) else {
+            return;
+        };
+
+        for ly in y0..y1 {
+            let py = f64::from(ly) + 0.5;
+            if py > hat_base_y {
+                continue;
+            }
+            for lx in x0..x1 {
+                let px = f64::from(lx) + 0.5;
+                let nx = (px - head.cx) / dome_rx;
+                let ny = (py - hat_base_y) / dome_ry;
+                let dist = (nx * nx + ny * ny).sqrt();
+                let cov = ((1.0 - dist) * dome_rx.min(dome_ry) + 0.5).clamp(0.0, 1.0);
+                if cov <= 0.0 {
+                    continue;
+                }
+                let src_a = (cov * head.alpha_scale * 255.0).clamp(0.0, 255.0).round() as u8;
+                canvas.blend(lx, ly, accent_rgb[2], accent_rgb[1], accent_rgb[0], src_a);
+            }
+        }
+
+        // Ribbed cream knit cuff & fluffy pom-pom.
+        let cuff_hw = head.rx * 0.96;
+        let cuff_r = (head.ry * 0.22).clamp(0.7, 1.8);
+        canvas.fill_capsule_aa(
+            [head.cx - cuff_hw, hat_base_y - cuff_r * 0.3],
+            [head.cx + cuff_hw, hat_base_y - cuff_r * 0.3],
+            cuff_r,
+            [244, 246, 250],
+            a,
+        );
+        let pom_r = (head.rx * 0.34).clamp(1.2, 3.0);
+        canvas.fill_circle_aa(
+            head.cx,
+            hat_base_y - dome_ry - pom_r * 0.35,
+            pom_r,
+            [248, 250, 255],
+            a,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{draw_snowman, draw_snowplow};
+    use wf_core::{
+        BgraTarget, Facing, Rect, SnowmanPose, SnowmanState, SnowplowPose, SnowplowState,
+    };
+
+    fn assert_premul_invariant(bytes: &[u8]) {
+        for px in bytes.as_chunks::<4>().0 {
+            let [b, g, r, a] = [px[0], px[1], px[2], px[3]];
+            assert!(
+                b <= a && g <= a && r <= a,
+                "premultiplied invariant violated: BGRA=({b}, {g}, {r}, {a})"
+            );
+        }
+    }
+
+    fn visible_y_bounds(
+        bytes: &[u8],
+        stride: usize,
+        width: usize,
+        height: usize,
+    ) -> Option<(usize, usize)> {
+        let mut min_y = None;
+        let mut max_y = None;
+        for y in 0..height {
+            let row = &bytes[y * stride..y * stride + width * 4];
+            if row.as_chunks::<4>().0.iter().any(|px| px[3] > 0) {
+                if min_y.is_none() {
+                    min_y = Some(y);
+                }
+                max_y = Some(y);
+            }
+        }
+        min_y.zip(max_y)
+    }
+
+    fn count_nonzero_alpha(bytes: &[u8]) -> usize {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] > 0)
+            .count()
+    }
+
+    #[test]
+    fn snowplow_facing_left_vs_right_mirrors_horizontally_and_preserves_premul() {
+        let screen = Rect::new(0, 0, 96, 48);
+        let stride = 96 * 4;
+        let mut right_buf = vec![0u8; 48 * stride];
+        let mut left_buf = vec![0u8; 48 * stride];
+
+        let right_plow = SnowplowState {
+            x: 48.0,
+            baseline_y: 40.0,
+            facing: Facing::Right,
+            pose: SnowplowPose::Plowing,
+            tread_phase: 0.4,
+            beacon_phase: 1.1,
+        };
+        let left_plow = SnowplowState {
+            facing: Facing::Left,
+            ..right_plow
+        };
+
+        draw_snowplow(
+            &right_plow,
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut right_buf,
+            },
+        );
+        draw_snowplow(
+            &left_plow,
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut left_buf,
+            },
+        );
+
+        assert_premul_invariant(&right_buf);
+        assert_premul_invariant(&left_buf);
+        assert_ne!(right_buf, left_buf);
+
+        // Anchor x = 48.0: pixel x in Right should mirror to pixel (95 - x) in Left.
+        for y in 0..48 {
+            for x in 0..96 {
+                let r_off = y * stride + x * 4;
+                let l_off = y * stride + (95 - x) * 4;
+                assert_eq!(
+                    &right_buf[r_off..r_off + 4],
+                    &left_buf[l_off..l_off + 4],
+                    "expected exact horizontal mirror at (x={x}, y={y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn snowplow_tread_and_beacon_phases_animate_visibly() {
+        let screen = Rect::new(0, 0, 80, 40);
+        let stride = 80 * 4;
+        let mut buf_a = vec![0u8; 40 * stride];
+        let mut buf_b = vec![0u8; 40 * stride];
+
+        let state_a = SnowplowState {
+            x: 36.0,
+            baseline_y: 34.0,
+            facing: Facing::Right,
+            pose: SnowplowPose::Entering,
+            tread_phase: 0.0,
+            beacon_phase: -std::f32::consts::FRAC_PI_2,
+        };
+        let state_b = SnowplowState {
+            tread_phase: 1.0,
+            beacon_phase: std::f32::consts::FRAC_PI_2,
+            ..state_a
+        };
+
+        draw_snowplow(
+            &state_a,
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut buf_a,
+            },
+        );
+        draw_snowplow(
+            &state_b,
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut buf_b,
+            },
+        );
+
+        assert_premul_invariant(&buf_a);
+        assert_premul_invariant(&buf_b);
+        assert_ne!(buf_a, buf_b);
+    }
+
+    #[test]
+    fn snowman_visible_tiers_0_1_2_3_and_premul_invariant() {
+        let screen = Rect::new(0, 0, 64, 64);
+        let stride = 64 * 4;
+
+        let render_tiers = |visible_tiers: u8, hat_style: u8, melt: f32| -> Vec<u8> {
+            let mut bytes = vec![0u8; 64 * stride];
+            let state = SnowmanState {
+                x: 32.0,
+                baseline_y: 58.0,
+                facing: Facing::Right,
+                pose: SnowmanPose::Idle,
+                visible_tiers,
+                tier_radii: [9.0, 6.5, 4.5],
+                melt,
+                sway_phase: 0.4,
+                scarf_color: 2,
+                hat_style,
+            };
+            draw_snowman(
+                &state,
+                &mut BgraTarget {
+                    screen,
+                    stride,
+                    bytes: &mut bytes,
+                },
+            );
+            assert_premul_invariant(&bytes);
+            bytes
+        };
+
+        let buf0 = render_tiers(0, 0, 0.0);
+        assert!(
+            buf0.iter().all(|&b| b == 0),
+            "tier 0 must be completely transparent"
+        );
+
+        let buf1 = render_tiers(1, 0, 0.0);
+        let buf2 = render_tiers(2, 0, 0.0);
+        let buf3_tophat = render_tiers(3, 0, 0.0);
+        let buf3_beanie = render_tiers(3, 1, 0.0);
+        let buf3_half_melted = render_tiers(3, 0, 0.5);
+        let buf3_melted = render_tiers(3, 0, 1.0);
+
+        assert!(
+            buf3_melted.iter().all(|&b| b == 0),
+            "fully melted snowman must be transparent"
+        );
+        assert_ne!(buf3_tophat, buf3_beanie);
+        assert_ne!(buf3_tophat, buf3_half_melted);
+        assert!(count_nonzero_alpha(&buf3_half_melted) > 0);
+
+        let mut scarf_alt = vec![0u8; 64 * stride];
+        draw_snowman(
+            &SnowmanState {
+                x: 32.0,
+                baseline_y: 58.0,
+                facing: Facing::Right,
+                pose: SnowmanPose::Idle,
+                visible_tiers: 3,
+                tier_radii: [9.0, 6.5, 4.5],
+                melt: 0.0,
+                sway_phase: 0.4,
+                scarf_color: 0,
+                hat_style: 0,
+            },
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut scarf_alt,
+            },
+        );
+        assert_premul_invariant(&scarf_alt);
+        assert_ne!(buf3_tophat, scarf_alt);
+
+        let c1 = count_nonzero_alpha(&buf1);
+        let c2 = count_nonzero_alpha(&buf2);
+        let c3 = count_nonzero_alpha(&buf3_tophat);
+        assert!(
+            c1 > 0 && c2 > c1 && c3 > c2,
+            "expected strictly more pixels per tier: {c1} < {c2} < {c3}"
+        );
+
+        let (min1, _) = visible_y_bounds(&buf1, stride, 64, 64).expect("tier 1 bounds");
+        let (min2, _) = visible_y_bounds(&buf2, stride, 64, 64).expect("tier 2 bounds");
+        let (min3, _) = visible_y_bounds(&buf3_tophat, stride, 64, 64).expect("tier 3 bounds");
+        let (min_half_melted, _) =
+            visible_y_bounds(&buf3_half_melted, stride, 64, 64).expect("half-melted bounds");
+        assert!(
+            min3 < min2 && min2 < min1,
+            "expected higher top row per tier: min3={min3} < min2={min2} < min1={min1}"
+        );
+        assert!(
+            min_half_melted > min3,
+            "expected melted snowman to squash downward: min_half_melted={min_half_melted}, min3={min3}"
+        );
+    }
+
+    #[test]
+    fn non_finite_offscreen_and_stride_padding_safety() {
+        let screen = Rect::new(-50, -50, -18, -18); // 32x32 negative-origin screen
+        let stride = 32 * 4 + 16;
+        let mut bytes = vec![0x6Cu8; 32 * stride];
+        for y in 0..32 {
+            bytes[y * stride..y * stride + 32 * 4].fill(0);
+        }
+
+        let invalid_plows = [
+            SnowplowState {
+                x: f32::NAN,
+                baseline_y: -20.0,
+                facing: Facing::Right,
+                pose: SnowplowPose::Plowing,
+                tread_phase: 0.0,
+                beacon_phase: 0.0,
+            },
+            SnowplowState {
+                x: -34.0,
+                baseline_y: f32::INFINITY,
+                facing: Facing::Left,
+                pose: SnowplowPose::Exiting,
+                tread_phase: 0.0,
+                beacon_phase: 0.0,
+            },
+            SnowplowState {
+                x: 200.0,
+                baseline_y: -20.0,
+                facing: Facing::Right,
+                pose: SnowplowPose::Plowing,
+                tread_phase: 0.0,
+                beacon_phase: 0.0,
+            },
+        ];
+        for plow in &invalid_plows {
+            draw_snowplow(
+                plow,
+                &mut BgraTarget {
+                    screen,
+                    stride,
+                    bytes: &mut bytes,
+                },
+            );
+        }
+
+        let invalid_snowmen = [
+            SnowmanState {
+                x: f32::NEG_INFINITY,
+                baseline_y: -20.0,
+                facing: Facing::Left,
+                pose: SnowmanPose::Idle,
+                visible_tiers: 3,
+                tier_radii: [8.0, 6.0, 4.0],
+                melt: 0.0,
+                sway_phase: 0.0,
+                scarf_color: 0,
+                hat_style: 0,
+            },
+            SnowmanState {
+                x: -34.0,
+                baseline_y: -20.0,
+                facing: Facing::Right,
+                pose: SnowmanPose::Melting,
+                visible_tiers: 3,
+                tier_radii: [8.0, f32::NAN, 4.0],
+                melt: 0.2,
+                sway_phase: 0.0,
+                scarf_color: 1,
+                hat_style: 1,
+            },
+            SnowmanState {
+                x: -34.0,
+                baseline_y: -20.0,
+                facing: Facing::Right,
+                pose: SnowmanPose::Rolling,
+                visible_tiers: 3,
+                tier_radii: [-5.0, 5.0, 3.0],
+                melt: 0.0,
+                sway_phase: 0.0,
+                scarf_color: 3,
+                hat_style: 0,
+            },
+            SnowmanState {
+                x: 200.0,
+                baseline_y: -20.0,
+                facing: Facing::Right,
+                pose: SnowmanPose::Idle,
+                visible_tiers: 3,
+                tier_radii: [8.0, 6.0, 4.0],
+                melt: 0.0,
+                sway_phase: 0.0,
+                scarf_color: 4,
+                hat_style: 1,
+            },
+        ];
+        for snowman in &invalid_snowmen {
+            draw_snowman(
+                snowman,
+                &mut BgraTarget {
+                    screen,
+                    stride,
+                    bytes: &mut bytes,
+                },
+            );
+        }
+
+        for y in 0..32 {
+            let row_end = y * stride + 32 * 4;
+            assert!(bytes[y * stride..row_end].iter().all(|&b| b == 0));
+            assert!(bytes[row_end..row_end + 16].iter().all(|&b| b == 0x6C));
+        }
+
+        // Now render clipped valid snowplow + snowman at negative-origin screen edges.
+        draw_snowplow(
+            &SnowplowState {
+                x: -46.0,
+                baseline_y: -19.0,
+                facing: Facing::Right,
+                pose: SnowplowPose::Plowing,
+                tread_phase: 0.5,
+                beacon_phase: 0.8,
+            },
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut bytes,
+            },
+        );
+        draw_snowman(
+            &SnowmanState {
+                x: -20.0,
+                baseline_y: -19.0,
+                facing: Facing::Left,
+                pose: SnowmanPose::Idle,
+                visible_tiers: 3,
+                tier_radii: [8.0, 5.8, 4.2],
+                melt: 0.15,
+                sway_phase: 1.0,
+                scarf_color: 4,
+                hat_style: 1,
+            },
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut bytes,
+            },
+        );
+
+        for y in 0..32 {
+            let row_end = y * stride + 32 * 4;
+            assert!(bytes[row_end..row_end + 16].iter().all(|&b| b == 0x6C));
+            assert_premul_invariant(&bytes[y * stride..row_end]);
+        }
+
+        // Invalid stride / undersized target buffer fails closed without panic.
+        let mut tiny = [0xBBu8; 4];
+        draw_snowplow(
+            &SnowplowState {
+                x: 0.0,
+                baseline_y: 1.0,
+                facing: Facing::Right,
+                pose: SnowplowPose::Plowing,
+                tread_phase: 0.0,
+                beacon_phase: 0.0,
+            },
+            &mut BgraTarget {
+                screen: Rect::new(0, 0, 1, 2),
+                stride: usize::MAX / 2 + 1,
+                bytes: &mut tiny,
+            },
+        );
+        draw_snowman(
+            &SnowmanState {
+                x: 0.0,
+                baseline_y: 1.0,
+                facing: Facing::Right,
+                pose: SnowmanPose::Idle,
+                visible_tiers: 3,
+                tier_radii: [8.0, 6.0, 4.0],
+                melt: 0.0,
+                sway_phase: 0.0,
+                scarf_color: 0,
+                hat_style: 0,
+            },
+            &mut BgraTarget {
+                screen: Rect::new(0, 0, 1, 2),
+                stride: usize::MAX / 2 + 1,
+                bytes: &mut tiny,
+            },
+        );
+        assert_eq!(tiny, [0xBB; 4]);
+    }
+}

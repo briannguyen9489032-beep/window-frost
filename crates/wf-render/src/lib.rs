@@ -2,7 +2,9 @@
 
 pub mod clump;
 pub mod drift;
+pub mod icicle;
 mod sprites;
+pub mod toy;
 
 use sprites::{SPRITE_COUNT, SPRITE_SIZE, SpriteMask, build_sprites};
 use wf_core::{BgraTarget, DriftSegment, Flake, Frame, Rasterizer};
