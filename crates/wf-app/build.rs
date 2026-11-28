@@ -11,11 +11,14 @@ fn main() {
     }
 
     let Some(manifest_dir) = std::env::var_os("CARGO_MANIFEST_DIR") else {
-        return;
+        panic!("CARGO_MANIFEST_DIR must be set when embedding Windows manifest");
     };
     let manifest_path = PathBuf::from(manifest_dir).join("window-frost.manifest");
     if !manifest_path.is_file() {
-        return;
+        panic!(
+            "required Windows application manifest missing at {}",
+            manifest_path.display()
+        );
     }
 
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
@@ -28,19 +31,28 @@ fn main() {
     }
 
     let Some(out_dir) = std::env::var_os("OUT_DIR").map(PathBuf::from) else {
-        return;
+        panic!("OUT_DIR must be set when compiling manifest resource on GNU Windows targets");
     };
     let rc_path = out_dir.join("window-frost-manifest.rc");
     let obj_path = out_dir.join("manifest.o");
 
     let manifest_rc_str = manifest_path.to_string_lossy().replace('\\', "/");
     let rc_contents = format!("1 24 \"{manifest_rc_str}\"\n");
-    if std::fs::write(&rc_path, rc_contents).is_err() {
-        return;
+    if let Err(err) = std::fs::write(&rc_path, rc_contents) {
+        panic!(
+            "failed to write Windows manifest resource script {}: {err}",
+            rc_path.display()
+        );
     }
 
     if compile_rc_to_coff(&rc_path, &obj_path) && obj_path.is_file() {
         println!("cargo:rustc-link-arg-bins={}", obj_path.display());
+    } else {
+        panic!(
+            "failed to compile Windows manifest resource {} into {} (tried llvm-windres, windres, x86_64-w64-mingw32-windres)",
+            rc_path.display(),
+            obj_path.display()
+        );
     }
 }
 

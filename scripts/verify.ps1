@@ -192,6 +192,111 @@ function Test-PortablePe {
         }
     }
 
+    if ($numDataDirs -le 2) {
+        throw "Missing PE resource directory (DataDirectory count $numDataDirs) in $Path"
+    }
+    $resRva = [System.BitConverter]::ToUInt32($bytes, $dataDirOffset + (2 * 8))
+    $resSize = [System.BitConverter]::ToUInt32($bytes, $dataDirOffset + (2 * 8) + 4)
+    if ($resRva -eq 0 -or $resSize -lt 16) {
+        throw "Missing PE RT_MANIFEST resource directory in $Path"
+    }
+    $resRootLoc = Resolve-MappedRva $resRva
+    if ($null -eq $resRootLoc) {
+        throw "Invalid PE resource directory RVA: 0x$($resRva.ToString('X')) in $Path"
+    }
+
+    $resHighBit = 0x80000000L
+    $resOffsetMask = 0x7FFFFFFFL
+
+    function Resolve-ResourceRel([int64]$relOffset) {
+        $targetRva64 = [int64]$resRva + $relOffset
+        if ($relOffset -lt 0 -or $targetRva64 -gt [uint32]::MaxValue) {
+            throw "PE resource offset overflow: 0x$($relOffset.ToString('X')) in $Path"
+        }
+        $loc = Resolve-MappedRva ([uint32]$targetRva64)
+        if ($null -eq $loc) {
+            throw "Invalid PE resource table offset 0x$($relOffset.ToString('X')) in $Path"
+        }
+        return $loc
+    }
+
+    function Read-ResourceEntries([int64]$relOffset) {
+        $loc = Resolve-ResourceRel $relOffset
+        if (($loc.Offset + 16) -gt $loc.End) {
+            throw "Truncated PE resource directory header at offset 0x$($relOffset.ToString('X')) in $Path"
+        }
+        $numNamed = [int][System.BitConverter]::ToUInt16($bytes, $loc.Offset + 12)
+        $numId = [int][System.BitConverter]::ToUInt16($bytes, $loc.Offset + 14)
+        $totalEntries = $numNamed + $numId
+        if (($loc.Offset + 16 + ($totalEntries * 8)) -gt $loc.End) {
+            throw "Truncated PE resource directory entries at offset 0x$($relOffset.ToString('X')) in $Path"
+        }
+        $entries = [System.Collections.Generic.List[object]]::new()
+        for ($idx = 0; $idx -lt $totalEntries; $idx++) {
+            $eOff = $loc.Offset + 16 + ($idx * 8)
+            $entries.Add([PSCustomObject]@{
+                NameOrId     = [int64][System.BitConverter]::ToUInt32($bytes, $eOff + 0)
+                OffsetToData = [int64][System.BitConverter]::ToUInt32($bytes, $eOff + 4)
+            })
+        }
+        return ,$entries
+    }
+
+    $manifestTexts = [System.Collections.Generic.List[string]]::new()
+
+    function Collect-ManifestPayloads([int64]$relOffset, [bool]$isSubdir, [int]$depth) {
+        if ($depth -gt 8) {
+            throw "Exceeded maximum PE resource directory depth in $Path"
+        }
+        if ($isSubdir) {
+            $entries = Read-ResourceEntries $relOffset
+            foreach ($entry in $entries) {
+                $childIsSubdir = ($entry.OffsetToData -band $resHighBit) -ne 0
+                $childRel = $entry.OffsetToData -band $resOffsetMask
+                Collect-ManifestPayloads $childRel $childIsSubdir ($depth + 1)
+            }
+            return
+        }
+
+        $dataEntryLoc = Resolve-ResourceRel $relOffset
+        if (($dataEntryLoc.Offset + 16) -gt $dataEntryLoc.End) {
+            throw "Truncated PE resource data entry at offset 0x$($relOffset.ToString('X')) in $Path"
+        }
+        $dataRva = [System.BitConverter]::ToUInt32($bytes, $dataEntryLoc.Offset + 0)
+        $dataSize = [System.BitConverter]::ToUInt32($bytes, $dataEntryLoc.Offset + 4)
+        if ($dataRva -eq 0 -or $dataSize -eq 0) {
+            throw "Empty PE RT_MANIFEST resource data entry in $Path"
+        }
+        $payloadLoc = Resolve-MappedRva $dataRva
+        if ($null -eq $payloadLoc -or ([int64]$payloadLoc.Offset + [int64]$dataSize) -gt [int64]$payloadLoc.End) {
+            throw "Invalid or truncated PE RT_MANIFEST payload RVA 0x$($dataRva.ToString('X')) in $Path"
+        }
+        $manifestTexts.Add([System.Text.Encoding]::UTF8.GetString($bytes, $payloadLoc.Offset, [int]$dataSize))
+    }
+
+    $rootEntries = Read-ResourceEntries 0
+    foreach ($rootEntry in $rootEntries) {
+        if ((($rootEntry.NameOrId -band $resHighBit) -eq 0) -and ($rootEntry.NameOrId -eq 24)) {
+            $childIsSubdir = ($rootEntry.OffsetToData -band $resHighBit) -ne 0
+            $childRel = $rootEntry.OffsetToData -band $resOffsetMask
+            Collect-ManifestPayloads $childRel $childIsSubdir 1
+        }
+    }
+
+    if ($manifestTexts.Count -eq 0) {
+        throw "Missing PE RT_MANIFEST (type 24) resource in $Path"
+    }
+    $hasRequiredManifest = $false
+    foreach ($manifestText in $manifestTexts) {
+        if ($manifestText.Contains('Microsoft.Windows.Common-Controls') -and $manifestText.Contains('PerMonitorV2')) {
+            $hasRequiredManifest = $true
+            break
+        }
+    }
+    if (-not $hasRequiredManifest) {
+        throw "PE RT_MANIFEST resource missing required Microsoft.Windows.Common-Controls or PerMonitorV2 declaration in $Path"
+    }
+
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try {
         $hashBytes = $sha.ComputeHash($bytes)
@@ -206,6 +311,7 @@ function Test-PortablePe {
     Write-Host "    Artifact:   $Path"
     Write-Host "    Size:       $($bytes.Length) bytes"
     Write-Host "    Subsystem:  $subsystem (IMAGE_SUBSYSTEM_WINDOWS_GUI)"
+    Write-Host "    Manifest:   RT_MANIFEST (Common-Controls + PerMonitorV2)"
     Write-Host "    SHA-256:    $sha256"
     Write-Host "    DLLs:       $stdDisplay"
     Write-Host "    Delay DLLs: $delayDisplay"
