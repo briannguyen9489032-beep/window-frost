@@ -1,0 +1,99 @@
+name: Release Windows Portable
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Verify tag matches Cargo.toml version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cargoToml = Get-Content -LiteralPath 'Cargo.toml' -Raw
+          if ($cargoToml -notmatch '(?ms)^\[workspace\.package\]\s+.*?^version\s*=\s*"([^"]+)"') {
+            throw 'Could not find [workspace.package] version in Cargo.toml'
+          }
+          $version = $Matches[1]
+          $tag = $env:GITHUB_REF_NAME
+          $pattern = "^v$([regex]::Escape($version))(-.*)?$"
+          if ($tag -notmatch $pattern) {
+            throw "Release tag '$tag' does not match Cargo.toml workspace version '$version' (expected v$version or v$version-<prerelease>)"
+          }
+          Write-Host "Verified release tag $tag matches Cargo.toml version $version"
+
+      - name: Run verifier self-tests
+        shell: pwsh
+        run: ./scripts/test-verify.ps1
+
+      - name: Run verification gate
+        shell: pwsh
+        run: ./scripts/verify.ps1
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          $exe = 'target/x86_64-pc-windows-msvc/release/window-frost.exe'
+          $shaFile = "$exe.sha256"
+          $item = Get-Item -LiteralPath $exe
+          $size = $item.Length
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  window-frost.exe" | Set-Content -LiteralPath $shaFile -Encoding Ascii
+
+          $template = @'
+          ## Window Frost __TAG__
+
+          Portable Windows 11 x86_64 desktop snowfall overlay (`IMAGE_SUBSYSTEM_WINDOWS_GUI`, statically linked CRT).
+
+          ### Downloads
+          - `window-frost.exe` (__SIZE__ bytes)
+          - `window-frost.exe.sha256` (`__HASH__`)
+
+          ### Manual Windows 11 Verification Checklist
+          1. Run `window-frost.exe` directly with no extra runtime installation.
+          2. Open two overlapping desktop windows; verify mouse clicks and keyboard typing pass through the overlay to the window underneath.
+          3. Wait for snow to settle on visible window top edges; drag, minimize, and close a window to verify detachment and zero stale drifts.
+          4. Right-click or activate the system tray icon to test Pause/Resume and Quit.
+          '@
+
+          $notes = $template.Replace('__TAG__', $tag).Replace('__SIZE__', [string]$size).Replace('__HASH__', $hash)
+          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          Set-Content -LiteralPath $notesFile -Value $notes -Encoding utf8
+
+          $ghArgs = @(
+            'release', 'create', $tag,
+            $exe, $shaFile,
+            '--verify-tag',
+            '--title', "Window Frost $tag",
+            '--notes-file', $notesFile
+          )
+          if ($tag -like '*-*') {
+            $ghArgs += '--prerelease'
+          }
+
+          & gh @ghArgs
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh release create failed with exit code $LASTEXITCODE"
+          }
