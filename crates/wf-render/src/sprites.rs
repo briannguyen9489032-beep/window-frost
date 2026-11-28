@@ -1,18 +1,89 @@
 //! Procedural 32x32 snowflake alpha sprites (original, zero third-party assets).
 
+use std::f32::consts::{FRAC_PI_3, FRAC_PI_6};
+use std::sync::OnceLock;
+
 pub const SPRITE_SIZE: usize = 32;
-pub const SPRITE_COUNT: usize = 4;
+pub const SPRITE_COUNT: usize = 8;
 
 pub type SpriteMask = [u8; SPRITE_SIZE * SPRITE_SIZE];
 
-/// Builds 4 procedural 32x32 snowflake alpha masks.
+static SHARED_SPRITES: OnceLock<[SpriteMask; SPRITE_COUNT]> = OnceLock::new();
+
+/// Builds 8 procedural 32x32 snowflake alpha masks.
 pub fn build_sprites() -> [SpriteMask; SPRITE_COUNT] {
     [
         build_soft_bokeh_orb(),
         build_winter_crystal_star(),
         build_hex_frost_crystal(),
         build_ice_sparkle_mote(),
+        build_delicate_fern_crystal(),
+        build_diamond_frost_plate(),
+        build_fluffy_powder_puff(),
+        build_twin_barbed_star(),
     ]
+}
+
+/// Returns a lazily initialized shared sprite atlas for stateless draw helpers.
+pub(crate) fn shared_sprites() -> &'static [SpriteMask; SPRITE_COUNT] {
+    SHARED_SPRITES.get_or_init(build_sprites)
+}
+
+/// Samples a `32x32` alpha mask with bilinear interpolation in normalized `[0, 1)` UV space.
+#[inline]
+pub(crate) fn sample_sprite_bilinear(sprite: &SpriteMask, u: f32, v: f32) -> u8 {
+    let sx = u * (SPRITE_SIZE as f32) - 0.5;
+    let sy = v * (SPRITE_SIZE as f32) - 0.5;
+    let x0 = sx.floor() as isize;
+    let y0 = sy.floor() as isize;
+    let fx = sx - (x0 as f32);
+    let fy = sy - (y0 as f32);
+
+    let sample = |x: isize, y: isize| -> f32 {
+        if x < 0 || y < 0 || x >= SPRITE_SIZE as isize || y >= SPRITE_SIZE as isize {
+            0.0
+        } else {
+            f32::from(sprite[(y as usize) * SPRITE_SIZE + (x as usize)])
+        }
+    };
+
+    let c00 = sample(x0, y0);
+    let c10 = sample(x0 + 1, y0);
+    let c01 = sample(x0, y0 + 1);
+    let c11 = sample(x0 + 1, y0 + 1);
+
+    let top = c00 + (c10 - c00) * fx;
+    let bot = c01 + (c11 - c01) * fx;
+    (top + (bot - top) * fy).clamp(0.0, 255.0).round() as u8
+}
+
+#[inline]
+fn aa_coverage(dist: f32, half_width: f32, feather: f32) -> f32 {
+    (1.0 - (dist - half_width).max(0.0) / feather).clamp(0.0, 1.0)
+}
+
+#[inline]
+fn segment_dist(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> (f32, f32) {
+    let abx = bx - ax;
+    let aby = by - ay;
+    let len_sq = abx * abx + aby * aby;
+    if len_sq <= 1e-6 {
+        return ((px - ax).hypot(py - ay), 0.0);
+    }
+    let t = (((px - ax) * abx + (py - ay) * aby) / len_sq).clamp(0.0, 1.0);
+    let cx = ax + abx * t;
+    let cy = ay + aby * t;
+    ((px - cx).hypot(py - cy), t)
+}
+
+#[inline]
+fn fold_sixfold(dx: f32, dy: f32) -> (f32, f32, f32, f32) {
+    let r = dx.hypot(dy);
+    let theta = dy.atan2(dx).rem_euclid(FRAC_PI_3);
+    let a = (theta - FRAC_PI_6).abs();
+    let u = r * a.cos();
+    let v = r * a.sin();
+    (r, a, u, v)
 }
 
 fn build_soft_bokeh_orb() -> SpriteMask {
@@ -108,4 +179,247 @@ fn build_ice_sparkle_mote() -> SpriteMask {
         }
     }
     mask
+}
+
+fn build_delicate_fern_crystal() -> SpriteMask {
+    let mut mask = [0u8; SPRITE_SIZE * SPRITE_SIZE];
+    let center = 16.0f32;
+    let max_r = 14.5f32;
+    // 3 pairs of delicate fern side-fronds along each of the 6 arms.
+    let fronds = [
+        (3.8f32, 0.0f32, 6.4f32, 2.9f32, 0.45f32),
+        (6.7f32, 0.0f32, 9.7f32, 3.3f32, 0.42f32),
+        (9.6f32, 0.0f32, 11.7f32, 2.2f32, 0.36f32),
+    ];
+
+    for y in 0..SPRITE_SIZE {
+        for x in 0..SPRITE_SIZE {
+            let dx = x as f32 + 0.5 - center;
+            let dy = y as f32 + 0.5 - center;
+            let (r, _a, u, v) = fold_sixfold(dx, dy);
+            if r >= max_r {
+                continue;
+            }
+
+            let tip_fade = ((max_r - r) / 1.4).clamp(0.0, 1.0);
+            let (arm_d, arm_t) = segment_dist(u, v, 0.0, 0.0, 13.8, 0.0);
+            let arm_hw = 0.68 - 0.24 * arm_t;
+            let arm = aa_coverage(arm_d, arm_hw, 0.85) * (1.0 - 0.15 * arm_t);
+
+            let mut frond_cov = 0.0f32;
+            for &(ax, ay, bx, by, hw) in &fronds {
+                let (d, t) = segment_dist(u, v, ax, ay, bx, by);
+                let c = aa_coverage(d, hw, 0.8) * (1.0 - 0.28 * t);
+                frond_cov = frond_cov.max(c);
+            }
+
+            let core = (1.0 - r / 2.6).clamp(0.0, 1.0).powf(1.3) * 0.96;
+            let intensity = (arm.max(frond_cov).max(core) * tip_fade).clamp(0.0, 1.0);
+            mask[y * SPRITE_SIZE + x] = (intensity * 255.0).round() as u8;
+        }
+    }
+    mask
+}
+
+fn build_diamond_frost_plate() -> SpriteMask {
+    let mut mask = [0u8; SPRITE_SIZE * SPRITE_SIZE];
+    let center = 16.0f32;
+    let max_r = 14.0f32;
+    for y in 0..SPRITE_SIZE {
+        for x in 0..SPRITE_SIZE {
+            let px = (x as f32 + 0.5 - center).abs();
+            let py = (y as f32 + 0.5 - center).abs();
+            let d = (px + py) / max_r;
+            if d >= 1.0 {
+                continue;
+            }
+
+            let edge = ((1.0 - d) * max_r / 1.35).clamp(0.0, 1.0);
+            let outer_rim = (1.0 - ((d - 0.82).abs() / 0.13)).clamp(0.0, 1.0) * 0.45;
+            let inner_bevel = (1.0 - ((d - 0.48).abs() / 0.11)).clamp(0.0, 1.0) * 0.34;
+            let core = (1.0 - d / 0.40).clamp(0.0, 1.0).powf(1.4) * 0.72;
+            let crease = (1.0 - px.min(py) / 1.3).clamp(0.0, 1.0) * 0.25 * (1.0 - d * 0.45);
+            let intensity = (edge * (0.36 + outer_rim + inner_bevel + core + crease)).min(1.0);
+            mask[y * SPRITE_SIZE + x] = (intensity * 255.0).round() as u8;
+        }
+    }
+    mask
+}
+
+fn build_fluffy_powder_puff() -> SpriteMask {
+    let mut mask = [0u8; SPRITE_SIZE * SPRITE_SIZE];
+    let center = 16.0f32;
+    let max_r = 14.6f32;
+
+    // Three-fold symmetric lobe offsets keep the alpha centroid centered at (16, 16)
+    // while giving a softly scalloped, cloud-like snow puff contour.
+    let mut lobes = [(0.0f32, 0.0f32, 9.2f32, 0.92f32); 7];
+    for i in 0..6 {
+        let angle = (i as f32) * FRAC_PI_3 + 0.25;
+        let (dist, lobe_r, weight) = if i % 2 == 0 {
+            (6.0, 6.7, 0.84)
+        } else {
+            (5.4, 5.4, 0.72)
+        };
+        lobes[i + 1] = (angle.cos() * dist, angle.sin() * dist, lobe_r, weight);
+    }
+
+    for y in 0..SPRITE_SIZE {
+        for x in 0..SPRITE_SIZE {
+            let dx = x as f32 + 0.5 - center;
+            let dy = y as f32 + 0.5 - center;
+            let r = dx.hypot(dy);
+            if r >= max_r {
+                continue;
+            }
+
+            let mut complement = 1.0f32;
+            for &(lx, ly, lr, w) in &lobes {
+                let d = (dx - lx).hypot(dy - ly) / lr;
+                if d < 1.0 {
+                    let s = (1.0 - d * d).powf(1.75) * w;
+                    complement *= 1.0 - s;
+                }
+            }
+            let outer_fade = ((max_r - r) / 1.4).clamp(0.0, 1.0);
+            let intensity = ((1.0 - complement) * outer_fade).clamp(0.0, 1.0);
+            mask[y * SPRITE_SIZE + x] = (intensity * 255.0).round() as u8;
+        }
+    }
+    mask
+}
+
+fn build_twin_barbed_star() -> SpriteMask {
+    let mut mask = [0u8; SPRITE_SIZE * SPRITE_SIZE];
+    let center = 16.0f32;
+    let max_r = 14.5f32;
+    let barbs = [
+        (4.5f32, 0.0f32, 6.9f32, 3.4f32, 0.58f32),
+        (8.6f32, 0.0f32, 11.3f32, 2.5f32, 0.50f32),
+    ];
+
+    for y in 0..SPRITE_SIZE {
+        for x in 0..SPRITE_SIZE {
+            let dx = x as f32 + 0.5 - center;
+            let dy = y as f32 + 0.5 - center;
+            let (r, a, u, v) = fold_sixfold(dx, dy);
+            if r >= max_r {
+                continue;
+            }
+
+            let tip_fade = ((max_r - r) / 1.2).clamp(0.0, 1.0);
+            let (arm_d, arm_t) = segment_dist(u, v, 0.0, 0.0, 14.0, 0.0);
+            let arm_hw = 0.86 - 0.30 * arm_t;
+            let arm = aa_coverage(arm_d, arm_hw, 0.85);
+
+            let mut barb_cov = 0.0f32;
+            for &(ax, ay, bx, by, hw) in &barbs {
+                let (d, t) = segment_dist(u, v, ax, ay, bx, by);
+                let c = aa_coverage(d, hw, 0.8) * (1.0 - 0.22 * t);
+                barb_cov = barb_cov.max(c);
+            }
+
+            // Short crisp inter-arm spikes midway between main arms.
+            let inter_a = (FRAC_PI_6 - a).abs();
+            let inter_u = r * inter_a.cos();
+            let inter_v = r * inter_a.sin();
+            let (inter_d, inter_t) = segment_dist(inter_u, inter_v, 0.0, 0.0, 5.6, 0.0);
+            let inter = aa_coverage(inter_d, 0.45 * (1.0 - 0.4 * inter_t), 0.75) * 0.82;
+
+            let core = (1.0 - r / 3.8).clamp(0.0, 1.0).powf(1.25) * 0.96;
+            let intensity = (arm.max(barb_cov).max(inter).max(core) * tip_fade).clamp(0.0, 1.0);
+            mask[y * SPRITE_SIZE + x] = (intensity * 255.0).round() as u8;
+        }
+    }
+    mask
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SPRITE_COUNT, SPRITE_SIZE, build_sprites, sample_sprite_bilinear};
+
+    #[test]
+    fn all_eight_sprites_are_non_empty_and_centered() {
+        let sprites = build_sprites();
+        assert_eq!(sprites.len(), SPRITE_COUNT);
+        assert_eq!(SPRITE_COUNT, 8);
+
+        for (idx, mask) in sprites.iter().enumerate() {
+            let mut sum_w = 0.0f64;
+            let mut sum_x = 0.0f64;
+            let mut sum_y = 0.0f64;
+            let mut nonzero = 0usize;
+            let mut max_alpha = 0u8;
+
+            for y in 0..SPRITE_SIZE {
+                for x in 0..SPRITE_SIZE {
+                    let a = mask[y * SPRITE_SIZE + x];
+                    if a > 0 {
+                        nonzero += 1;
+                    }
+                    max_alpha = max_alpha.max(a);
+                    let w = f64::from(a);
+                    sum_w += w;
+                    sum_x += (x as f64 + 0.5) * w;
+                    sum_y += (y as f64 + 0.5) * w;
+                }
+            }
+
+            assert!(
+                nonzero >= 64 && max_alpha >= 180,
+                "sprite {idx} is unexpectedly sparse or dim: nonzero={nonzero}, max={max_alpha}"
+            );
+
+            let cx = sum_x / sum_w;
+            let cy = sum_y / sum_w;
+            assert!(
+                (cx - 16.0).abs() <= 0.25 && (cy - 16.0).abs() <= 0.25,
+                "sprite {idx} is off-center: centroid=({cx:.3}, {cy:.3})"
+            );
+
+            // Corner pixels remain transparent so bilinear sampling never clips at edges.
+            assert_eq!(mask[0], 0, "sprite {idx} top-left corner must be zero");
+            assert_eq!(
+                mask[SPRITE_SIZE - 1],
+                0,
+                "sprite {idx} top-right corner must be zero"
+            );
+            assert_eq!(
+                mask[(SPRITE_SIZE - 1) * SPRITE_SIZE],
+                0,
+                "sprite {idx} bottom-left corner must be zero"
+            );
+            assert_eq!(
+                mask[SPRITE_SIZE * SPRITE_SIZE - 1],
+                0,
+                "sprite {idx} bottom-right corner must be zero"
+            );
+        }
+    }
+
+    #[test]
+    fn all_eight_sprites_have_distinct_silhouettes() {
+        let sprites = build_sprites();
+        for i in 0..SPRITE_COUNT {
+            for j in (i + 1)..SPRITE_COUNT {
+                let l1_diff: u64 = sprites[i]
+                    .iter()
+                    .zip(sprites[j].iter())
+                    .map(|(&a, &b)| u64::from(a.abs_diff(b)))
+                    .sum();
+                assert!(
+                    l1_diff > 4_000,
+                    "sprites {i} and {j} are not sufficiently distinct (L1={l1_diff})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bilinear_sampling_returns_zero_outside_bounds() {
+        let sprites = build_sprites();
+        assert_eq!(sample_sprite_bilinear(&sprites[0], -0.2, 0.5), 0);
+        assert_eq!(sample_sprite_bilinear(&sprites[0], 1.2, 0.5), 0);
+        assert!(sample_sprite_bilinear(&sprites[0], 0.5, 0.5) > 180);
+    }
 }

@@ -1,5 +1,7 @@
 //! Pure-Rust premultiplied BGRA software rasterizer for Window Frost.
 
+pub mod clump;
+pub mod drift;
 mod sprites;
 
 use sprites::{SPRITE_COUNT, SPRITE_SIZE, SpriteMask, build_sprites};
@@ -204,7 +206,7 @@ fn premul_channel(channel: u8, alpha: u8) -> u8 {
 }
 
 #[inline]
-fn blend_premul_bgra(dst: &mut [u8], src_b: u8, src_g: u8, src_r: u8, src_a: u8) {
+pub(crate) fn blend_premul_bgra(dst: &mut [u8], src_b: u8, src_g: u8, src_r: u8, src_a: u8) {
     let pb = premul_channel(src_b, src_a);
     let pg = premul_channel(src_g, src_a);
     let pr = premul_channel(src_r, src_a);

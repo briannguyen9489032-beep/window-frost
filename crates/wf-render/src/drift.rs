@@ -1,0 +1,470 @@
+//! Sculpted 3D snow-drift rasterizer with subpixel crest anti-aliasing.
+
+use crate::blend_premul_bgra;
+use wf_core::{BgraTarget, DriftSegment};
+
+const COLOR_CREST: [f64; 3] = [255.0, 255.0, 255.0]; // #FFFFFF
+const COLOR_UPPER: [f64; 3] = [244.0, 250.0, 255.0]; // #F4FAFF
+const COLOR_LOWER: [f64; 3] = [207.0, 228.0, 250.0]; // #CFE4FA
+const COLOR_BASE: [f64; 3] = [181.0, 210.0, 238.0]; // #B5D2EE
+
+#[inline]
+fn lerp_rgb(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
+    let t = t.clamp(0.0, 1.0);
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+#[inline]
+fn smoothstep(t: f64) -> f64 {
+    let c = t.clamp(0.0, 1.0);
+    c * c * (3.0 - 2.0 * c)
+}
+
+#[inline]
+fn crystal_sparkle_alpha(world_x: i64, world_y: i64) -> Option<u8> {
+    let mut z = (world_x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (world_y as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    if (z & 0x3F) < 2 {
+        Some(if (z & 1) == 0 { 252 } else { 255 })
+    } else {
+        None
+    }
+}
+
+fn validate_target(target: &BgraTarget<'_>) -> Option<(i64, i64)> {
+    if target.screen.is_empty() {
+        return None;
+    }
+    let width = usize::try_from(target.screen.width()).ok()?;
+    let height = usize::try_from(target.screen.height()).ok()?;
+    let row_bytes = width.checked_mul(4)?;
+    let required_bytes = height.checked_mul(target.stride)?;
+    if target.stride < row_bytes || target.bytes.len() < required_bytes {
+        return None;
+    }
+    Some((
+        i64::from(target.screen.width()),
+        i64::from(target.screen.height()),
+    ))
+}
+
+/// Renders a sculpted 3D snow drift strictly within `[y - heights[i], y)` clipped to `target.screen`.
+///
+/// Smooths each column with `[0.2, 0.6, 0.2]` clamped `<= heights[i]`, anti-aliases the top crest,
+/// applies a 4-stop winter shading gradient down to the bottom 2 contact rows, and adds subtle
+/// deterministic crystal glints on thicker crests (`heights[i] >= 6`).
+pub fn draw_sculpted_drift(drift: &DriftSegment, heights: &[u8], target: &mut BgraTarget<'_>) {
+    if heights.is_empty() {
+        return;
+    }
+    let Some((target_w, target_h)) = validate_target(target) else {
+        return;
+    };
+
+    let screen_left = i64::from(target.screen.left);
+    let screen_top = i64::from(target.screen.top);
+
+    let seg_x0 = i64::from(drift.x0);
+    let seg_x1 = seg_x0.saturating_add(heights.len() as i64);
+    let local_x0 = (seg_x0 - screen_left).clamp(0, target_w) as i32;
+    let local_x1 = (seg_x1 - screen_left).clamp(0, target_w) as i32;
+    if local_x1 <= local_x0 {
+        return;
+    }
+
+    let base_y = i64::from(drift.y) - screen_top;
+    if base_y <= 0 || base_y - 255 >= target_h {
+        return;
+    }
+
+    let last_col = heights.len() - 1;
+    for lx in local_x0..local_x1 {
+        let world_x = i64::from(lx) + screen_left;
+        let col_idx = (world_x - seg_x0) as usize;
+        let raw_h = heights[col_idx];
+        if raw_h == 0 {
+            continue;
+        }
+
+        let left_h = f64::from(heights[col_idx.saturating_sub(1)]);
+        let center_h = f64::from(raw_h);
+        let right_h = f64::from(heights[(col_idx + 1).min(last_col)]);
+        let smooth_h = (0.2 * left_h + 0.6 * center_h + 0.2 * right_h).clamp(0.0, center_h);
+        if smooth_h <= 0.0 {
+            continue;
+        }
+
+        let min_allowed_y = base_y - i64::from(raw_h);
+        let top_f = (base_y as f64) - smooth_h;
+        let first_y = (top_f.floor() as i64).max(min_allowed_y);
+        let y_start = first_y.clamp(0, target_h) as i32;
+        let y_end = base_y.clamp(0, target_h) as i32;
+        if y_end <= y_start {
+            continue;
+        }
+
+        let col_x_byte = (lx as usize) * 4;
+        for ly in y_start..y_end {
+            let ly_i64 = i64::from(ly);
+            let row_top = ly_i64 as f64;
+            let row_bot = (ly_i64 + 1) as f64;
+            let cov = (row_bot.min(base_y as f64) - row_top.max(top_f)).clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                continue;
+            }
+
+            let depth_from_crest = ((row_top + 0.5) - top_f).max(0.0);
+            let dist_from_base = base_y - ly_i64;
+
+            let crest_t = smoothstep((depth_from_crest - 0.5) / 1.4);
+            let body_span = (smooth_h - 2.0).max(1.0);
+            let body_t = smoothstep((depth_from_crest - 1.5) / body_span);
+            let body_rgb = lerp_rgb(COLOR_UPPER, COLOR_LOWER, body_t);
+            let mut rgb = lerp_rgb(COLOR_CREST, body_rgb, crest_t);
+
+            let contact_weight = if dist_from_base == 1 {
+                if smooth_h >= 3.0 {
+                    1.0
+                } else {
+                    ((smooth_h - 1.0) / 2.0).clamp(0.15, 1.0)
+                }
+            } else if dist_from_base == 2 {
+                if smooth_h >= 3.5 {
+                    0.55
+                } else {
+                    0.55 * ((smooth_h - 2.0) / 1.5).clamp(0.0, 1.0)
+                }
+            } else {
+                0.0
+            };
+            if contact_weight > 0.0 {
+                rgb = lerp_rgb(rgb, COLOR_BASE, contact_weight);
+            }
+
+            let mut base_alpha = if depth_from_crest < 1.0 {
+                230.0
+            } else if dist_from_base == 1 {
+                238.0
+            } else {
+                246.0
+            };
+
+            if raw_h >= 6
+                && depth_from_crest <= 1.8
+                && cov >= 0.55
+                && let Some(sparkle_a) = crystal_sparkle_alpha(world_x, ly_i64 + screen_top)
+            {
+                rgb = COLOR_CREST;
+                base_alpha = f64::from(sparkle_a);
+            }
+
+            let alpha = (base_alpha * cov).round().clamp(0.0, 255.0) as u8;
+            if alpha == 0 {
+                continue;
+            }
+
+            let r = rgb[0].round().clamp(0.0, 255.0) as u8;
+            let g = rgb[1].round().clamp(0.0, 255.0) as u8;
+            let b = rgb[2].round().clamp(0.0, 255.0) as u8;
+
+            let offset = (ly as usize) * target.stride + col_x_byte;
+            blend_premul_bgra(&mut target.bytes[offset..offset + 4], b, g, r, alpha);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::draw_sculpted_drift;
+    use wf_core::{BgraTarget, DriftSegment, Rect, WindowId};
+
+    fn assert_premul_invariant(bytes: &[u8]) {
+        for px in bytes.as_chunks::<4>().0 {
+            let [b, g, r, a] = [px[0], px[1], px[2], px[3]];
+            assert!(
+                b <= a && g <= a && r <= a,
+                "premultiplied invariant violated: BGRA=({b}, {g}, {r}, {a})"
+            );
+        }
+    }
+
+    #[test]
+    fn sculpted_drift_respects_strict_zero_alpha_outside_occlusion_bounds() {
+        let screen = Rect::new(0, 0, 120, 80);
+        let stride = 120 * 4;
+        let mut bytes = vec![0u8; 80 * stride];
+
+        // Simulate foreground-clamped contour: zeros on left, height 1 in middle, height 10 on right.
+        let mut heights = vec![0u8; 20];
+        heights.extend(std::iter::repeat_n(1u8, 30));
+        heights.extend(std::iter::repeat_n(10u8, 30));
+        heights.extend(std::iter::repeat_n(0u8, 10));
+
+        let drift = DriftSegment {
+            owner: WindowId(1),
+            x0: 15,
+            y: 60,
+            contour_start: 0,
+            contour_len: heights.len() as u32,
+        };
+
+        draw_sculpted_drift(
+            &drift,
+            &heights,
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut bytes,
+            },
+        );
+
+        assert_premul_invariant(&bytes);
+
+        // Verify every column strictly paints zero alpha outside [y - heights[i], y).
+        for y in 0..80i32 {
+            for x in 0..120i32 {
+                let a = bytes[(y as usize) * stride + (x as usize) * 4 + 3];
+                let allowed = if x >= drift.x0 && x < drift.x0 + heights.len() as i32 {
+                    let h = i32::from(heights[(x - drift.x0) as usize]);
+                    h > 0 && y >= drift.y - h && y < drift.y
+                } else {
+                    false
+                };
+                if !allowed {
+                    assert_eq!(a, 0, "unexpected non-zero alpha {a} at ({x}, {y})");
+                }
+            }
+        }
+
+        // Middle 1px strip and right 10px pillow are visibly drawn.
+        assert!(bytes[59 * stride + 45 * 4 + 3] > 0);
+        assert!(bytes[55 * stride + 80 * 4 + 3] > 0);
+    }
+
+    #[test]
+    fn subpixel_smoothing_softens_step_crest_without_exceeding_raw_height() {
+        let screen = Rect::new(0, 0, 32, 32);
+        let stride = 32 * 4;
+        let mut bytes = vec![0u8; 32 * stride];
+
+        // Step from 2 -> 6 -> 6: column i=1 has raw=6, smoothed = 0.2*2 + 0.6*6 + 0.2*6 = 5.2.
+        let heights = [2u8, 6, 6];
+        let drift = DriftSegment {
+            owner: WindowId(2),
+            x0: 10,
+            y: 20,
+            contour_start: 0,
+            contour_len: heights.len() as u32,
+        };
+
+        draw_sculpted_drift(
+            &drift,
+            &heights,
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut bytes,
+            },
+        );
+
+        assert_premul_invariant(&bytes);
+        // Column x=11 has raw_h=6 -> [14, 20) allowed, smoothed=5.2 -> top row 14 has soft fractional alpha.
+        let top_a = bytes[14 * stride + 11 * 4 + 3];
+        let body_a = bytes[16 * stride + 11 * 4 + 3];
+        assert!(
+            top_a > 0 && top_a < body_a,
+            "expected anti-aliased fractional top crest alpha (top={top_a}, body={body_a})"
+        );
+        // Row 13 above raw_h=6 remains strictly transparent.
+        assert_eq!(bytes[13 * stride + 11 * 4 + 3], 0);
+    }
+
+    #[test]
+    fn shading_transitions_from_white_crest_to_cool_winter_blue_base() {
+        let screen = Rect::new(0, 0, 48, 48);
+        let stride = 48 * 4;
+        let mut bytes = vec![0u8; 48 * stride];
+
+        let heights = [14u8; 24];
+        let drift = DriftSegment {
+            owner: WindowId(3),
+            x0: 12,
+            y: 36,
+            contour_start: 0,
+            contour_len: heights.len() as u32,
+        };
+
+        draw_sculpted_drift(
+            &drift,
+            &heights,
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut bytes,
+            },
+        );
+
+        assert_premul_invariant(&bytes);
+        let x = 20usize;
+        let crest = &bytes[22 * stride + x * 4..22 * stride + x * 4 + 4];
+        let base = &bytes[35 * stride + x * 4..35 * stride + x * 4 + 4];
+        // Unpremultiply or compare red channel directly: crest is bright neutral white, base is cooler blue (b > g > r).
+        assert!(
+            crest[2] > base[2],
+            "expected crest red ({}) > base red ({})",
+            crest[2],
+            base[2]
+        );
+        assert!(
+            base[0] > base[1] && base[1] > base[2],
+            "expected cool winter-blue base (B={} > G={} > R={})",
+            base[0],
+            base[1],
+            base[2]
+        );
+    }
+
+    #[test]
+    fn extreme_bounds_and_row_padding_remain_safe() {
+        let screen = Rect::new(-500, -500, -468, -468); // 32x32
+        let stride = 32 * 4 + 16;
+        let mut bytes = vec![0x5Au8; 32 * stride];
+        for y in 0..32 {
+            let start = y * stride;
+            bytes[start..start + 32 * 4].fill(0);
+        }
+
+        let heights = [12u8; 20];
+        let clipped = DriftSegment {
+            owner: WindowId(4),
+            x0: -510,
+            y: -492,
+            contour_start: 0,
+            contour_len: heights.len() as u32,
+        };
+        let extreme_min = DriftSegment {
+            owner: WindowId(5),
+            x0: i32::MIN,
+            y: i32::MIN,
+            contour_start: 0,
+            contour_len: heights.len() as u32,
+        };
+        let extreme_max = DriftSegment {
+            owner: WindowId(6),
+            x0: i32::MAX - 5,
+            y: i32::MAX,
+            contour_start: 0,
+            contour_len: heights.len() as u32,
+        };
+
+        for seg in [&clipped, &extreme_min, &extreme_max] {
+            draw_sculpted_drift(
+                seg,
+                &heights,
+                &mut BgraTarget {
+                    screen,
+                    stride,
+                    bytes: &mut bytes,
+                },
+            );
+        }
+
+        for y in 0..32 {
+            let pad_start = y * stride + 32 * 4;
+            assert!(bytes[pad_start..pad_start + 16].iter().all(|&b| b == 0x5A));
+            assert_premul_invariant(&bytes[y * stride..pad_start]);
+        }
+
+        // Invalid undersized buffer fails closed without panic.
+        let mut tiny = [0xEEu8; 8];
+        draw_sculpted_drift(
+            &clipped,
+            &heights,
+            &mut BgraTarget {
+                screen: Rect::new(0, 0, 8, 8),
+                stride: 32,
+                bytes: &mut tiny,
+            },
+        );
+        assert_eq!(tiny, [0xEE; 8]);
+    }
+
+    #[test]
+    fn thicker_crests_produce_deterministic_sparkle_highlights() {
+        let screen = Rect::new(0, 0, 128, 32);
+        let stride = 128 * 4;
+        let thick_heights = [10u8; 128];
+        let thin_heights = [4u8; 128];
+
+        let drift_thick = DriftSegment {
+            owner: WindowId(7),
+            x0: 0,
+            y: 24,
+            contour_start: 0,
+            contour_len: thick_heights.len() as u32,
+        };
+        let drift_thin = DriftSegment {
+            contour_len: thin_heights.len() as u32,
+            ..drift_thick
+        };
+
+        let mut thick_a = vec![0u8; 32 * stride];
+        let mut thick_b = vec![0u8; 32 * stride];
+        let mut thin = vec![0u8; 32 * stride];
+
+        draw_sculpted_drift(
+            &drift_thick,
+            &thick_heights,
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut thick_a,
+            },
+        );
+        draw_sculpted_drift(
+            &drift_thick,
+            &thick_heights,
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut thick_b,
+            },
+        );
+        draw_sculpted_drift(
+            &drift_thin,
+            &thin_heights,
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut thin,
+            },
+        );
+
+        assert_eq!(thick_a, thick_b);
+        assert_premul_invariant(&thick_a);
+        assert_premul_invariant(&thin);
+
+        let thick_crest_sparkles = (0..128)
+            .filter(|&x| thick_a[14 * stride + x * 4 + 3] >= 252)
+            .count();
+        let thin_crest_sparkles = (0..128)
+            .filter(|&x| thin[20 * stride + x * 4 + 3] >= 252)
+            .count();
+
+        assert!(
+            thick_crest_sparkles > 0,
+            "expected deterministic sparkle glints on thick drift crest"
+        );
+        assert_eq!(
+            thin_crest_sparkles, 0,
+            "thin drift crest (h < 6) must not trigger sparkle highlights"
+        );
+    }
+}
