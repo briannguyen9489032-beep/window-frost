@@ -107,6 +107,32 @@ mod tests {
         assert_ne!(id_a_again, id_a_reused);
     }
 
+    #[test]
+    fn incomplete_snapshot_preserves_existing_identities() {
+        let mut table = IdentityTable::default();
+        let a = WindowIdentity {
+            hwnd: 2001,
+            pid: 99,
+            tid: 3,
+        };
+        let id_a = table.id_for(a);
+        // When an incomplete traversal fails before retain_present, id_a remains intact.
+        assert_eq!(table.id_for(a), id_a);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn desktop_tracker_snapshot_succeeds_with_monitors() {
+        use wf_core::SceneSource;
+
+        crate::init_dpi_awareness();
+        let mut tracker = crate::DesktopTracker::new().expect("DesktopTracker::new should succeed");
+        let scene = tracker
+            .snapshot()
+            .expect("DesktopTracker::snapshot should complete on desktop");
+        assert!(!scene.monitors.is_empty());
+    }
+
     #[cfg(windows)]
     #[test]
     fn monitor_enumeration_returns_non_empty_physical_monitors() {

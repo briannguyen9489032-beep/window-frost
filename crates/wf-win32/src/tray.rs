@@ -1,5 +1,7 @@
 //! Hidden top-level tray icon host (NotifyIcon v4, Pause/Resume + Quit menu).
 
+use wf_core::Rect;
+
 /// User or desktop event delivered by [`TrayHost`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
@@ -13,18 +15,31 @@ pub const fn decode_tray_event(lparam: isize) -> u32 {
     (lparam as usize & 0xFFFF) as u32
 }
 
-/// Decodes signed screen coordinates from `WPARAM` (`WM_CONTEXTMENU` / NotifyIcon v4).
-pub const fn decode_signed_wparam_point(wparam: usize) -> (i32, i32) {
-    let x = ((wparam & 0xFFFF) as u16 as i16) as i32;
-    let y = (((wparam >> 16) & 0xFFFF) as u16 as i16) as i32;
-    (x, y)
+/// Chooses the popup menu anchor point in signed screen coordinates.
+///
+/// Uses `cursor` when it falls inside `icon_rect` (mouse click on the icon);
+/// otherwise anchors at the tray icon rect's top-center (keyboard activation),
+/// falling back to `cursor` or `(0, 0)` only when no icon rect is available.
+pub fn choose_menu_anchor(icon_rect: Option<Rect>, cursor: Option<(i32, i32)>) -> (i32, i32) {
+    if let Some(rect) = icon_rect.filter(|r| !r.is_empty()) {
+        if let Some((cx, cy)) = cursor
+            && rect.contains(cx, cy)
+        {
+            return (cx, cy);
+        }
+        let center_x = rect.left + (rect.width() / 2);
+        return (center_x, rect.top);
+    }
+    cursor.unwrap_or((0, 0))
 }
 
 #[cfg(windows)]
 mod imp {
+    use std::cell::RefCell;
     use std::ffi::c_void;
     use std::sync::Once;
 
+    use wf_core::Rect;
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateCompatibleDC, CreateDIBSection,
@@ -46,7 +61,7 @@ mod imp {
     };
     use windows::core::{PCWSTR, w};
 
-    use super::{TrayCommand, decode_signed_wparam_point, decode_tray_event};
+    use super::{TrayCommand, choose_menu_anchor, decode_tray_event};
     use crate::error::Win32Error;
 
     const TRAY_CLASS_NAME: PCWSTR = w!("WindowFrostTrayOwnerClass");
@@ -66,138 +81,147 @@ mod imp {
         icon: HICON,
     }
 
-    impl TrayState {
-        fn build_nid(&self, hwnd: HWND) -> NOTIFYICONDATAW {
-            let mut nid = NOTIFYICONDATAW {
-                cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-                hWnd: hwnd,
-                uID: TRAY_ICON_ID,
-                uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
-                uCallbackMessage: WM_TRAY_CALLBACK,
-                hIcon: self.icon,
-                ..Default::default()
-            };
-            let tip = if self.paused {
-                "Window Frost (Paused)"
-            } else {
-                "Window Frost"
-            };
-            copy_wide_into(&mut nid.szTip, tip);
-            nid
-        }
+    struct MenuOpenGuard<'a>(&'a RefCell<TrayState>);
 
-        fn add_icon(&self, hwnd: HWND) {
-            let mut nid = self.build_nid(hwnd);
-            unsafe {
-                let _ = Shell_NotifyIconW(NIM_ADD, &nid);
-                nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-                let _ = Shell_NotifyIconW(NIM_SETVERSION, &nid);
-            }
-        }
-
-        fn update_tip(&self, hwnd: HWND) {
-            let mut nid = NOTIFYICONDATAW {
-                cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-                hWnd: hwnd,
-                uID: TRAY_ICON_ID,
-                uFlags: NIF_TIP | NIF_SHOWTIP,
-                ..Default::default()
-            };
-            let tip = if self.paused {
-                "Window Frost (Paused)"
-            } else {
-                "Window Frost"
-            };
-            copy_wide_into(&mut nid.szTip, tip);
-            unsafe {
-                let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
-            }
-        }
-
-        fn show_menu(&mut self, hwnd: HWND, event: u32, wparam: WPARAM) {
-            if self.menu_open {
-                return;
-            }
-            self.menu_open = true;
-
-            let anchor = resolve_menu_anchor(hwnd, event, wparam);
-            if let Ok(menu) = unsafe { CreatePopupMenu() } {
-                let toggle_label = if self.paused {
-                    w!("Resume Snowfall")
-                } else {
-                    w!("Pause Snowfall")
-                };
-                unsafe {
-                    let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE_PAUSE as usize, toggle_label);
-                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                    let _ =
-                        AppendMenuW(menu, MF_STRING, MENU_QUIT as usize, w!("Quit Window Frost"));
-                    let _ = SetForegroundWindow(hwnd);
-                }
-
-                let selected = unsafe {
-                    TrackPopupMenuEx(
-                        menu,
-                        (TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON).0,
-                        anchor.x,
-                        anchor.y,
-                        hwnd,
-                        None,
-                    )
-                };
-
-                unsafe {
-                    let _ = DestroyMenu(menu);
-                    let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-                }
-
-                let nid_focus = NOTIFYICONDATAW {
-                    cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-                    hWnd: hwnd,
-                    uID: TRAY_ICON_ID,
-                    ..Default::default()
-                };
-                unsafe {
-                    let _ = Shell_NotifyIconW(NIM_SETFOCUS, &nid_focus);
-                }
-
-                if selected.0 as u32 == MENU_TOGGLE_PAUSE {
-                    self.commands.push(TrayCommand::TogglePause);
-                } else if selected.0 as u32 == MENU_QUIT {
-                    self.commands.push(TrayCommand::Quit);
-                }
-            }
-
-            self.menu_open = false;
+    impl Drop for MenuOpenGuard<'_> {
+        fn drop(&mut self) {
+            self.0.borrow_mut().menu_open = false;
         }
     }
 
-    fn resolve_menu_anchor(hwnd: HWND, event: u32, wparam: WPARAM) -> POINT {
-        if event == NIN_KEYSELECT_MSG || event == NIN_SELECT {
-            let ident = NOTIFYICONIDENTIFIER {
-                cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
+    fn build_full_nid(hwnd: HWND, icon: HICON, paused: bool) -> NOTIFYICONDATAW {
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_ID,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
+            uCallbackMessage: WM_TRAY_CALLBACK,
+            hIcon: icon,
+            ..Default::default()
+        };
+        let tip = if paused {
+            "Window Frost (Paused)"
+        } else {
+            "Window Frost"
+        };
+        copy_wide_into(&mut nid.szTip, tip);
+        nid
+    }
+
+    fn add_tray_icon(hwnd: HWND, icon: HICON, paused: bool) -> Result<(), Win32Error> {
+        let mut nid = build_full_nid(hwnd, icon, paused);
+        if !unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() } {
+            return Err(Win32Error::last_error("Shell_NotifyIconW(NIM_ADD) failed"));
+        }
+        nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+        if !unsafe { Shell_NotifyIconW(NIM_SETVERSION, &nid).as_bool() } {
+            let err = Win32Error::last_error("Shell_NotifyIconW(NIM_SETVERSION) failed");
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn update_tray_tip(hwnd: HWND, paused: bool) {
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_ID,
+            uFlags: NIF_TIP | NIF_SHOWTIP,
+            ..Default::default()
+        };
+        let tip = if paused {
+            "Window Frost (Paused)"
+        } else {
+            "Window Frost"
+        };
+        copy_wide_into(&mut nid.szTip, tip);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
+    fn resolve_menu_anchor(hwnd: HWND) -> POINT {
+        let ident = NOTIFYICONIDENTIFIER {
+            cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_ID,
+            ..Default::default()
+        };
+        let icon_rect = unsafe { Shell_NotifyIconGetRect(&ident) }
+            .ok()
+            .map(|r| Rect::new(r.left, r.top, r.right, r.bottom));
+
+        let mut cursor_pt = POINT::default();
+        let cursor = if unsafe { GetCursorPos(&mut cursor_pt).is_ok() } {
+            Some((cursor_pt.x, cursor_pt.y))
+        } else {
+            None
+        };
+
+        let (x, y) = choose_menu_anchor(icon_rect, cursor);
+        POINT { x, y }
+    }
+
+    fn show_menu(hwnd: HWND, cell: &RefCell<TrayState>) {
+        let paused = {
+            let mut st = cell.borrow_mut();
+            if st.menu_open {
+                return;
+            }
+            st.menu_open = true;
+            st.paused
+        };
+        let _guard = MenuOpenGuard(cell);
+
+        let anchor = resolve_menu_anchor(hwnd);
+        if let Ok(menu) = unsafe { CreatePopupMenu() } {
+            let toggle_label = if paused {
+                w!("Resume Snowfall")
+            } else {
+                w!("Pause Snowfall")
+            };
+            unsafe {
+                let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE_PAUSE as usize, toggle_label);
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT as usize, w!("Quit Window Frost"));
+                let _ = SetForegroundWindow(hwnd);
+            }
+
+            let selected = unsafe {
+                TrackPopupMenuEx(
+                    menu,
+                    (TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON).0,
+                    anchor.x,
+                    anchor.y,
+                    hwnd,
+                    None,
+                )
+            };
+
+            unsafe {
+                let _ = DestroyMenu(menu);
+                let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+            }
+
+            let nid_focus = NOTIFYICONDATAW {
+                cbSize: size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: hwnd,
                 uID: TRAY_ICON_ID,
                 ..Default::default()
             };
-            if let Ok(rect) = unsafe { Shell_NotifyIconGetRect(&ident) } {
-                return POINT {
-                    x: (rect.left + rect.right) / 2,
-                    y: rect.top,
-                };
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_SETFOCUS, &nid_focus);
+            }
+
+            if selected.0 as u32 == MENU_TOGGLE_PAUSE {
+                cell.borrow_mut().commands.push(TrayCommand::TogglePause);
+            } else if selected.0 as u32 == MENU_QUIT {
+                cell.borrow_mut().commands.push(TrayCommand::Quit);
             }
         }
-
-        let (wx, wy) = decode_signed_wparam_point(wparam.0);
-        if event == WM_CONTEXTMENU && (wx != 0 || wy != 0) {
-            return POINT { x: wx, y: wy };
-        }
-
-        let mut pt = POINT::default();
-        if unsafe { GetCursorPos(&mut pt).is_ok() } {
-            return pt;
-        }
-        POINT { x: wx, y: wy }
     }
 
     unsafe extern "system" fn tray_wndproc(
@@ -212,14 +236,20 @@ mod imp {
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
 
-        let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut TrayState;
-        if state_ptr.is_null() {
+        let cell_ptr =
+            unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<TrayState>;
+        if cell_ptr.is_null() {
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
-        let state = unsafe { &mut *state_ptr };
+        let cell = unsafe { &*cell_ptr };
 
-        if msg == state.taskbar_created_msg && state.taskbar_created_msg != 0 {
-            state.add_icon(hwnd);
+        let taskbar_created_msg = cell.borrow().taskbar_created_msg;
+        if msg == taskbar_created_msg && taskbar_created_msg != 0 {
+            let (icon, paused) = {
+                let st = cell.borrow();
+                (st.icon, st.paused)
+            };
+            let _ = add_tray_icon(hwnd, icon, paused);
             return LRESULT(0);
         }
 
@@ -230,12 +260,12 @@ mod imp {
                     event,
                     WM_CONTEXTMENU | WM_RBUTTONUP | NIN_KEYSELECT_MSG | NIN_SELECT
                 ) {
-                    state.show_menu(hwnd, event, wparam);
+                    show_menu(hwnd, cell);
                 }
                 LRESULT(0)
             }
             WM_DISPLAYCHANGE | WM_DPICHANGED => {
-                state.commands.push(TrayCommand::DisplayChanged);
+                cell.borrow_mut().commands.push(TrayCommand::DisplayChanged);
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
             _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -357,7 +387,7 @@ mod imp {
     /// Hidden top-level owner window managing the Windows system tray icon and menu.
     pub struct TrayHost {
         hwnd: HWND,
-        state: Box<TrayState>,
+        state: Box<RefCell<TrayState>>,
     }
 
     impl TrayHost {
@@ -366,14 +396,14 @@ mod imp {
             let hinstance = ensure_tray_class()?;
             let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
             let icon = create_frost_icon()?;
-            let mut state = Box::new(TrayState {
+            let state = Box::new(RefCell::new(TrayState {
                 commands: Vec::new(),
                 paused: false,
                 menu_open: false,
                 taskbar_created_msg,
                 icon,
-            });
-            let state_ptr: *mut TrayState = &mut *state;
+            }));
+            let state_ptr: *const RefCell<TrayState> = &*state;
 
             // Hidden top-level window (NOT HWND_MESSAGE) so broadcasts like TaskbarCreated arrive.
             let hwnd = unsafe {
@@ -399,24 +429,38 @@ mod imp {
                 Win32Error::from_windows("CreateWindowExW(tray) failed", e)
             })?;
 
-            state.add_icon(hwnd);
+            if let Err(err) = add_tray_icon(hwnd, icon, false) {
+                unsafe {
+                    let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    let _ = DestroyWindow(hwnd);
+                    let _ = DestroyIcon(icon);
+                }
+                return Err(err);
+            }
+
             Ok(Self { hwnd, state })
         }
 
         /// Drains pending tray and display commands.
         pub fn take_commands(&mut self) -> Vec<TrayCommand> {
-            std::mem::take(&mut self.state.commands)
+            std::mem::take(&mut self.state.borrow_mut().commands)
         }
 
         /// Updates the tray tooltip and menu pause/resume state.
         pub fn set_paused(&mut self, paused: bool) {
-            self.state.paused = paused;
-            self.state.update_tip(self.hwnd);
+            self.state.borrow_mut().paused = paused;
+            update_tray_tip(self.hwnd, paused);
         }
     }
 
     impl Drop for TrayHost {
         fn drop(&mut self) {
+            let icon = {
+                let mut st = self.state.borrow_mut();
+                let ic = st.icon;
+                st.icon = HICON::default();
+                ic
+            };
             let nid = NOTIFYICONDATAW {
                 cbSize: size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: self.hwnd,
@@ -430,9 +474,8 @@ mod imp {
                     let _ = DestroyWindow(self.hwnd);
                     self.hwnd = HWND::default();
                 }
-                if !self.state.icon.0.is_null() {
-                    let _ = DestroyIcon(self.state.icon);
-                    self.state.icon = HICON::default();
+                if !icon.0.is_null() {
+                    let _ = DestroyIcon(icon);
                 }
             }
         }
@@ -463,17 +506,30 @@ impl TrayHost {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_signed_wparam_point, decode_tray_event};
+    use wf_core::Rect;
+
+    use super::{choose_menu_anchor, decode_tray_event};
 
     #[test]
-    fn decodes_loword_tray_event_and_signed_menu_coords() {
+    fn decodes_loword_tray_event_and_chooses_icon_rect_or_cursor_anchor() {
         let lparam = ((0x0042isize) << 16) | 0x007B;
         assert_eq!(decode_tray_event(lparam), 0x007B);
 
-        // Negative left-monitor coordinates packed into 16-bit halves of WPARAM.
-        let x: i16 = -640;
-        let y: i16 = -120;
-        let wparam = ((y as u16 as usize) << 16) | (x as u16 as usize);
-        assert_eq!(decode_signed_wparam_point(wparam), (-640, -120));
+        let icon = Rect::new(1780, 1040, 1804, 1080);
+        // Mouse click inside icon rect uses exact cursor position.
+        assert_eq!(
+            choose_menu_anchor(Some(icon), Some((1790, 1060))),
+            (1790, 1060)
+        );
+        // Keyboard shortcut (cursor elsewhere) anchors to top-center of icon rect.
+        assert_eq!(
+            choose_menu_anchor(Some(icon), Some((200, 200))),
+            (1792, 1040)
+        );
+        // Negative-origin left-monitor tray icon preserves signed coordinates.
+        let left_icon = Rect::new(-160, 1040, -120, 1080);
+        assert_eq!(choose_menu_anchor(Some(left_icon), None), (-140, 1040));
+        // Missing icon rect falls back to cursor.
+        assert_eq!(choose_menu_anchor(None, Some((300, 400))), (300, 400));
     }
 }

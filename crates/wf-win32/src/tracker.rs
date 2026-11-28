@@ -149,6 +149,8 @@ mod imp {
             desktop: HWND,
             shell: HWND,
         ) -> Result<Vec<(WindowIdentity, Rect, bool)>, Win32Error> {
+            use windows::Win32::Foundation::WIN32_ERROR;
+
             let mut visited: HashSet<isize> = HashSet::with_capacity(256);
             let mut collected: Vec<(WindowIdentity, Rect, bool)> = Vec::with_capacity(64);
 
@@ -156,15 +158,33 @@ mod imp {
                 visited.clear();
                 collected.clear();
 
-                let mut current = unsafe { GetTopWindow(None) }.ok();
+                unsafe { SetLastError(WIN32_ERROR(0)) };
+                let mut completed = false;
                 let mut retry = false;
+                let mut current = match unsafe { GetTopWindow(None) } {
+                    Ok(hwnd) if !hwnd.0.is_null() => Some(hwnd),
+                    Ok(_) => {
+                        completed = true;
+                        None
+                    }
+                    Err(e) => {
+                        let last = unsafe { GetLastError() };
+                        if e.code().0 == 0 || last == WIN32_ERROR(0) {
+                            completed = true;
+                        } else if attempt + 1 < MAX_TRAVERSAL_RETRIES {
+                            retry = true;
+                        }
+                        None
+                    }
+                };
 
                 while let Some(hwnd) = current {
                     if visited.len() >= MAX_TRAVERSAL_STEPS || !visited.insert(hwnd.0 as isize) {
+                        completed = false;
                         break;
                     }
 
-                    unsafe { SetLastError(windows::Win32::Foundation::WIN32_ERROR(0)) };
+                    unsafe { SetLastError(WIN32_ERROR(0)) };
                     let mut pid = 0u32;
                     let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
                     if tid == 0 {
@@ -172,8 +192,9 @@ mod imp {
                         if err == ERROR_INVALID_WINDOW_HANDLE && attempt + 1 < MAX_TRAVERSAL_RETRIES
                         {
                             retry = true;
-                            break;
                         }
+                        completed = false;
+                        break;
                     } else if let Some((rect, can_settle)) =
                         self.inspect_window(hwnd, pid, desktop, shell)
                     {
@@ -188,13 +209,18 @@ mod imp {
                         ));
                     }
 
-                    unsafe { SetLastError(windows::Win32::Foundation::WIN32_ERROR(0)) };
+                    unsafe { SetLastError(WIN32_ERROR(0)) };
                     match unsafe { GetWindow(hwnd, GW_HWNDNEXT) } {
-                        Ok(next) => current = Some(next),
+                        Ok(next) if !next.0.is_null() => current = Some(next),
+                        Ok(_) => {
+                            completed = true;
+                            break;
+                        }
                         Err(e) => {
-                            if e.code() == ERROR_INVALID_WINDOW_HANDLE.into()
-                                && attempt + 1 < MAX_TRAVERSAL_RETRIES
-                            {
+                            let last = unsafe { GetLastError() };
+                            if e.code().0 == 0 || last == WIN32_ERROR(0) {
+                                completed = true;
+                            } else if attempt + 1 < MAX_TRAVERSAL_RETRIES {
                                 retry = true;
                             }
                             break;
@@ -202,12 +228,18 @@ mod imp {
                     }
                 }
 
-                if !retry {
+                if completed {
                     return Ok(collected);
+                }
+                if !retry {
+                    break;
                 }
             }
 
-            Ok(collected)
+            Err(Win32Error::new(
+                "traverse_top_level",
+                "incomplete z-order traversal; retaining prior scene",
+            ))
         }
 
         fn inspect_window(
