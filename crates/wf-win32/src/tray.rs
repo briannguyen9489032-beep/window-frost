@@ -1,6 +1,6 @@
 //! Hidden top-level tray icon host (NotifyIcon v4, weather preset, settings, pause, quit).
 
-use wf_core::{Command, Rect, WeatherPreset};
+use wf_core::{Command, Rect, WeatherPreset, WinterTheme};
 
 /// User or desktop event delivered by [`TrayHost`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -13,10 +13,18 @@ const MENU_TOGGLE_PAUSE: u32 = 1001;
 const MENU_QUIT: u32 = 1002;
 const MENU_CLEAR_SNOW: u32 = 1003;
 const MENU_OPEN_SETTINGS: u32 = 1004;
+const MENU_TRIGGER_SNOWPLOW: u32 = 1005;
+const MENU_TRIGGER_SNOWMAN: u32 = 1006;
+const MENU_SHAKE_ALL_SNOW: u32 = 1007;
 const MENU_PRESET_LIGHT_FLURRY: u32 = 1101;
 const MENU_PRESET_GENTLE_SNOW: u32 = 1102;
 const MENU_PRESET_WINTER_STORM: u32 = 1103;
 const MENU_PRESET_BLIZZARD: u32 = 1104;
+const MENU_THEME_CLASSIC_FROST: u32 = 1201;
+const MENU_THEME_ARCTIC_AURORA: u32 = 1202;
+const MENU_THEME_MOONLIT_SILVER: u32 = 1203;
+const MENU_THEME_COZY_HEARTH: u32 = 1204;
+const MENU_THEME_HOLIDAY_SPARKLE: u32 = 1205;
 
 /// Decodes a tray context menu item ID into a canonical [`Command`].
 pub const fn decode_menu_command(menu_id: u32) -> Option<Command> {
@@ -25,10 +33,18 @@ pub const fn decode_menu_command(menu_id: u32) -> Option<Command> {
         MENU_QUIT => Some(Command::Quit),
         MENU_CLEAR_SNOW => Some(Command::ClearSnow),
         MENU_OPEN_SETTINGS => Some(Command::OpenSettings),
+        MENU_TRIGGER_SNOWPLOW => Some(Command::TriggerSnowplow),
+        MENU_TRIGGER_SNOWMAN => Some(Command::TriggerSnowman),
+        MENU_SHAKE_ALL_SNOW => Some(Command::ShakeAllSnow),
         MENU_PRESET_LIGHT_FLURRY => Some(Command::SetPreset(WeatherPreset::LightFlurry)),
         MENU_PRESET_GENTLE_SNOW => Some(Command::SetPreset(WeatherPreset::GentleSnow)),
         MENU_PRESET_WINTER_STORM => Some(Command::SetPreset(WeatherPreset::WinterStorm)),
         MENU_PRESET_BLIZZARD => Some(Command::SetPreset(WeatherPreset::Blizzard)),
+        MENU_THEME_CLASSIC_FROST => Some(Command::SetTheme(WinterTheme::ClassicFrost)),
+        MENU_THEME_ARCTIC_AURORA => Some(Command::SetTheme(WinterTheme::ArcticAurora)),
+        MENU_THEME_MOONLIT_SILVER => Some(Command::SetTheme(WinterTheme::MoonlitSilver)),
+        MENU_THEME_COZY_HEARTH => Some(Command::SetTheme(WinterTheme::CozyHearth)),
+        MENU_THEME_HOLIDAY_SPARKLE => Some(Command::SetTheme(WinterTheme::HolidaySparkle)),
         _ => None,
     }
 }
@@ -78,7 +94,7 @@ mod imp {
     use std::sync::Once;
     use std::time::{Duration, Instant};
 
-    use wf_core::{AppConfig, Command, Rect, WeatherPreset};
+    use wf_core::{AppConfig, Command, Rect, WeatherPreset, WinterTheme};
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateCompatibleDC, CreateDIBSection,
@@ -104,9 +120,11 @@ mod imp {
 
     use super::{
         MENU_CLEAR_SNOW, MENU_OPEN_SETTINGS, MENU_PRESET_BLIZZARD, MENU_PRESET_GENTLE_SNOW,
-        MENU_PRESET_LIGHT_FLURRY, MENU_PRESET_WINTER_STORM, MENU_QUIT, MENU_TOGGLE_PAUSE,
-        TrayCommand, choose_menu_anchor, decode_menu_command, decode_tray_event,
-        is_menu_trigger_event,
+        MENU_PRESET_LIGHT_FLURRY, MENU_PRESET_WINTER_STORM, MENU_QUIT, MENU_SHAKE_ALL_SNOW,
+        MENU_THEME_ARCTIC_AURORA, MENU_THEME_CLASSIC_FROST, MENU_THEME_COZY_HEARTH,
+        MENU_THEME_HOLIDAY_SPARKLE, MENU_THEME_MOONLIT_SILVER, MENU_TOGGLE_PAUSE,
+        MENU_TRIGGER_SNOWMAN, MENU_TRIGGER_SNOWPLOW, TrayCommand, choose_menu_anchor,
+        decode_menu_command, decode_tray_event, is_menu_trigger_event,
     };
     use crate::error::Win32Error;
 
@@ -121,6 +139,7 @@ mod imp {
         commands: Vec<TrayCommand>,
         paused: bool,
         active_preset: WeatherPreset,
+        active_theme: WinterTheme,
         menu_open: bool,
         menu_completed: bool,
         needs_reregister: bool,
@@ -135,6 +154,16 @@ mod imp {
             WeatherPreset::GentleSnow => MENU_PRESET_GENTLE_SNOW,
             WeatherPreset::WinterStorm => MENU_PRESET_WINTER_STORM,
             WeatherPreset::Blizzard => MENU_PRESET_BLIZZARD,
+        }
+    }
+
+    const fn theme_menu_id(theme: WinterTheme) -> u32 {
+        match theme {
+            WinterTheme::ClassicFrost => MENU_THEME_CLASSIC_FROST,
+            WinterTheme::ArcticAurora => MENU_THEME_ARCTIC_AURORA,
+            WinterTheme::MoonlitSilver => MENU_THEME_MOONLIT_SILVER,
+            WinterTheme::CozyHearth => MENU_THEME_COZY_HEARTH,
+            WinterTheme::HolidaySparkle => MENU_THEME_HOLIDAY_SPARKLE,
         }
     }
 
@@ -235,13 +264,13 @@ mod imp {
     }
 
     fn show_menu(hwnd: HWND, cell: &RefCell<TrayState>) {
-        let (paused, active_preset) = {
+        let (paused, active_preset, active_theme) = {
             let mut st = cell.borrow_mut();
             if st.menu_open {
                 return;
             }
             st.menu_open = true;
-            (st.paused, st.active_preset)
+            (st.paused, st.active_preset, st.active_theme)
         };
         let _guard = MenuOpenGuard(cell);
 
@@ -280,6 +309,38 @@ mod imp {
                 }
             }
 
+            // SAFETY: `CreatePopupMenu` creates the Winter Theme submenu.
+            if let Ok(theme_menu) = unsafe { CreatePopupMenu() } {
+                for theme in WinterTheme::ALL {
+                    let flags = MF_STRING
+                        | if theme == active_theme {
+                            MF_CHECKED
+                        } else {
+                            MF_UNCHECKED
+                        };
+                    let label_w = to_wide_null(theme.label());
+                    // SAFETY: `theme_menu` is valid and `label_w` is null-terminated UTF-16.
+                    unsafe {
+                        let _ = AppendMenuW(
+                            theme_menu,
+                            flags,
+                            theme_menu_id(theme) as usize,
+                            PCWSTR(label_w.as_ptr()),
+                        );
+                    }
+                }
+                // SAFETY: `menu` and `theme_menu` are valid popup menus on this thread.
+                let attached = unsafe {
+                    AppendMenuW(menu, MF_POPUP, theme_menu.0 as usize, w!("Winter Theme"))
+                };
+                if attached.is_err() {
+                    // SAFETY: `theme_menu` was not attached to `menu`, so destroy it to avoid leaking.
+                    unsafe {
+                        let _ = DestroyMenu(theme_menu);
+                    }
+                }
+            }
+
             let toggle_label = if paused {
                 w!("Resume Snowfall")
             } else {
@@ -287,14 +348,33 @@ mod imp {
             };
             // SAFETY: `menu` is a valid popup menu and `hwnd` is our tray owner window.
             unsafe {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    MENU_TRIGGER_SNOWPLOW as usize,
+                    w!("Send Snowplow"),
+                );
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    MENU_TRIGGER_SNOWMAN as usize,
+                    w!("Build Snowman"),
+                );
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    MENU_SHAKE_ALL_SNOW as usize,
+                    w!("Shake All Snow"),
+                );
                 let _ = AppendMenuW(menu, MF_STRING, MENU_CLEAR_SNOW as usize, w!("Clear Snow"));
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                 let _ = AppendMenuW(
                     menu,
                     MF_STRING,
                     MENU_OPEN_SETTINGS as usize,
                     w!("Settings..."),
                 );
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                 let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE_PAUSE as usize, toggle_label);
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                 let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT as usize, w!("Quit Window Frost"));
@@ -332,8 +412,10 @@ mod imp {
 
             if let Some(cmd) = decode_menu_command(selected.0 as u32) {
                 let mut st = cell.borrow_mut();
-                if let Command::SetPreset(preset) = cmd {
-                    st.active_preset = preset;
+                match cmd {
+                    Command::SetPreset(preset) => st.active_preset = preset,
+                    Command::SetTheme(theme) => st.active_theme = theme,
+                    _ => {}
                 }
                 st.commands.push(TrayCommand::App(cmd));
             }
@@ -465,9 +547,26 @@ mod imp {
         Ok(hinstance)
     }
 
-    /// Creates an original 16x16 frost crystal `HICON` programmatically.
+    fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+        let abx = bx - ax;
+        let aby = by - ay;
+        let len_sq = abx * abx + aby * aby;
+        if len_sq <= f32::EPSILON {
+            let dx = px - ax;
+            let dy = py - ay;
+            return (dx * dx + dy * dy).sqrt();
+        }
+        let t = (((px - ax) * abx + (py - ay) * aby) / len_sq).clamp(0.0, 1.0);
+        let cx = ax + abx * t;
+        let cy = ay + aby * t;
+        let dx = px - cx;
+        let dy = py - cy;
+        (dx * dx + dy * dy).sqrt()
+    }
+
+    /// Creates an original 32x32 anti-aliased 6-pointed frost crystal `HICON` programmatically.
     fn create_frost_icon() -> Result<HICON, Win32Error> {
-        const SIZE: i32 = 16;
+        const SIZE: i32 = 32;
         // SAFETY: Passing `None` creates a screen-compatible memory DC owned by this function.
         let mem_dc = unsafe { CreateCompatibleDC(None) };
         if mem_dc.0.is_null() {
@@ -488,7 +587,7 @@ mod imp {
         };
 
         let mut raw_bits: *mut c_void = std::ptr::null_mut();
-        // SAFETY: `mem_dc` is valid, `bmi` describes a 16x16 32bpp top-down DIB, and `raw_bits`
+        // SAFETY: `mem_dc` is valid, `bmi` describes a 32x32 32bpp top-down DIB, and `raw_bits`
         // receives the allocated DIB buffer pointer.
         let color_bmp: HBITMAP = match unsafe {
             CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut raw_bits, None, 0)
@@ -515,33 +614,42 @@ mod imp {
             ));
         }
 
-        // SAFETY: `CreateDIBSection` succeeded with non-null `raw_bits` for a 16x16 32bpp DIB
-        // (`16 * 16 * 4` bytes), exclusively accessed here while `color_bmp` is alive.
+        // SAFETY: `CreateDIBSection` succeeded with non-null `raw_bits` for a 32x32 32bpp DIB
+        // (`32 * 32 * 4` bytes), exclusively accessed here while `color_bmp` is alive.
         let pixels = unsafe {
             std::slice::from_raw_parts_mut(raw_bits.cast::<u8>(), (SIZE * SIZE * 4) as usize)
         };
+        let sector = std::f32::consts::FRAC_PI_3;
+        let half_sector = std::f32::consts::FRAC_PI_6;
         for y in 0..SIZE {
             for x in 0..SIZE {
-                let dx = (x as f32 + 0.5) - 8.0;
-                let dy = (y as f32 + 0.5) - 8.0;
+                let dx = (x as f32 + 0.5) - 16.0;
+                let dy = (y as f32 + 0.5) - 16.0;
                 let r = (dx * dx + dy * dy).sqrt();
-                let on_axis = dx.abs() < 1.1 || dy.abs() < 1.1 || (dx.abs() - dy.abs()).abs() < 1.1;
-                let alpha = if r <= 6.8 && (on_axis || r <= 2.4) {
-                    ((1.0 - (r / 7.5).clamp(0.0, 1.0) * 0.25) * 255.0).round() as u8
-                } else {
-                    0
-                };
+                let a = (dy.atan2(dx).rem_euclid(sector) - half_sector).abs();
+                let u = r * a.cos();
+                let v = r * a.sin();
+
+                let d_arm = dist_to_segment(u, v, 0.0, 0.0, 13.4, 0.0) - 1.12;
+                let d_inner_branch = dist_to_segment(u, v, 5.1, 0.0, 7.5, 4.1) - 0.85;
+                let d_outer_branch = dist_to_segment(u, v, 8.9, 0.0, 10.9, 3.4) - 0.80;
+                let d_core = (u * 0.866_025_4 + v * 0.5) - 2.65;
+
+                let sdf = d_arm.min(d_inner_branch).min(d_outer_branch).min(d_core);
+                let cov = (0.75 - sdf).clamp(0.0, 1.0);
+                let alpha = (cov * 255.0).round() as u8;
+                let tip_t = (r / 14.0).clamp(0.0, 1.0);
                 let idx = ((y * SIZE + x) * 4) as usize;
-                // BGRA ice-white crystal
+                // BGRA ice-white crystal with crisp pale-cyan tips
                 pixels[idx] = 255;
-                pixels[idx + 1] = 240;
-                pixels[idx + 2] = 215;
+                pixels[idx + 1] = (248.0 - tip_t * 14.0).round() as u8;
+                pixels[idx + 2] = (234.0 - tip_t * 32.0).round() as u8;
                 pixels[idx + 3] = alpha;
             }
         }
 
-        let mask_bits = [0u8; 32]; // 16x16 monochrome mask (2 bytes stride * 16 rows)
-        // SAFETY: `mask_bits` is a 32-byte array matching a 16x16 1bpp mask (2-byte stride * 16 rows).
+        let mask_bits = [0u8; 128]; // 32x32 monochrome mask (4 bytes stride * 32 rows)
+        // SAFETY: `mask_bits` is a 128-byte array matching a 32x32 1bpp mask (4-byte stride * 32 rows).
         let mask_bmp = unsafe { CreateBitmap(SIZE, SIZE, 1, 1, Some(mask_bits.as_ptr().cast())) };
         let icon_info = ICONINFO {
             fIcon: true.into(),
@@ -591,6 +699,7 @@ mod imp {
                     commands: Vec::new(),
                     paused: false,
                     active_preset: WeatherPreset::default(),
+                    active_theme: WinterTheme::default(),
                     menu_open: false,
                     menu_completed: false,
                     needs_reregister: false,
@@ -718,7 +827,9 @@ mod imp {
             }
             // SAFETY: `self.state` remains valid until `TrayHost::drop`.
             let cell = unsafe { &*self.state };
-            cell.borrow_mut().active_preset = cfg.preset;
+            let mut st = cell.borrow_mut();
+            st.active_preset = cfg.preset;
+            st.active_theme = cfg.theme;
         }
     }
 
@@ -800,7 +911,7 @@ impl TrayHost {
 
 #[cfg(test)]
 mod tests {
-    use wf_core::{Command, Rect, WeatherPreset};
+    use wf_core::{Command, Rect, WeatherPreset, WinterTheme};
 
     use super::{
         choose_menu_anchor, decode_menu_command, decode_tray_event, is_menu_trigger_event,
@@ -844,6 +955,9 @@ mod tests {
         assert_eq!(decode_menu_command(1002), Some(Command::Quit));
         assert_eq!(decode_menu_command(1003), Some(Command::ClearSnow));
         assert_eq!(decode_menu_command(1004), Some(Command::OpenSettings));
+        assert_eq!(decode_menu_command(1005), Some(Command::TriggerSnowplow));
+        assert_eq!(decode_menu_command(1006), Some(Command::TriggerSnowman));
+        assert_eq!(decode_menu_command(1007), Some(Command::ShakeAllSnow));
         assert_eq!(
             decode_menu_command(1101),
             Some(Command::SetPreset(WeatherPreset::LightFlurry))
@@ -860,12 +974,34 @@ mod tests {
             decode_menu_command(1104),
             Some(Command::SetPreset(WeatherPreset::Blizzard))
         );
+        assert_eq!(
+            decode_menu_command(1201),
+            Some(Command::SetTheme(WinterTheme::ClassicFrost))
+        );
+        assert_eq!(
+            decode_menu_command(1202),
+            Some(Command::SetTheme(WinterTheme::ArcticAurora))
+        );
+        assert_eq!(
+            decode_menu_command(1203),
+            Some(Command::SetTheme(WinterTheme::MoonlitSilver))
+        );
+        assert_eq!(
+            decode_menu_command(1204),
+            Some(Command::SetTheme(WinterTheme::CozyHearth))
+        );
+        assert_eq!(
+            decode_menu_command(1205),
+            Some(Command::SetTheme(WinterTheme::HolidaySparkle))
+        );
 
         assert_eq!(decode_menu_command(0), None);
         assert_eq!(decode_menu_command(1000), None);
-        assert_eq!(decode_menu_command(1005), None);
+        assert_eq!(decode_menu_command(1008), None);
         assert_eq!(decode_menu_command(1100), None);
         assert_eq!(decode_menu_command(1105), None);
+        assert_eq!(decode_menu_command(1200), None);
+        assert_eq!(decode_menu_command(1206), None);
         assert_eq!(decode_menu_command(u32::MAX), None);
     }
 }

@@ -39,3 +39,36 @@ pub fn init_dpi_awareness() -> bool {
     });
     DPI_READY.load(Ordering::Acquire)
 }
+
+/// Returns the primary system display scale factor (`1.0` at 96 DPI), clamped to `1.0..=2.5`.
+///
+/// Falls back to `1.0` if the system DPI query returns `0` or on non-Windows hosts.
+pub fn primary_display_scale() -> f32 {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::HiDpi::GetDpiForSystem;
+        // SAFETY: `GetDpiForSystem` takes no pointers and returns the system DPI scalar.
+        let dpi = unsafe { GetDpiForSystem() };
+        if dpi == 0 {
+            1.0
+        } else {
+            (dpi as f32 / 96.0).clamp(1.0, 2.5)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        1.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::primary_display_scale;
+
+    #[test]
+    fn primary_display_scale_is_within_expected_bounds() {
+        let scale = primary_display_scale();
+        assert!(scale.is_finite());
+        assert!((1.0..=2.5).contains(&scale));
+    }
+}
