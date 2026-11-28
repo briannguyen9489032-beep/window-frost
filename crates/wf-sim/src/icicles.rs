@@ -10,14 +10,16 @@ use crate::rng::SplitMix64;
 pub const MAX_ICICLES: usize = 240;
 
 /// Default maximum downward icicle length in physical pixels.
-pub const DEFAULT_MAX_ICICLE_LENGTH: u16 = 38;
+pub const DEFAULT_MAX_ICICLE_LENGTH: u16 = 44;
 
 const MAX_SHARDS: usize = 240;
 const EDGE_INSET_PX: i32 = 6;
 const MIN_SPAN_WIDTH_PX: i32 = 14;
 const MIN_CLEARANCE_PX: u16 = 6;
-const MIN_ICICLE_SPACING_PX: f32 = 16.0;
-const SPAWN_RATE_PER_SEC: f32 = 16.0;
+const MIN_ICICLE_SPACING_PX: f32 = 10.0;
+const MAX_ICICLE_SPACING_PX: f32 = 36.0;
+const CLUSTER_RADIUS_PX: f32 = 64.0;
+const SPAWN_RATE_PER_SEC: f32 = 7.0;
 const MELT_RATE_PX_PER_SEC: f32 = 10.0;
 const SHARD_GRAVITY_PX_PER_SEC2: f32 = 340.0;
 const SHARD_TTL_SECS: f32 = 1.4;
@@ -277,6 +279,21 @@ impl IcicleEngine {
         self.slots.clear();
         self.shards.clear();
         self.spawn_accum = 0.0;
+    }
+
+    /// Updates the pause flag without requiring a full scene re-apply.
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+    }
+
+    /// Converts all currently attached icicles into falling shards when `!self.paused`.
+    pub fn snap_all_icicles(&mut self) {
+        if self.paused {
+            return;
+        }
+        for slot in self.slots.drain(..) {
+            Self::push_shard(&mut self.shards, &slot);
+        }
     }
 
     /// Returns the number of active attached icicles.
@@ -611,7 +628,7 @@ impl IcicleEngine {
         }
 
         let mut spawned = 0usize;
-        let attempts = budget * 4;
+        let attempts = budget * 6;
         for _ in 0..attempts {
             if spawned >= budget || self.slots.len() >= MAX_ICICLES {
                 break;
@@ -622,20 +639,75 @@ impl IcicleEngine {
             if hi <= lo {
                 continue;
             }
-            let x = rng.range_f32(lo, hi);
+
+            let span_slots: Vec<f32> = self
+                .slots
+                .iter()
+                .filter(|slot| {
+                    slot.owner == edge.owner
+                        && slot.root_y == edge.y
+                        && slot.x >= lo
+                        && slot.x <= hi
+                })
+                .map(|slot| slot.x)
+                .collect();
+
+            let cluster_anchors: Vec<f32> = span_slots
+                .iter()
+                .copied()
+                .filter(|&sx| {
+                    let neighbors = span_slots
+                        .iter()
+                        .filter(|&&ox| (ox - sx).abs() <= CLUSTER_RADIUS_PX)
+                        .count();
+                    neighbors < 5
+                })
+                .collect();
+
+            let (x, min_spacing) = if !cluster_anchors.is_empty() && rng.next_f32() < 0.55 {
+                let anchor_x = cluster_anchors[rng.range_usize(cluster_anchors.len())];
+                let side = if rng.next_u64() & 1 == 0 { -1.0 } else { 1.0 };
+                let offset = rng.range_f32(MIN_ICICLE_SPACING_PX, 22.0);
+                let candidate_x = anchor_x + side * offset;
+                if candidate_x < lo || candidate_x > hi {
+                    continue;
+                }
+                (candidate_x, MIN_ICICLE_SPACING_PX)
+            } else {
+                let span_width = hi - lo;
+                let edge_band = (span_width * 0.22).min(80.0);
+                let candidate_x = if edge_band > 2.0 && rng.next_f32() < 0.35 {
+                    if rng.next_u64() & 1 == 0 {
+                        rng.range_f32(lo, lo + edge_band)
+                    } else {
+                        rng.range_f32(hi - edge_band, hi)
+                    }
+                } else {
+                    rng.range_f32(lo, hi)
+                };
+                let variable_gap = rng.range_f32(MIN_ICICLE_SPACING_PX, MAX_ICICLE_SPACING_PX);
+                (candidate_x, variable_gap)
+            };
+
             let crowded = self.slots.iter().any(|slot| {
                 slot.owner == edge.owner
                     && slot.root_y == edge.y
-                    && (slot.x - x).abs() < MIN_ICICLE_SPACING_PX
+                    && (slot.x - x).abs() < min_spacing
             });
             if crowded {
                 continue;
             }
 
             let max_len = f32::from(edge.max_length);
-            let min_target = 10.0f32.min(max_len);
-            let target_length = rng.range_f32(min_target, max_len).max(min_target);
-            let root_width = rng.range_f32(3.5, 7.5).min((max_len * 0.45).max(3.5));
+            let min_target = 8.0f32.min(max_len);
+            let max_target = 44.0f32.min(max_len).max(min_target);
+            let target_length = rng.range_f32(min_target, max_target).max(min_target);
+            let length_frac = ((target_length - 8.0) / 36.0).clamp(0.0, 1.0);
+            let width_lo = 2.8 + 1.7 * length_frac;
+            let width_hi = 4.4 + 4.1 * length_frac;
+            let root_width = rng
+                .range_f32(width_lo, width_hi)
+                .min((max_len * 0.45).max(3.5));
 
             self.slots.push(IcicleSlot {
                 owner: edge.owner,

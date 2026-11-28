@@ -61,6 +61,7 @@ impl Default for SimConfig {
 
 #[derive(Debug, Clone)]
 struct OwnerPile {
+    kind: SurfaceKind,
     rect: Rect,
     anchor_left: i32,
     anchor_top: i32,
@@ -79,6 +80,7 @@ struct AmbientFlake {
     sway_phase: f32,
     sway_amp: f32,
     radius: f32,
+    base_radius: Option<f32>,
     sprite: u8,
     alpha: u8,
     pass_through: bool,
@@ -106,12 +108,16 @@ struct DetachedFlake {
 pub struct Simulation {
     config: SimConfig,
     app_config: AppConfig,
+    display_scale: f32,
     runtime_density_scale: f32,
     pending_density_sync: bool,
     rng: SplitMix64,
     paused: bool,
     sim_time: f32,
+    relax_accum: f32,
+    melt_accum: f32,
     monitors: Vec<Rect>,
+    last_effective_scene: Option<Scene>,
     exposed_ledges: Vec<ExposedLedge>,
     owners: HashMap<WindowId, OwnerPile>,
     ambient: Vec<AmbientFlake>,
@@ -150,12 +156,16 @@ impl Simulation {
             wind_field: WindField::new(app_config.wind),
             config,
             app_config,
+            display_scale: 1.0,
             runtime_density_scale: 1.0,
             pending_density_sync: false,
             rng: SplitMix64::new(seed),
             paused: false,
             sim_time: 0.0,
+            relax_accum: 0.0,
+            melt_accum: 0.0,
             monitors: Vec::new(),
+            last_effective_scene: None,
             exposed_ledges: Vec::new(),
             owners: HashMap::new(),
             ambient: Vec::new(),
@@ -184,6 +194,32 @@ impl Simulation {
     /// Returns the active user configuration state.
     pub fn config(&self) -> AppConfig {
         self.app_config
+    }
+
+    /// Returns the active display scale multiplier (`0.75..=2.5`).
+    pub fn display_scale(&self) -> f32 {
+        self.display_scale
+    }
+
+    /// Sets the display scale multiplier (clamped to `0.75..=2.5`, ignoring non-finite values).
+    pub fn set_display_scale(&mut self, scale: f32) {
+        if !scale.is_finite() {
+            return;
+        }
+        let clamped = scale.clamp(0.75, 2.5);
+        self.display_scale = clamped;
+        self.toys.set_ui_scale(clamped);
+
+        let prev_max_drift = self.config.max_drift_height;
+        self.config.max_drift_height =
+            (f32::from(DEFAULT_MAX_DRIFT_HEIGHT) * self.app_config.snow_depth * self.display_scale)
+                .round()
+                .clamp(6.0, 44.0) as u8;
+        if self.config.max_drift_height != prev_max_drift {
+            self.refresh_ledges_and_caps();
+        }
+        self.rescale_ambient_radii();
+        self.rebuild_frame();
     }
 
     /// Enables or disables synthesized monitor-bottom snow ledges when no taskbar is present.
@@ -218,6 +254,11 @@ impl Simulation {
     pub fn apply_config(&mut self, cfg: AppConfig) {
         let cfg = cfg.sanitized();
         self.app_config = cfg;
+        let prev_max_drift = self.config.max_drift_height;
+        self.config.max_drift_height =
+            (f32::from(DEFAULT_MAX_DRIFT_HEIGHT) * cfg.snow_depth * self.display_scale)
+                .round()
+                .clamp(6.0, 44.0) as u8;
         self.config.flakes_per_megapixel = 80.0 + cfg.intensity * 440.0;
         self.config.min_flakes = (40.0 + cfg.intensity * 180.0).round() as usize;
         self.config.max_flakes = (180.0 + cfg.intensity * 720.0).round() as usize;
@@ -234,6 +275,10 @@ impl Simulation {
         if !cfg.taskbar_snow_enabled {
             self.taskbar_spans.clear();
         }
+        if self.config.max_drift_height != prev_max_drift {
+            self.refresh_ledges_and_caps();
+        }
+        self.rescale_ambient_radii();
         if !self.paused && self.config.auto_spawn && !self.monitors.is_empty() {
             self.sync_ambient_population();
         } else {
@@ -246,6 +291,47 @@ impl Simulation {
     pub fn apply_command(&mut self, cmd: Command) -> CommandOutcome {
         let outcome = self.app_config.apply_command(cmd);
         match cmd {
+            Command::TriggerSnowplow => {
+                if self.app_config.toys_enabled
+                    && self.app_config.taskbar_snow_enabled
+                    && let Some(&span) = self.taskbar_spans.first()
+                {
+                    self.toys.trigger_snowplow_now(span, Facing::Right);
+                    self.rebuild_frame();
+                }
+            }
+            Command::TriggerSnowman => {
+                if self.app_config.toys_enabled
+                    && self.app_config.taskbar_snow_enabled
+                    && let Some(&span) = self.taskbar_spans.first()
+                {
+                    self.toys.trigger_snowman_now(span, &mut self.rng);
+                    self.rebuild_frame();
+                }
+            }
+            Command::ShakeAllSnow => {
+                if !self.paused {
+                    let mut owner_ids: Vec<WindowId> = self.owners.keys().copied().collect();
+                    owner_ids.sort_unstable();
+                    for owner_id in owner_ids {
+                        if let Some(owner) = self.owners.get_mut(&owner_id)
+                            && owner.cells.iter().any(|&h| h > 0)
+                        {
+                            let _ = self.cascade.spawn_from_shake(
+                                owner.rect.top,
+                                owner.rect.left,
+                                &mut owner.cells,
+                                1.15,
+                                (0.0, 45.0),
+                                &mut self.rng,
+                            );
+                        }
+                    }
+                    self.icicles.set_paused(self.paused);
+                    self.icicles.snap_all_icicles();
+                    self.rebuild_frame();
+                }
+            }
             Command::ClearSnow => {
                 for owner in self.owners.values_mut() {
                     owner.cells.fill(0);
@@ -356,6 +442,7 @@ impl Simulation {
     /// Pauses or resumes the simulation.
     pub fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
+        self.icicles.set_paused(paused);
         if !paused
             && self.pending_density_sync
             && self.config.auto_spawn
@@ -412,6 +499,7 @@ impl Simulation {
             sway_phase: 0.0,
             sway_amp: 0.0,
             radius: flake.radius,
+            base_radius: None,
             sprite: flake.sprite,
             alpha: flake.alpha,
             pass_through: false,
@@ -508,6 +596,7 @@ impl Simulation {
                 .update(surface.id, surface.rect, 1.0 / 20.0);
             let width = surface.rect.width() as usize;
             if let Some(owner) = self.owners.get_mut(&surface.id) {
+                owner.kind = surface.kind;
                 if surface.rect != owner.rect {
                     if self.paused {
                         if surface.rect.left == owner.rect.left
@@ -605,6 +694,73 @@ impl Simulation {
                             owner.jitter_stash = shifted_result.stash;
                             owner.caps.resize(width, 0);
                             owner.rect = surface.rect;
+                        } else if self.config.auto_spawn
+                            && dx.abs() <= 12
+                            && dy.abs() <= 12
+                            && motion.kind == MotionKind::GentleDrag
+                        {
+                            // Smooth gentle-drag inertia: keep ~85% of drift mass shifted horizontally
+                            // while trailing the remaining ~15% and clipped overhang as detached flakes.
+                            let dx_move = i64::from(surface.rect.left) - i64::from(owner.rect.left);
+                            let mut next_cells = vec![0u8; width];
+                            let mut shed_cols: Vec<(i32, u8)> = Vec::new();
+                            let old_left = i64::from(owner.rect.left);
+                            for (old_idx, &h) in owner.cells.iter().enumerate() {
+                                if h == 0 {
+                                    continue;
+                                }
+                                let Ok(old_x) = i32::try_from(old_left + old_idx as i64) else {
+                                    continue;
+                                };
+                                let rel = old_idx as i64 - dx_move;
+                                if rel >= 0 && rel < width as i64 {
+                                    let carried = ((u16::from(h) * 218) / 256) as u8;
+                                    let idx = rel as usize;
+                                    next_cells[idx] = next_cells[idx].max(carried);
+                                    let shed = h.saturating_sub(carried);
+                                    if shed > 0 {
+                                        shed_cols.push((old_x, shed));
+                                    }
+                                } else {
+                                    shed_cols.push((old_x, h));
+                                }
+                            }
+                            let new_left = i64::from(surface.rect.left);
+                            for &(sx, h) in &owner.jitter_stash {
+                                if h == 0 {
+                                    continue;
+                                }
+                                let rel = i64::from(sx) - new_left;
+                                if rel >= 0 && rel < width as i64 {
+                                    let carried = ((u16::from(h) * 218) / 256) as u8;
+                                    let idx = rel as usize;
+                                    next_cells[idx] = next_cells[idx].max(carried);
+                                    let shed = h.saturating_sub(carried);
+                                    if shed > 0 {
+                                        shed_cols.push((sx, shed));
+                                    }
+                                } else {
+                                    shed_cols.push((sx, h));
+                                }
+                            }
+                            if !shed_cols.is_empty() {
+                                shed_cols.sort_unstable_by_key(|&(x, _)| x);
+                                Self::detach_columns(
+                                    owner.rect.top,
+                                    &shed_cols,
+                                    &mut self.detached,
+                                    &mut self.rng,
+                                    self.config.detach_ttl_secs,
+                                    self.paused,
+                                );
+                            }
+                            owner.cells = next_cells;
+                            owner.jitter_stash.clear();
+                            owner.caps.resize(width, 0);
+                            owner.rect = surface.rect;
+                            owner.anchor_left = surface.rect.left;
+                            owner.anchor_top = surface.rect.top;
+                            owner.moving = false;
                         } else {
                             // Top or left edge moved beyond 1px jitter: shed clumps on vigorous shake
                             // and detach remaining snow once at old coords.
@@ -649,6 +805,7 @@ impl Simulation {
                 self.owners.insert(
                     surface.id,
                     OwnerPile {
+                        kind: surface.kind,
                         rect: surface.rect,
                         anchor_left: surface.rect.left,
                         anchor_top: surface.rect.top,
@@ -715,8 +872,10 @@ impl Simulation {
             self.paused,
         );
 
-        self.monitors = effective_scene.monitors;
-        if let Some(cursor) = effective_scene.cursor {
+        self.monitors = effective_scene.monitors.clone();
+        let cursor = effective_scene.cursor;
+        self.last_effective_scene = Some(effective_scene);
+        if let Some(cursor) = cursor {
             self.apply_cursor(Some(cursor), 1.0 / 20.0);
         }
         if !self.paused && self.config.auto_spawn {
@@ -740,6 +899,21 @@ impl Simulation {
 
         self.step_detached(dt);
         self.step_ambient(dt);
+
+        if self.config.auto_spawn && self.app_config.accumulation_enabled {
+            self.relax_accum += dt;
+            if self.relax_accum >= (1.0 / 6.0) {
+                self.relax_accum = (self.relax_accum - (1.0 / 6.0)).min(1.0 / 6.0);
+                self.relax_active_drifts();
+            }
+            if self.app_config.melt_speed > 0.0 {
+                self.melt_accum += dt * self.app_config.melt_speed;
+                if self.melt_accum >= 0.25 {
+                    self.melt_accum = (self.melt_accum - 0.25).min(0.25);
+                    self.melt_active_drifts();
+                }
+            }
+        }
 
         if self.app_config.accumulation_enabled && self.cascade.clump_count() > 0 {
             let mut landed_hits: Vec<(WindowId, i32, u8)> = Vec::new();
@@ -849,7 +1023,7 @@ impl Simulation {
             snowmen: &self.frame_snowmen,
             theme: self.app_config.theme,
             frost_vignette: self.app_config.frost_vignette,
-            ui_scale: 1.0,
+            ui_scale: self.display_scale,
         }
     }
 
@@ -1120,7 +1294,9 @@ impl Simulation {
         let vx = self.rng.range_f32(-10.0, 10.0);
         let sway_phase = self.rng.range_f32(0.0, std::f32::consts::TAU);
         let sway_amp = self.rng.range_f32(6.0, 18.0) * profile.wind_sensitivity;
-        let radius = profile.sample_radius(self.rng.next_f32());
+        let size_scale = (self.app_config.flake_size * self.display_scale).clamp(0.5, 3.0);
+        let base_radius = profile.sample_radius(self.rng.next_f32());
+        let radius = base_radius * size_scale;
         let sprite = (self.rng.next_u64() & 7) as u8;
         let alpha = profile.sample_alpha(self.rng.next_f32());
         let pass_through = self.rng.next_f32() < profile.pass_through_prob;
@@ -1136,6 +1312,7 @@ impl Simulation {
             sway_phase,
             sway_amp,
             radius,
+            base_radius: Some(base_radius),
             sprite,
             alpha,
             pass_through,
@@ -1144,6 +1321,179 @@ impl Simulation {
             rot_speed,
             flutter_phase,
         })
+    }
+
+    fn rescale_ambient_radii(&mut self) {
+        let size_scale = (self.app_config.flake_size * self.display_scale).clamp(0.5, 3.0);
+        for flake in &mut self.ambient {
+            if let Some(base) = flake.base_radius {
+                flake.radius = base * size_scale;
+            }
+        }
+    }
+
+    fn refresh_ledges_and_caps(&mut self) {
+        let Some(scene) = &self.last_effective_scene else {
+            let max_limit = self.config.max_drift_height;
+            for owner in self.owners.values_mut() {
+                for (cell, cap) in owner.cells.iter_mut().zip(owner.caps.iter_mut()) {
+                    *cap = (*cap).min(max_limit);
+                    if *cell > *cap {
+                        *cell = *cap;
+                    }
+                }
+            }
+            return;
+        };
+
+        self.exposed_ledges =
+            compute_exposed_ledges_with_limit(scene, self.config.max_drift_height);
+        self.taskbar_spans.clear();
+        if self.app_config.taskbar_snow_enabled {
+            for ledge in &self.exposed_ledges {
+                let is_taskbar_surface = scene.surfaces.iter().any(|s| {
+                    s.id == ledge.owner
+                        && matches!(s.kind, SurfaceKind::Taskbar | SurfaceKind::MonitorBottom)
+                });
+                if is_taskbar_surface {
+                    self.taskbar_spans.push(TaskbarSurfaceSpan {
+                        owner: ledge.owner,
+                        x0: ledge.x0,
+                        x1: ledge.x1,
+                        baseline_y: ledge.y,
+                    });
+                }
+            }
+        }
+
+        for owner in self.owners.values_mut() {
+            owner.caps.fill(0);
+        }
+        let max_height_limit = self.config.max_drift_height;
+        for ledge in &self.exposed_ledges {
+            if let Some(owner) = self.owners.get_mut(&ledge.owner) {
+                let start = (i64::from(ledge.x0) - i64::from(owner.rect.left))
+                    .clamp(0, owner.caps.len() as i64) as usize;
+                let end = (i64::from(ledge.x1) - i64::from(owner.rect.left))
+                    .clamp(0, owner.caps.len() as i64) as usize;
+                let cap = max_height_limit.min(ledge.max_height);
+                for slot in &mut owner.caps[start..end] {
+                    *slot = cap;
+                }
+            }
+        }
+        for owner in self.owners.values_mut() {
+            for (cell, &cap) in owner.cells.iter_mut().zip(owner.caps.iter()) {
+                if *cell > cap {
+                    *cell = cap;
+                }
+            }
+        }
+    }
+
+    fn relax_active_drifts(&mut self) {
+        for owner in self.owners.values_mut() {
+            let width = owner.cells.len();
+            if owner.moving || width < 2 || owner.caps.len() != width {
+                continue;
+            }
+            if owner.cells.iter().all(|&h| h == 0) {
+                continue;
+            }
+            let mut idx = 0usize;
+            while idx < width {
+                if owner.caps[idx] == 0 {
+                    idx += 1;
+                    continue;
+                }
+                let run_start = idx;
+                while idx < width && owner.caps[idx] > 0 {
+                    idx += 1;
+                }
+                let run_end = idx;
+                if run_end - run_start < 2 {
+                    continue;
+                }
+                for pos in run_start..(run_end - 1) {
+                    let next = pos + 1;
+                    let left_h = owner.cells[pos];
+                    let right_h = owner.cells[next];
+                    if left_h >= right_h.saturating_add(2) && right_h < owner.caps[next] {
+                        owner.cells[pos] = left_h - 1;
+                        owner.cells[next] = right_h + 1;
+                    } else if right_h >= left_h.saturating_add(2) && left_h < owner.caps[pos] {
+                        owner.cells[next] = right_h - 1;
+                        owner.cells[pos] = left_h + 1;
+                    }
+                }
+
+                // 6px rounded-corner edge taper at AppWindow outer left/right corners.
+                if owner.kind == SurfaceKind::AppWindow && width >= 16 {
+                    for pos in run_start..run_end {
+                        let dist_from_edge = pos.min(width - 1 - pos);
+                        if dist_from_edge >= 6 {
+                            continue;
+                        }
+                        let corner_cap =
+                            ((u16::from(owner.caps[pos]) * (dist_from_edge as u16 + 1)) / 7) as u8;
+                        if owner.cells[pos] > corner_cap {
+                            owner.cells[pos] -= 1;
+                            if pos < 6 {
+                                let inward = pos + 1;
+                                if inward < run_end && owner.cells[inward] < owner.caps[inward] {
+                                    owner.cells[inward] += 1;
+                                }
+                            } else {
+                                let inward = pos.saturating_sub(1);
+                                if pos > run_start && owner.cells[inward] < owner.caps[inward] {
+                                    owner.cells[inward] += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn melt_active_drifts(&mut self) {
+        let mut owner_ids: Vec<WindowId> = self
+            .owners
+            .iter()
+            .filter_map(|(&id, owner)| {
+                (!owner.moving && !owner.cells.is_empty() && owner.cells.iter().any(|&h| h > 0))
+                    .then_some(id)
+            })
+            .collect();
+        if owner_ids.is_empty() {
+            return;
+        }
+        owner_ids.sort_unstable();
+        for owner_id in owner_ids {
+            let Some(owner) = self.owners.get_mut(&owner_id) else {
+                continue;
+            };
+            let len = owner.cells.len();
+            if len == 0 || owner.caps.len() != len {
+                continue;
+            }
+            let probe = self.rng.range_usize(len);
+            let lo = probe.saturating_sub(6);
+            let hi = (probe + 7).min(len);
+            let mut best: Option<(usize, u8)> = None;
+            for (idx, (&h, &cap)) in owner.cells[lo..hi]
+                .iter()
+                .zip(owner.caps[lo..hi].iter())
+                .enumerate()
+            {
+                if h > 0 && cap > 0 && best.is_none_or(|(_, bh)| h > bh) {
+                    best = Some((lo + idx, h));
+                }
+            }
+            if let Some((idx, h)) = best {
+                owner.cells[idx] = h - 1;
+            }
+        }
     }
 
     fn rebuild_frame(&mut self) {
@@ -3495,5 +3845,269 @@ mod tests {
         sim.set_paused(false);
         sim.step(1.0 / 60.0);
         assert_eq!(sim.ambient_flake_count(), scaled_50);
+    }
+
+    #[test]
+    fn display_scale_updates_ui_scale_max_drift_height_and_ambient_flake_radii() {
+        let mut sim = Simulation::new(601);
+        let win = WindowSurface::app(WindowId(1), Rect::new(100, 120, 500, 420), true);
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![win],
+            cursor: None,
+        });
+
+        assert_eq!(sim.display_scale(), 1.0);
+        assert_eq!(sim.frame().ui_scale, 1.0);
+        let avg_radius_1x: f32 = sim.frame().flakes.iter().map(|f| f.radius).sum::<f32>()
+            / sim.frame().flakes.len().max(1) as f32;
+
+        // Non-finite values are ignored; out-of-range finite values clamp to 0.75..=2.5.
+        sim.set_display_scale(f32::NAN);
+        sim.set_display_scale(f32::INFINITY);
+        assert_eq!(sim.display_scale(), 1.0);
+
+        sim.set_display_scale(0.2);
+        assert_eq!(sim.display_scale(), 0.75);
+        assert_eq!(sim.frame().ui_scale, 0.75);
+
+        sim.set_display_scale(2.0);
+        assert_eq!(sim.display_scale(), 2.0);
+        assert_eq!(sim.frame().ui_scale, 2.0);
+
+        let expected_cap = (f32::from(DEFAULT_MAX_DRIFT_HEIGHT) * sim.config().snow_depth * 2.0)
+            .round()
+            .clamp(6.0, 44.0) as u8;
+        assert_eq!(sim.exposed_ledges()[0].max_height, expected_cap);
+
+        let avg_radius_2x: f32 = sim.frame().flakes.iter().map(|f| f.radius).sum::<f32>()
+            / sim.frame().flakes.len().max(1) as f32;
+        assert!(
+            avg_radius_2x > avg_radius_1x * 1.3,
+            "expected larger flake radii at 2x scale: 1x={avg_radius_1x}, 2x={avg_radius_2x}"
+        );
+
+        // Theme, flake size, snow depth, melt speed, and frost vignette commands update live state.
+        sim.apply_command(Command::SetTheme(wf_core::WinterTheme::ArcticAurora));
+        sim.apply_command(Command::SetFrostVignette(0.72));
+        sim.apply_command(Command::SetSnowDepth(0.5));
+        sim.apply_command(Command::SetMeltSpeed(1.2));
+        sim.apply_command(Command::SetFlakeSize(1.5));
+        let frame = sim.frame();
+        assert_eq!(frame.theme, wf_core::WinterTheme::ArcticAurora);
+        assert!((frame.frost_vignette - 0.72).abs() < 1e-4);
+        let depth_cap = (f32::from(DEFAULT_MAX_DRIFT_HEIGHT) * 0.5 * 2.0)
+            .round()
+            .clamp(6.0, 44.0) as u8;
+        assert_eq!(sim.exposed_ledges()[0].max_height, depth_cap);
+    }
+
+    #[test]
+    fn gentle_drag_inertia_retains_majority_mass_while_vigorous_shake_sheds_clumps() {
+        let mut sim = Simulation::new(602);
+        let id = WindowId(12);
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface::app(id, Rect::new(200, 200, 600, 500), true)],
+            cursor: None,
+        });
+
+        // Build deep, visible drift on the window using direct test flakes with auto_spawn enabled.
+        for x in (240..560).step_by(4) {
+            for _ in 0..3 {
+                sim.spawn_ambient_flake(test_flake(x as f32, 195.0), 0.0, 120.0);
+            }
+        }
+        sim.step(0.1);
+        let mass_before = sim.owner_drift_mass(id);
+        assert!(mass_before > 100);
+        let detached_before = sim.detached_count();
+
+        // Gentle drag <= 12px retains ~85% of mass and spawns trailing detached flakes.
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface::app(id, Rect::new(208, 202, 608, 502), true)],
+            cursor: None,
+        });
+        let mass_after_gentle = sim.owner_drift_mass(id);
+        assert!(
+            mass_after_gentle > (mass_before * 70) / 100 && mass_after_gentle < mass_before,
+            "expected ~85% mass retained after gentle drag: before={mass_before}, after={mass_after_gentle}"
+        );
+        assert!(sim.detached_count() > detached_before);
+
+        // Vigorous back-and-forth shake triggers VigorousShake and sheds cascade clumps.
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface::app(id, Rect::new(310, 202, 710, 502), true)],
+            cursor: None,
+        });
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface::app(id, Rect::new(190, 202, 590, 502), true)],
+            cursor: None,
+        });
+        assert_eq!(sim.owner_drift_mass(id), 0);
+        assert!(sim.detached_count() > 0);
+
+        // Fresh drift subjected to a direct vigorous reversal sheds cascade clumps.
+        let mut shake_sim = Simulation::new(603);
+        let shake_id = WindowId(13);
+        shake_sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface::app(
+                shake_id,
+                Rect::new(200, 200, 600, 500),
+                true,
+            )],
+            cursor: None,
+        });
+        for x in (240..560).step_by(4) {
+            for _ in 0..3 {
+                shake_sim.spawn_ambient_flake(test_flake(x as f32, 195.0), 0.0, 120.0);
+            }
+        }
+        shake_sim.step(0.1);
+        // Prime velocity rightward, then slam leftward across >12px so MotionTracker classifies VigorousShake.
+        shake_sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface::app(
+                shake_id,
+                Rect::new(320, 200, 720, 500),
+                true,
+            )],
+            cursor: None,
+        });
+        // Refill on new location, wait one stationary step? No: test rapid reversal while pile is intact.
+        let mut sim_rev = Simulation::new(604);
+        let rev_id = WindowId(14);
+        sim_rev.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface::app(
+                rev_id,
+                Rect::new(200, 200, 600, 500),
+                true,
+            )],
+            cursor: None,
+        });
+        // 1px jitter doesn't shed; rapid 10px right then 120px left reverses velocity while retaining snow on first gentle step.
+        for x in (240..560).step_by(4) {
+            for _ in 0..3 {
+                sim_rev.spawn_ambient_flake(test_flake(x as f32, 195.0), 0.0, 120.0);
+            }
+        }
+        sim_rev.step(0.1);
+        sim_rev.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface::app(
+                rev_id,
+                Rect::new(210, 200, 610, 500),
+                true,
+            )],
+            cursor: None,
+        });
+        assert!(sim_rev.owner_drift_mass(rev_id) > 0);
+        sim_rev.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface::app(
+                rev_id,
+                Rect::new(100, 200, 500, 500),
+                true,
+            )],
+            cursor: None,
+        });
+        assert!(sim_rev.clump_count() > 0);
+        assert_eq!(sim_rev.owner_drift_mass(rev_id), 0);
+    }
+
+    #[test]
+    fn interactive_toy_and_shake_commands_mutate_frame_primitives_immediately() {
+        let mut sim = Simulation::new(605);
+        let win = WindowSurface::app(WindowId(1), Rect::new(200, 180, 650, 460), true);
+        let taskbar = WindowSurface::taskbar(
+            WindowId(2),
+            Rect::new(0, 1030, 1920, 1080),
+            wf_core::Edge::Top,
+            true,
+        );
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![win, taskbar],
+            cursor: None,
+        });
+
+        assert!(sim.frame().snowplows.is_empty());
+        assert!(sim.frame().snowmen.is_empty());
+
+        sim.apply_command(Command::TriggerSnowplow);
+        assert_eq!(sim.frame().snowplows.len(), 1);
+
+        sim.apply_command(Command::TriggerSnowman);
+        assert_eq!(sim.frame().snowmen.len(), 1);
+
+        // Build drift and icicles, then shake all loose immediately.
+        for x in (240..600).step_by(5) {
+            for _ in 0..3 {
+                sim.spawn_ambient_flake(test_flake(x as f32, 175.0), 0.0, 120.0);
+            }
+        }
+        for _ in 0..180 {
+            sim.step(1.0 / 60.0);
+        }
+        assert!(sim.owner_drift_mass(WindowId(1)) > 0);
+        assert!(sim.icicle_count() > 0);
+
+        sim.apply_command(Command::ShakeAllSnow);
+        assert!(sim.clump_count() > 0);
+        assert_eq!(sim.icicle_count(), 0);
+        assert!(!sim.frame().shards.is_empty());
+    }
+
+    #[test]
+    fn clustered_icicles_vary_spacing_and_snap_all_icicles_converts_to_shards() {
+        let scene = Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface::app(
+                WindowId(1),
+                Rect::new(100, 120, 900, 360),
+                true,
+            )],
+            cursor: None,
+        };
+        let mut engine = icicles::IcicleEngine::new();
+        let mut rng = rng::SplitMix64::new(777);
+        engine.apply_scene(&scene, true, false);
+        for _ in 0..240 {
+            engine.step(1.0 / 30.0, &scene.monitors, true, true, &mut rng);
+        }
+
+        let mut icicles_out = Vec::new();
+        let mut shards_out = Vec::new();
+        engine.fill_frame(&mut icicles_out, &mut shards_out);
+        assert!(icicles_out.len() >= 4);
+
+        // Verify organic varied spacing (not all uniform intervals) and valid root widths/lengths.
+        icicles_out.sort_by(|a, b| a.x.total_cmp(&b.x));
+        let gaps: Vec<f32> = icicles_out.windows(2).map(|w| w[1].x - w[0].x).collect();
+        let min_gap = gaps.iter().copied().fold(f32::MAX, f32::min);
+        let max_gap = gaps.iter().copied().fold(0.0_f32, f32::max);
+        assert!(min_gap >= 10.0 - 1e-3, "min gap too tight: {min_gap}");
+        assert!(
+            max_gap - min_gap > 5.0,
+            "expected varied organic gaps, got min={min_gap}, max={max_gap}"
+        );
+        assert!(icicles_out.iter().all(|ic| ic.root_width <= 8.6));
+
+        // Paused snap_all_icicles is a no-op; unpaused converts all attached slots into shards.
+        let count_before = engine.icicle_count();
+        engine.set_paused(true);
+        engine.snap_all_icicles();
+        assert_eq!(engine.icicle_count(), count_before);
+        assert_eq!(engine.shard_count(), 0);
+
+        engine.set_paused(false);
+        engine.snap_all_icicles();
+        assert_eq!(engine.icicle_count(), 0);
+        assert_eq!(engine.shard_count(), count_before);
     }
 }

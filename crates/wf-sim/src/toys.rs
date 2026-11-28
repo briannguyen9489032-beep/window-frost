@@ -204,6 +204,7 @@ impl SnowmanAgent {
 #[derive(Debug, Clone)]
 pub struct ToysEngine {
     enabled: bool,
+    ui_scale: f32,
     snowplow: Option<SnowplowAgent>,
     snowman: Option<SnowmanAgent>,
     snowplow_cooldown: f32,
@@ -222,11 +223,19 @@ impl ToysEngine {
     pub fn new() -> Self {
         Self {
             enabled: true,
+            ui_scale: 1.0,
             snowplow: None,
             snowman: None,
             snowplow_cooldown: 0.0,
             snowman_cooldown: 0.0,
             last_clear_span: None,
+        }
+    }
+
+    /// Updates the display scale used for cursor hit-testing against rendered toys.
+    pub fn set_ui_scale(&mut self, scale: f32) {
+        if scale.is_finite() {
+            self.ui_scale = scale.clamp(0.75, 2.5);
         }
     }
 
@@ -250,14 +259,28 @@ impl ToysEngine {
         self.last_clear_span = None;
     }
 
-    /// Immediately dispatches a snowplow along `span` with the given `facing` for deterministic tests.
-    pub fn trigger_snowplow_for_test(&mut self, span: TaskbarSurfaceSpan, facing: Facing) {
+    /// Immediately dispatches a snowplow along `span` with the given `facing`.
+    pub fn trigger_snowplow_now(&mut self, span: TaskbarSurfaceSpan, facing: Facing) {
         if !self.enabled || span.width() < MIN_TOY_SPAN_WIDTH {
             return;
         }
         self.snowplow = Some(SnowplowAgent::new(span, facing));
         self.snowplow_cooldown = 0.0;
         self.last_clear_span = None;
+    }
+
+    /// Immediately spawns a miniature snowman along `span`.
+    pub fn trigger_snowman_now(&mut self, span: TaskbarSurfaceSpan, rng: &mut SplitMix64) {
+        if !self.enabled || span.width() < MIN_TOY_SPAN_WIDTH {
+            return;
+        }
+        self.snowman = Some(SnowmanAgent::spawn(span, rng));
+        self.snowman_cooldown = 0.0;
+    }
+
+    /// Immediately dispatches a snowplow along `span` with the given `facing` for deterministic tests.
+    pub fn trigger_snowplow_for_test(&mut self, span: TaskbarSurfaceSpan, facing: Facing) {
+        self.trigger_snowplow_now(span, facing);
     }
 
     /// Returns the half-open column span `(owner, x0, x1)` swept by the snowplow on its latest step.
@@ -333,10 +356,12 @@ impl ToysEngine {
         let by = cur.y as f32;
 
         let visible_count = usize::from(snowman.visible_tiers).min(3);
+        let scale = self.ui_scale;
         let hit = (0..visible_count).any(|idx| {
             let (cx, cy) = snowman.tier_center(idx);
-            let hit_r = snowman.tier_radii[idx] + CURSOR_KNOCK_PADDING_PX;
-            segment_intersects_circle(ax, ay, bx, by, cx, cy, hit_r)
+            let scaled_cy = snowman.baseline_y - (snowman.baseline_y - cy) * scale;
+            let hit_r = (snowman.tier_radii[idx] + CURSOR_KNOCK_PADDING_PX) * scale;
+            segment_intersects_circle(ax, ay, bx, by, cx, scaled_cy, hit_r)
         });
         if !hit {
             return false;
