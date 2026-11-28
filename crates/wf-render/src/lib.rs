@@ -25,8 +25,8 @@ impl SoftwareRasterizer {
         }
     }
 
-    fn draw_drift(&self, drift: &DriftSegment, target: &mut BgraTarget<'_>) {
-        if drift.height == 0 || drift.x1 <= drift.x0 {
+    fn draw_drift(&self, drift: &DriftSegment, heights: &[u8], target: &mut BgraTarget<'_>) {
+        if heights.is_empty() {
             return;
         }
         let target_w = i64::from(target.screen.width());
@@ -34,42 +34,48 @@ impl SoftwareRasterizer {
         let screen_left = i64::from(target.screen.left);
         let screen_top = i64::from(target.screen.top);
 
-        let local_x0 = (i64::from(drift.x0) - screen_left).clamp(0, target_w) as i32;
-        let local_x1 = (i64::from(drift.x1) - screen_left).clamp(0, target_w) as i32;
+        let seg_x0 = i64::from(drift.x0);
+        let seg_x1 = seg_x0.saturating_add(heights.len() as i64);
+        let local_x0 = (seg_x0 - screen_left).clamp(0, target_w) as i32;
+        let local_x1 = (seg_x1 - screen_left).clamp(0, target_w) as i32;
         if local_x1 <= local_x0 {
             return;
         }
 
         let base_y = i64::from(drift.y) - screen_top;
-        let col_h = i64::from(drift.height);
-        let top_y = base_y - col_h;
-        let y_start = top_y.clamp(0, target_h) as i32;
-        let y_end = base_y.clamp(0, target_h) as i32;
-        if y_end <= y_start {
-            return;
-        }
+        for lx in local_x0..local_x1 {
+            let col_idx = ((i64::from(lx) + screen_left) - seg_x0) as usize;
+            let col_h = i64::from(heights[col_idx]);
+            if col_h <= 0 {
+                continue;
+            }
+            let top_y = base_y - col_h;
+            let y_start = top_y.clamp(0, target_h) as i32;
+            let y_end = base_y.clamp(0, target_h) as i32;
+            if y_end <= y_start {
+                continue;
+            }
 
-        for ly in y_start..y_end {
-            let row_from_top = (i64::from(ly) - top_y) as f32;
-            let frac = if col_h <= 1 {
-                0.0
-            } else {
-                (row_from_top / ((col_h - 1) as f32)).clamp(0.0, 1.0)
-            };
+            let col_x_byte = (lx as usize) * 4;
+            for ly in y_start..y_end {
+                let row_from_top = (i64::from(ly) - top_y) as f32;
+                let frac = if col_h <= 1 {
+                    0.0
+                } else {
+                    (row_from_top / ((col_h - 1) as f32)).clamp(0.0, 1.0)
+                };
 
-            let (r, g, b, alpha) = if i64::from(ly) == top_y {
-                (255u8, 255u8, 255u8, 208u8)
-            } else {
-                let r = (255.0 - 31.0 * frac).round() as u8;
-                let g = (255.0 - 18.0 * frac).round() as u8;
-                let b = 255u8;
-                let alpha = (246.0 - 14.0 * frac).round() as u8;
-                (r, g, b, alpha)
-            };
+                let (r, g, b, alpha) = if i64::from(ly) == top_y {
+                    (255u8, 255u8, 255u8, 208u8)
+                } else {
+                    let r = (255.0 - 31.0 * frac).round() as u8;
+                    let g = (255.0 - 18.0 * frac).round() as u8;
+                    let b = 255u8;
+                    let alpha = (246.0 - 14.0 * frac).round() as u8;
+                    (r, g, b, alpha)
+                };
 
-            let row_offset = (ly as usize) * target.stride;
-            for lx in local_x0..local_x1 {
-                let offset = row_offset + (lx as usize) * 4;
+                let offset = (ly as usize) * target.stride + col_x_byte;
                 blend_premul_bgra(&mut target.bytes[offset..offset + 4], b, g, r, alpha);
             }
         }
@@ -182,7 +188,9 @@ impl Rasterizer for SoftwareRasterizer {
         }
 
         for drift in frame.drifts {
-            self.draw_drift(drift, &mut target);
+            if let Some(heights) = frame.drift_heights(drift) {
+                self.draw_drift(drift, heights, &mut target);
+            }
         }
         for flake in frame.flakes {
             self.draw_flake(flake, &mut target);
@@ -235,17 +243,11 @@ mod tests {
         let stride = 100 * 4;
         let mut bytes = vec![0u8; 100 * stride];
 
-        let flake = Flake {
-            x: -1870.0, // local x = 50
-            y: -50.0,   // local y = 50
-            radius: 4.0,
-            sprite: 0,
-            alpha: 255,
-        };
+        let flake = Flake::basic(-1870.0, -50.0, 4.0, 0, 255);
         raster.draw(
             Frame {
                 flakes: &[flake],
-                drifts: &[],
+                ..Frame::empty()
             },
             BgraTarget {
                 screen,
@@ -268,33 +270,24 @@ mod tests {
         let stride = 128 * 4;
         let mut bytes = vec![0u8; 128 * stride];
 
+        let contour = [12u8; 80];
         let drifts = [DriftSegment {
             owner: WindowId(1),
             x0: 20,
-            x1: 100,
             y: 80,
-            height: 12,
+            contour_start: 0,
+            contour_len: 80,
         }];
         let flakes = [
-            Flake {
-                x: 60.0,
-                y: 74.0,
-                radius: 5.0,
-                sprite: 1,
-                alpha: 210,
-            },
-            Flake {
-                x: 40.0,
-                y: 30.0,
-                radius: 3.5,
-                sprite: 2,
-                alpha: 180,
-            },
+            Flake::basic(60.0, 74.0, 5.0, 1, 210),
+            Flake::basic(40.0, 30.0, 3.5, 2, 180),
         ];
         raster.draw(
             Frame {
                 flakes: &flakes,
                 drifts: &drifts,
+                drift_contour: &contour,
+                ..Frame::empty()
             },
             BgraTarget {
                 screen,
@@ -315,43 +308,35 @@ mod tests {
         let stride = 32 * 4 + 16; // explicit row padding
         let mut bytes = vec![0x77u8; 32 * stride];
 
+        let mut contour = vec![12u8; 30];
+        contour.extend(std::iter::repeat_n(10u8, 100));
         let drifts = [
             DriftSegment {
                 owner: WindowId(1),
                 x0: -20,
-                x1: 10,
                 y: 6,
-                height: 12, // clips top and left
+                contour_start: 0,
+                contour_len: 30, // clips top and left
             },
             DriftSegment {
                 owner: WindowId(2),
                 x0: 500,
-                x1: 600,
                 y: 20,
-                height: 10, // fully off-screen
+                contour_start: 30,
+                contour_len: 100, // fully off-screen
             },
         ];
         let flakes = [
-            Flake {
-                x: -100.0,
-                y: -100.0,
-                radius: 5.0,
-                sprite: 3,
-                alpha: 255,
-            },
-            Flake {
-                x: 31.5,
-                y: 31.5,
-                radius: 4.0,
-                sprite: 1,
-                alpha: 255,
-            },
+            Flake::basic(-100.0, -100.0, 5.0, 3, 255),
+            Flake::basic(31.5, 31.5, 4.0, 1, 255),
         ];
 
         raster.draw(
             Frame {
                 flakes: &flakes,
                 drifts: &drifts,
+                drift_contour: &contour,
+                ..Frame::empty()
             },
             BgraTarget {
                 screen,
@@ -376,10 +361,7 @@ mod tests {
         let mut bytes = vec![0xFFu8; 16 * stride];
 
         raster.draw(
-            Frame {
-                flakes: &[],
-                drifts: &[],
-            },
+            Frame::empty(),
             BgraTarget {
                 screen,
                 stride,
@@ -397,10 +379,7 @@ mod tests {
         // Exact Codex repro: 1x2 target with stride = usize::MAX / 2 + 1 and 4-byte buffer.
         let mut tiny = [0xAAu8; 4];
         raster.draw(
-            Frame {
-                flakes: &[],
-                drifts: &[],
-            },
+            Frame::empty(),
             BgraTarget {
                 screen: Rect::new(0, 0, 1, 2),
                 stride: usize::MAX / 2 + 1,
@@ -412,10 +391,7 @@ mod tests {
         // Stride smaller than row_bytes fails closed.
         let mut under_stride = [0xBBu8; 16];
         raster.draw(
-            Frame {
-                flakes: &[],
-                drifts: &[],
-            },
+            Frame::empty(),
             BgraTarget {
                 screen: Rect::new(0, 0, 4, 1),
                 stride: 8,
@@ -427,10 +403,7 @@ mod tests {
         // Undersized byte slice fails closed.
         let mut short_buf = [0xCCu8; 12];
         raster.draw(
-            Frame {
-                flakes: &[],
-                drifts: &[],
-            },
+            Frame::empty(),
             BgraTarget {
                 screen: Rect::new(0, 0, 2, 2),
                 stride: 8,
@@ -448,27 +421,30 @@ mod tests {
         let mut bytes = vec![0u8; 80 * stride];
 
         // Clamped rear drifts along y=60 for foreground rects ending at y=59 (max_h=1) and y=50 (max_h=10).
+        let mut contour = vec![1u8; 40];
+        contour.extend(std::iter::repeat_n(10u8, 40));
         let drifts = [
             DriftSegment {
                 owner: WindowId(1),
                 x0: 40,
-                x1: 80,
                 y: 60,
-                height: 1,
+                contour_start: 0,
+                contour_len: 40,
             },
             DriftSegment {
                 owner: WindowId(1),
                 x0: 80,
-                x1: 120,
                 y: 60,
-                height: 10,
+                contour_start: 40,
+                contour_len: 40,
             },
         ];
 
         raster.draw(
             Frame {
-                flakes: &[],
                 drifts: &drifts,
+                drift_contour: &contour,
+                ..Frame::empty()
             },
             BgraTarget {
                 screen,
@@ -511,22 +487,19 @@ mod tests {
 
         // 1px-wide sloped mound 1..=7..=1 along y=20 (peak at x=16).
         let heights = [1u8, 2, 3, 4, 5, 6, 7, 6, 5, 4, 3, 2, 1];
-        let drifts: Vec<DriftSegment> = heights
-            .iter()
-            .enumerate()
-            .map(|(i, &height)| DriftSegment {
-                owner: WindowId(1),
-                x0: 10 + i as i32,
-                x1: 11 + i as i32,
-                y: 20,
-                height,
-            })
-            .collect();
+        let drifts = [DriftSegment {
+            owner: WindowId(1),
+            x0: 10,
+            y: 20,
+            contour_start: 0,
+            contour_len: heights.len() as u32,
+        }];
 
         raster.draw(
             Frame {
-                flakes: &[],
                 drifts: &drifts,
+                drift_contour: &heights,
+                ..Frame::empty()
             },
             BgraTarget {
                 screen,
@@ -567,40 +540,16 @@ mod tests {
         let mut bytes = vec![0u8; 96 * stride];
 
         let flakes = [
-            Flake {
-                x: 20.35,
-                y: 20.7,
-                radius: 4.2,
-                sprite: 0,
-                alpha: 240,
-            },
-            Flake {
-                x: 50.35,
-                y: 50.7,
-                radius: 4.8,
-                sprite: 1,
-                alpha: 240,
-            },
-            Flake {
-                x: 75.35,
-                y: 25.7,
-                radius: 3.6,
-                sprite: 2,
-                alpha: 240,
-            },
-            Flake {
-                x: 25.35,
-                y: 75.7,
-                radius: 3.2,
-                sprite: 3,
-                alpha: 240,
-            },
+            Flake::basic(20.35, 20.7, 4.2, 0, 240),
+            Flake::basic(50.35, 50.7, 4.8, 1, 240),
+            Flake::basic(75.35, 25.7, 3.6, 2, 240),
+            Flake::basic(25.35, 75.7, 3.2, 3, 240),
         ];
 
         raster.draw(
             Frame {
                 flakes: &flakes,
-                drifts: &[],
+                ..Frame::empty()
             },
             BgraTarget {
                 screen,
@@ -625,14 +574,8 @@ mod tests {
         let mut buf_b = vec![0u8; 64 * sub_stride];
         raster.draw(
             Frame {
-                flakes: &[Flake {
-                    x: 32.0,
-                    y: 32.0,
-                    radius: 16.0,
-                    sprite: 1,
-                    alpha: 255,
-                }],
-                drifts: &[],
+                flakes: &[Flake::basic(32.0, 32.0, 16.0, 1, 255)],
+                ..Frame::empty()
             },
             BgraTarget {
                 screen: sub_screen,
@@ -642,14 +585,8 @@ mod tests {
         );
         raster.draw(
             Frame {
-                flakes: &[Flake {
-                    x: 32.25,
-                    y: 32.0,
-                    radius: 16.0,
-                    sprite: 1,
-                    alpha: 255,
-                }],
-                drifts: &[],
+                flakes: &[Flake::basic(32.25, 32.0, 16.0, 1, 255)],
+                ..Frame::empty()
             },
             BgraTarget {
                 screen: sub_screen,
@@ -688,50 +625,35 @@ mod tests {
         let stride = 32 * 4;
         let mut bytes = vec![0u8; 32 * stride];
 
+        let contour = [18u8; 10];
         let drifts = [
             DriftSegment {
                 owner: WindowId(1),
                 x0: i32::MIN,
-                x1: i32::MAX,
                 y: i32::MIN,
-                height: 18,
+                contour_start: 0,
+                contour_len: u32::MAX,
             },
             DriftSegment {
                 owner: WindowId(2),
                 x0: i32::MAX - 10,
-                x1: i32::MAX,
                 y: i32::MAX,
-                height: 18,
+                contour_start: 0,
+                contour_len: 10,
             },
         ];
         let flakes = [
-            Flake {
-                x: f32::NAN,
-                y: 0.0,
-                radius: 4.0,
-                sprite: 0,
-                alpha: 255,
-            },
-            Flake {
-                x: f32::INFINITY,
-                y: f32::NEG_INFINITY,
-                radius: 4.0,
-                sprite: 1,
-                alpha: 255,
-            },
-            Flake {
-                x: -984.0,
-                y: -984.0,
-                radius: f32::INFINITY,
-                sprite: 2,
-                alpha: 255,
-            },
+            Flake::basic(f32::NAN, 0.0, 4.0, 0, 255),
+            Flake::basic(f32::INFINITY, f32::NEG_INFINITY, 4.0, 1, 255),
+            Flake::basic(-984.0, -984.0, f32::INFINITY, 2, 255),
         ];
 
         raster.draw(
             Frame {
                 flakes: &flakes,
                 drifts: &drifts,
+                drift_contour: &contour,
+                ..Frame::empty()
             },
             BgraTarget {
                 screen,
@@ -751,17 +673,11 @@ mod tests {
 
         // Flake centered outside [0, 64) at x=180 with radius=256 only overlaps [0, 64)
         // when the 256px radius is preserved rather than clamped to 128px.
-        let flake = Flake {
-            x: 180.0,
-            y: 32.0,
-            radius: 256.0,
-            sprite: 0,
-            alpha: 255,
-        };
+        let flake = Flake::basic(180.0, 32.0, 256.0, 0, 255);
         raster.draw(
             Frame {
                 flakes: &[flake],
-                drifts: &[],
+                ..Frame::empty()
             },
             BgraTarget {
                 screen,

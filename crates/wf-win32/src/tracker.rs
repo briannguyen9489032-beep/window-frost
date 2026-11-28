@@ -589,15 +589,15 @@ mod imp {
             for (identity, rect, can_settle) in entries {
                 present.insert(identity);
                 let id = self.identities.id_for(identity);
-                surfaces.push(WindowSurface {
-                    id,
-                    rect,
-                    can_settle,
-                });
+                surfaces.push(WindowSurface::app(id, rect, can_settle));
             }
             self.identities.retain_present(&present);
 
-            Ok(Scene { monitors, surfaces })
+            Ok(Scene {
+                monitors,
+                surfaces,
+                cursor: None,
+            })
         }
     }
 

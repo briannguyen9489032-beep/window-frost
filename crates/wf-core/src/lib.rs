@@ -1,4 +1,17 @@
-//! Shared geometry, scene, frame, and platform traits for Window Frost.
+//! Shared geometry, scene, frame, config, command, and platform traits for Window Frost.
+
+pub mod command;
+pub mod config;
+pub mod frame;
+pub mod scene;
+
+pub use command::{COMMAND_CATALOG, Command, CommandMeta, CommandOutcome, HostAction};
+pub use config::{AppConfig, BatteryMode, CONFIG_SCHEMA_VERSION, WeatherPreset};
+pub use frame::{
+    CascadeClump, DepthLayer, DriftSegment, Facing, FallingShard, Flake, Frame, Icicle,
+    SnowmanPose, SnowmanState, SnowplowPose, SnowplowState,
+};
+pub use scene::{CursorSample, CursorSource, Edge, Scene, SurfaceKind, WindowSurface};
 
 /// Half-open rectangle `[left, right) x [top, bottom)` in signed physical screen pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -89,48 +102,6 @@ impl Rect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct WindowId(pub u64);
 
-/// Visible desktop surface ordered front-to-back in a [`Scene`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WindowSurface {
-    pub id: WindowId,
-    pub rect: Rect,
-    pub can_settle: bool,
-}
-
-/// Snapshot of physical monitors and front-to-back visible surfaces with unique IDs.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Scene {
-    pub monitors: Vec<Rect>,
-    pub surfaces: Vec<WindowSurface>,
-}
-
-/// Single active snowflake to rasterize in signed physical screen space.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Flake {
-    pub x: f32,
-    pub y: f32,
-    pub radius: f32,
-    pub sprite: u8,
-    pub alpha: u8,
-}
-
-/// Coalesced horizontal snow drift span attached to `owner` along its top edge `y`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DriftSegment {
-    pub owner: WindowId,
-    pub x0: i32,
-    pub x1: i32,
-    pub y: i32,
-    pub height: u8,
-}
-
-/// Borrowed simulation output for a single rendered frame.
-#[derive(Debug, Clone, Copy)]
-pub struct Frame<'a> {
-    pub flakes: &'a [Flake],
-    pub drifts: &'a [DriftSegment],
-}
-
 /// Premultiplied 32-bit BGRA pixel buffer representing `screen` on one monitor.
 pub struct BgraTarget<'a> {
     pub screen: Rect,
@@ -152,7 +123,7 @@ pub trait Rasterizer {
 
 #[cfg(test)]
 mod tests {
-    use super::Rect;
+    use super::{DriftSegment, Frame, Rect, WindowId};
 
     #[test]
     fn rect_width_height_and_empty() {
@@ -203,5 +174,34 @@ mod tests {
         assert_eq!(inverted.width(), 0);
         assert_eq!(inverted.height(), 0);
         assert!(inverted.is_empty());
+    }
+
+    #[test]
+    fn frame_drift_heights_guards_bounds_and_overflow() {
+        let contour = [1u8, 2, 3, 4];
+        let frame = Frame {
+            drift_contour: &contour,
+            ..Frame::empty()
+        };
+
+        let valid = DriftSegment {
+            owner: WindowId(1),
+            x0: 10,
+            y: 20,
+            contour_start: 1,
+            contour_len: 3,
+        };
+        assert_eq!(frame.drift_heights(&valid), Some(&[2u8, 3, 4][..]));
+        assert_eq!(valid.x1(), 13);
+
+        let overflow = DriftSegment {
+            owner: WindowId(2),
+            x0: i32::MAX - 5,
+            y: 20,
+            contour_start: u32::MAX - 1,
+            contour_len: 10,
+        };
+        assert_eq!(frame.drift_heights(&overflow), None);
+        assert_eq!(overflow.x1(), i32::MAX);
     }
 }

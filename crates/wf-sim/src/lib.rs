@@ -5,7 +5,10 @@ pub mod rng;
 
 use std::collections::{HashMap, HashSet};
 
-use wf_core::{DriftSegment, Flake, Frame, Rect, Scene, WindowId};
+use wf_core::{
+    CascadeClump, DriftSegment, FallingShard, Flake, Frame, Icicle, Rect, Scene, SnowmanState,
+    SnowplowState, WindowId,
+};
 
 pub use occlusion::{
     DEFAULT_MAX_DRIFT_HEIGHT, ExposedLedge, compute_exposed_ledges,
@@ -95,6 +98,12 @@ pub struct Simulation {
     detached: Vec<DetachedFlake>,
     frame_flakes: Vec<Flake>,
     frame_drifts: Vec<DriftSegment>,
+    frame_drift_contour: Vec<u8>,
+    frame_clumps: Vec<CascadeClump>,
+    frame_icicles: Vec<Icicle>,
+    frame_shards: Vec<FallingShard>,
+    frame_snowplows: Vec<SnowplowState>,
+    frame_snowmen: Vec<SnowmanState>,
 }
 
 impl Simulation {
@@ -117,6 +126,12 @@ impl Simulation {
             detached: Vec::new(),
             frame_flakes: Vec::new(),
             frame_drifts: Vec::new(),
+            frame_drift_contour: Vec::new(),
+            frame_clumps: Vec::new(),
+            frame_icicles: Vec::new(),
+            frame_shards: Vec::new(),
+            frame_snowplows: Vec::new(),
+            frame_snowmen: Vec::new(),
         }
     }
 
@@ -398,6 +413,12 @@ impl Simulation {
         Frame {
             flakes: &self.frame_flakes,
             drifts: &self.frame_drifts,
+            drift_contour: &self.frame_drift_contour,
+            clumps: &self.frame_clumps,
+            icicles: &self.frame_icicles,
+            shards: &self.frame_shards,
+            snowplows: &self.frame_snowplows,
+            snowmen: &self.frame_snowmen,
         }
     }
 
@@ -662,25 +683,26 @@ impl Simulation {
             .reserve(self.ambient.len() + self.detached.len());
 
         for flake in &self.ambient {
-            self.frame_flakes.push(Flake {
-                x: flake.x,
-                y: flake.y,
-                radius: flake.radius,
-                sprite: flake.sprite,
-                alpha: flake.alpha,
-            });
+            self.frame_flakes.push(Flake::basic(
+                flake.x,
+                flake.y,
+                flake.radius,
+                flake.sprite,
+                flake.alpha,
+            ));
         }
         for flake in &self.detached {
-            self.frame_flakes.push(Flake {
-                x: flake.x,
-                y: flake.y,
-                radius: flake.radius,
-                sprite: flake.sprite,
-                alpha: flake.alpha,
-            });
+            self.frame_flakes.push(Flake::basic(
+                flake.x,
+                flake.y,
+                flake.radius,
+                flake.sprite,
+                flake.alpha,
+            ));
         }
 
         self.frame_drifts.clear();
+        self.frame_drift_contour.clear();
         let mut owner_ids: Vec<WindowId> = self.owners.keys().copied().collect();
         owner_ids.sort_unstable();
 
@@ -692,44 +714,38 @@ impl Simulation {
             let y = owner.rect.top;
             let left = owner.rect.left;
             let mut run_start: Option<usize> = None;
-            let mut run_height: u8 = 0;
 
             for (i, &height) in owner.cells.iter().enumerate() {
-                match (run_start, height) {
-                    (None, 0) => {}
-                    (None, h) => {
+                if height > 0 {
+                    if run_start.is_none() {
                         run_start = Some(i);
-                        run_height = h;
                     }
-                    (Some(start), h) if h == run_height => {
-                        let _ = start;
-                    }
-                    (Some(start), h) => {
-                        self.frame_drifts.push(DriftSegment {
-                            owner: owner_id,
-                            x0: left + start as i32,
-                            x1: left + i as i32,
-                            y,
-                            height: run_height,
-                        });
-                        if h > 0 {
-                            run_start = Some(i);
-                            run_height = h;
-                        } else {
-                            run_start = None;
-                            run_height = 0;
-                        }
-                    }
+                } else if let Some(start) = run_start.take() {
+                    let contour_start = self.frame_drift_contour.len() as u32;
+                    let contour_len = (i - start) as u32;
+                    self.frame_drift_contour
+                        .extend_from_slice(&owner.cells[start..i]);
+                    self.frame_drifts.push(DriftSegment {
+                        owner: owner_id,
+                        x0: left + start as i32,
+                        y,
+                        contour_start,
+                        contour_len,
+                    });
                 }
             }
 
             if let Some(start) = run_start {
+                let contour_start = self.frame_drift_contour.len() as u32;
+                let contour_len = (owner.cells.len() - start) as u32;
+                self.frame_drift_contour
+                    .extend_from_slice(&owner.cells[start..]);
                 self.frame_drifts.push(DriftSegment {
                     owner: owner_id,
                     x0: left + start as i32,
-                    x1: left + owner.cells.len() as i32,
                     y,
-                    height: run_height,
+                    contour_start,
+                    contour_len,
                 });
             }
         }
@@ -963,16 +979,21 @@ mod tests {
         let front = WindowSurface {
             id: WindowId(1),
             rect: Rect::new(30, 10, 70, 80),
+            kind: wf_core::SurfaceKind::AppWindow,
+            settle_edge: wf_core::Edge::Top,
             can_settle: true,
         };
         let back = WindowSurface {
             id: WindowId(2),
             rect: Rect::new(0, 40, 100, 200),
+            kind: wf_core::SurfaceKind::AppWindow,
+            settle_edge: wf_core::Edge::Top,
             can_settle: true,
         };
         let scene = Scene {
             monitors: vec![monitor_1080p()],
             surfaces: vec![front, back],
+            cursor: None,
         };
         let ledges = compute_exposed_ledges(&scene);
         assert_eq!(
@@ -1011,17 +1032,22 @@ mod tests {
         let cover = WindowSurface {
             id: WindowId(1),
             rect: Rect::new(0, 10, 100, 100),
+            kind: wf_core::SurfaceKind::AppWindow,
+            settle_edge: wf_core::Edge::Top,
             can_settle: true,
         };
         let back = WindowSurface {
             id: WindowId(2),
             rect: Rect::new(10, 40, 90, 90),
+            kind: wf_core::SurfaceKind::AppWindow,
+            settle_edge: wf_core::Edge::Top,
             can_settle: true,
         };
 
         let covered_scene = Scene {
             monitors: vec![monitor_1080p()],
             surfaces: vec![cover, back],
+            cursor: None,
         };
         let ledges = compute_exposed_ledges(&covered_scene);
         assert_eq!(
@@ -1039,6 +1065,7 @@ mod tests {
         let swapped_scene = Scene {
             monitors: vec![monitor_1080p()],
             surfaces: vec![back, cover],
+            cursor: None,
         };
         let swapped_ledges = compute_exposed_ledges(&swapped_scene);
         assert_eq!(
@@ -1069,16 +1096,21 @@ mod tests {
         let occluder = WindowSurface {
             id: WindowId(10),
             rect: Rect::new(20, 0, 60, 100),
+            kind: wf_core::SurfaceKind::AppWindow,
+            settle_edge: wf_core::Edge::Top,
             can_settle: false,
         };
         let target = WindowSurface {
             id: WindowId(11),
             rect: Rect::new(0, 40, 100, 200),
+            kind: wf_core::SurfaceKind::AppWindow,
+            settle_edge: wf_core::Edge::Top,
             can_settle: true,
         };
         let scene = Scene {
             monitors: vec![monitor_1080p()],
             surfaces: vec![occluder, target],
+            cursor: None,
         };
         let ledges = compute_exposed_ledges(&scene);
         assert_eq!(
@@ -1111,11 +1143,14 @@ mod tests {
         let wide = WindowSurface {
             id: WindowId(5),
             rect: Rect::new(-100, 50, 300, 400),
+            kind: wf_core::SurfaceKind::AppWindow,
+            settle_edge: wf_core::Edge::Top,
             can_settle: true,
         };
         let scene = Scene {
             monitors: vec![left, right],
             surfaces: vec![wide],
+            cursor: None,
         };
         let ledges = compute_exposed_ledges(&scene);
         assert_eq!(
@@ -1142,13 +1177,7 @@ mod tests {
     }
 
     fn test_flake(x: f32, y: f32) -> Flake {
-        Flake {
-            x,
-            y,
-            radius: 2.5,
-            sprite: 0,
-            alpha: 255,
-        }
+        Flake::basic(x, y, 2.5, 0, 255)
     }
 
     #[test]
@@ -1157,16 +1186,21 @@ mod tests {
         let front = WindowSurface {
             id: WindowId(1),
             rect: Rect::new(10, 100, 60, 200),
+            kind: wf_core::SurfaceKind::AppWindow,
+            settle_edge: wf_core::Edge::Top,
             can_settle: true,
         };
         let back = WindowSurface {
             id: WindowId(2),
             rect: Rect::new(50, 100, 120, 200),
+            kind: wf_core::SurfaceKind::AppWindow,
+            settle_edge: wf_core::Edge::Top,
             can_settle: true,
         };
         sim.apply_scene(Scene {
             monitors: vec![monitor_1080p()],
             surfaces: vec![front, back],
+            cursor: None,
         });
 
         // Flake sweeps directly across y=100 at x=55 (covered by front [10,60) at same y).
@@ -1194,8 +1228,11 @@ mod tests {
             surfaces: vec![WindowSurface {
                 id: win_id,
                 rect: Rect::new(100, 100, 200, 300),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
 
         sim.spawn_ambient_flake(test_flake(150.0, 95.0), 0.0, 120.0);
@@ -1208,8 +1245,11 @@ mod tests {
             surfaces: vec![WindowSurface {
                 id: win_id,
                 rect: Rect::new(140, 120, 240, 320),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
         assert_eq!(sim.owner_drift_mass(win_id), 0);
         assert!(sim.detached_count() > 0);
@@ -1232,8 +1272,11 @@ mod tests {
             surfaces: vec![WindowSurface {
                 id: win_id,
                 rect: Rect::new(140, 120, 260, 340),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
         assert_eq!(sim.detached_count(), detached_before_resize);
 
@@ -1249,8 +1292,11 @@ mod tests {
             surfaces: vec![WindowSurface {
                 id: win_id,
                 rect: Rect::new(140, 120, 260, 340),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
         sim.spawn_ambient_flake(test_flake(190.0, 115.0), 0.0, 120.0);
         sim.step(0.1);
@@ -1266,8 +1312,11 @@ mod tests {
             surfaces: vec![WindowSurface {
                 id: WindowId(1),
                 rect,
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
         sim.spawn_ambient_flake(test_flake(250.0, 145.0), 0.0, 120.0);
         sim.step(0.1);
@@ -1277,6 +1326,7 @@ mod tests {
         sim.apply_scene(Scene {
             monitors: vec![monitor_1080p()],
             surfaces: vec![],
+            cursor: None,
         });
         assert_eq!(sim.owner_drift_mass(WindowId(1)), 0);
         assert!(sim.frame().drifts.is_empty());
@@ -1287,8 +1337,11 @@ mod tests {
             surfaces: vec![WindowSurface {
                 id: WindowId(2),
                 rect,
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
         assert_eq!(sim.owner_drift_mass(WindowId(2)), 0);
     }
@@ -1299,11 +1352,14 @@ mod tests {
         let back = WindowSurface {
             id: WindowId(1),
             rect: Rect::new(100, 200, 300, 400),
+            kind: wf_core::SurfaceKind::AppWindow,
+            settle_edge: wf_core::Edge::Top,
             can_settle: true,
         };
         sim.apply_scene(Scene {
             monitors: vec![monitor_1080p()],
             surfaces: vec![back],
+            cursor: None,
         });
         sim.spawn_ambient_flake(test_flake(150.0, 195.0), 0.0, 120.0);
         sim.spawn_ambient_flake(test_flake(250.0, 195.0), 0.0, 120.0);
@@ -1315,11 +1371,14 @@ mod tests {
         let front = WindowSurface {
             id: WindowId(2),
             rect: Rect::new(100, 100, 200, 300),
+            kind: wf_core::SurfaceKind::AppWindow,
+            settle_edge: wf_core::Edge::Top,
             can_settle: false,
         };
         sim.apply_scene(Scene {
             monitors: vec![monitor_1080p()],
             surfaces: vec![front, back],
+            cursor: None,
         });
         assert!(!sim.frame().drifts.is_empty());
         assert!(sim.frame().drifts.iter().all(|d| d.x0 >= 248));
@@ -1338,11 +1397,14 @@ mod tests {
         let win = WindowSurface {
             id: WindowId(77),
             rect: Rect::new(100, 150, 300, 350),
+            kind: wf_core::SurfaceKind::AppWindow,
+            settle_edge: wf_core::Edge::Top,
             can_settle: true,
         };
         sim.apply_scene(Scene {
             monitors: vec![monitor_1080p()],
             surfaces: vec![win],
+            cursor: None,
         });
         sim.spawn_ambient_flake(test_flake(200.0, 145.0), 0.0, 120.0);
         sim.step(0.1);
@@ -1362,6 +1424,7 @@ mod tests {
         sim.apply_scene(Scene {
             monitors: vec![monitor_1080p()],
             surfaces: vec![],
+            cursor: None,
         });
         assert_eq!(sim.rng_state(), rng_before);
         assert!(sim.frame().drifts.is_empty());
@@ -1377,11 +1440,14 @@ mod tests {
         let back = WindowSurface {
             id: WindowId(1),
             rect: Rect::new(0, 60, 120, 200),
+            kind: wf_core::SurfaceKind::AppWindow,
+            settle_edge: wf_core::Edge::Top,
             can_settle: true,
         };
         sim.apply_scene(Scene {
             monitors: vec![monitor_1080p()],
             surfaces: vec![back],
+            cursor: None,
         });
 
         // Build height >= 12 around x=20, x=55, x=90.
@@ -1397,36 +1463,48 @@ mod tests {
         let fg_60 = WindowSurface {
             id: WindowId(2),
             rect: Rect::new(0, 0, 40, 60),
+            kind: wf_core::SurfaceKind::AppWindow,
+            settle_edge: wf_core::Edge::Top,
             can_settle: false,
         };
         let fg_59 = WindowSurface {
             id: WindowId(3),
             rect: Rect::new(40, 0, 80, 59),
+            kind: wf_core::SurfaceKind::AppWindow,
+            settle_edge: wf_core::Edge::Top,
             can_settle: false,
         };
         let fg_50 = WindowSurface {
             id: WindowId(4),
             rect: Rect::new(80, 0, 120, 50),
+            kind: wf_core::SurfaceKind::AppWindow,
+            settle_edge: wf_core::Edge::Top,
             can_settle: false,
         };
         sim.apply_scene(Scene {
             monitors: vec![monitor_1080p()],
             surfaces: vec![fg_60, fg_59, fg_50, back],
+            cursor: None,
         });
 
-        for seg in sim.frame().drifts {
-            if seg.x0 < 40 {
-                panic!("expected zero drift under bottom=60 foreground, got {seg:?}");
-            } else if seg.x0 < 80 {
-                assert!(
-                    seg.height <= 1,
-                    "expected height <= 1 under bottom=59, got {seg:?}"
-                );
-            } else {
-                assert!(
-                    seg.height <= 10,
-                    "expected height <= 10 under bottom=50, got {seg:?}"
-                );
+        let frame = sim.frame();
+        for seg in frame.drifts {
+            let heights = frame.drift_heights(seg).expect("valid drift contour");
+            for (offset, &h) in heights.iter().enumerate() {
+                let x = seg.x0 + offset as i32;
+                if x < 40 {
+                    panic!("expected zero drift under bottom=60 foreground, got x={x}, h={h}");
+                } else if x < 80 {
+                    assert!(
+                        h <= 1,
+                        "expected height <= 1 under bottom=59, got x={x}, h={h}"
+                    );
+                } else {
+                    assert!(
+                        h <= 10,
+                        "expected height <= 10 under bottom=50, got x={x}, h={h}"
+                    );
+                }
             }
         }
 
@@ -1436,12 +1514,17 @@ mod tests {
             sim.spawn_ambient_flake(test_flake(90.0, 55.0), 0.0, 120.0);
         }
         sim.step(0.1);
-        for seg in sim.frame().drifts {
-            assert!(seg.x0 >= 40);
-            if seg.x0 < 80 {
-                assert!(seg.height <= 1);
-            } else {
-                assert!(seg.height <= 10);
+        let frame = sim.frame();
+        for seg in frame.drifts {
+            let heights = frame.drift_heights(seg).expect("valid drift contour");
+            for (offset, &h) in heights.iter().enumerate() {
+                let x = seg.x0 + offset as i32;
+                assert!(x >= 40);
+                if x < 80 {
+                    assert!(h <= 1);
+                } else {
+                    assert!(h <= 10);
+                }
             }
         }
     }
@@ -1452,11 +1535,14 @@ mod tests {
         let at_top = WindowSurface {
             id: WindowId(1),
             rect: Rect::new(100, 0, 300, 200),
+            kind: wf_core::SurfaceKind::AppWindow,
+            settle_edge: wf_core::Edge::Top,
             can_settle: true,
         };
         let scene_top = Scene {
             monitors: single_monitor.clone(),
             surfaces: vec![at_top],
+            cursor: None,
         };
         assert!(compute_exposed_ledges(&scene_top).is_empty());
 
@@ -1470,12 +1556,15 @@ mod tests {
         let near_top = WindowSurface {
             id: WindowId(2),
             rect: Rect::new(100, 4, 300, 200),
+            kind: wf_core::SurfaceKind::AppWindow,
+            settle_edge: wf_core::Edge::Top,
             can_settle: true,
         };
         assert_eq!(
             compute_exposed_ledges(&Scene {
                 monitors: single_monitor,
                 surfaces: vec![near_top],
+                cursor: None,
             }),
             vec![ExposedLedge {
                 owner: WindowId(2),
@@ -1492,6 +1581,7 @@ mod tests {
         let scene_seam = Scene {
             monitors: stacked,
             surfaces: vec![at_top],
+            cursor: None,
         };
         assert_eq!(
             compute_exposed_ledges(&scene_seam),
@@ -1517,11 +1607,14 @@ mod tests {
         let window = WindowSurface {
             id: WindowId(1),
             rect: Rect::new(-50, 0, 50, 50),
+            kind: wf_core::SurfaceKind::AppWindow,
+            settle_edge: wf_core::Edge::Top,
             can_settle: true,
         };
         let scene = Scene {
             monitors: vec![upper, lower],
             surfaces: vec![window],
+            cursor: None,
         };
         assert_eq!(
             compute_exposed_ledges(&scene),
@@ -1542,16 +1635,21 @@ mod tests {
         let foreground = WindowSurface {
             id: WindowId(1),
             rect: Rect::new(0, i32::MIN, 200, i32::MIN + 1),
+            kind: wf_core::SurfaceKind::AppWindow,
+            settle_edge: wf_core::Edge::Top,
             can_settle: false,
         };
         let rear = WindowSurface {
             id: WindowId(2),
             rect: Rect::new(0, 257, 200, 500),
+            kind: wf_core::SurfaceKind::AppWindow,
+            settle_edge: wf_core::Edge::Top,
             can_settle: true,
         };
         let scene = Scene {
             monitors: vec![monitor],
             surfaces: vec![foreground, rear],
+            cursor: None,
         };
         assert_eq!(
             compute_exposed_ledges(&scene),
@@ -1575,8 +1673,11 @@ mod tests {
             surfaces: vec![WindowSurface {
                 id,
                 rect: Rect::new(100, 150, 300, 350),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
         sim.spawn_ambient_flake(test_flake(200.0, 145.0), 0.0, 120.0);
         sim.step(0.1);
@@ -1589,8 +1690,11 @@ mod tests {
             surfaces: vec![WindowSurface {
                 id,
                 rect: Rect::new(400, 260, 600, 460),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
         assert_eq!(sim.detached_count(), 0);
         assert_eq!(sim.owner_drift_mass(id), 0);
@@ -1606,8 +1710,11 @@ mod tests {
             surfaces: vec![WindowSurface {
                 id,
                 rect: Rect::new(100, 150, 300, 350),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
         sim.spawn_ambient_flake(test_flake(200.0, 145.0), 0.0, 120.0);
         sim.step(0.1);
@@ -1620,8 +1727,11 @@ mod tests {
             surfaces: vec![WindowSurface {
                 id,
                 rect: Rect::new(100, 150, 300, 500),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
         assert_eq!(sim.owner_drift_mass(id), mass_before);
         assert_eq!(sim.detached_count(), 0);
@@ -1635,6 +1745,7 @@ mod tests {
         sim.apply_scene(Scene {
             monitors: vec![small, large_4k],
             surfaces: vec![],
+            cursor: None,
         });
 
         let mut on_small = 0usize;
@@ -1670,16 +1781,21 @@ mod tests {
         let front = WindowSurface {
             id: WindowId(99),
             rect: Rect::new(100, 0, 300, 142), // leaves 8 px clearance above y=150
+            kind: wf_core::SurfaceKind::AppWindow,
+            settle_edge: wf_core::Edge::Top,
             can_settle: false,
         };
         let back = WindowSurface {
             id,
             rect: Rect::new(100, 150, 300, 400),
+            kind: wf_core::SurfaceKind::AppWindow,
+            settle_edge: wf_core::Edge::Top,
             can_settle: true,
         };
         sim.apply_scene(Scene {
             monitors: vec![monitor_1080p()],
             surfaces: vec![front, back],
+            cursor: None,
         });
 
         for _ in 0..12 {
@@ -1687,12 +1803,20 @@ mod tests {
         }
         sim.step(0.1);
 
-        let segments = sim.frame().drifts;
-        assert!(segments.len() >= 3);
-        assert!(segments.iter().all(|s| s.height <= 8));
+        let frame = sim.frame();
+        let segments = frame.drifts;
+        assert!(!segments.is_empty());
+        let total_cols: u32 = segments.iter().map(|s| s.contour_len).sum();
+        assert!(total_cols >= 3);
+        assert!(
+            segments
+                .iter()
+                .flat_map(|s| frame.drift_heights(s).expect("valid contour"))
+                .all(|&h| h <= 8)
+        );
         // Relaxation spreads mass beyond the immediate hit column.
         let min_x = segments.iter().map(|s| s.x0).min().unwrap();
-        let max_x = segments.iter().map(|s| s.x1).max().unwrap();
+        let max_x = segments.iter().map(|s| s.x1()).max().unwrap();
         assert!(max_x - min_x > 6);
     }
 
@@ -1702,11 +1826,14 @@ mod tests {
         let front = WindowSurface {
             id: WindowId(1),
             rect: Rect::new(100, 120, 900, 600),
+            kind: wf_core::SurfaceKind::AppWindow,
+            settle_edge: wf_core::Edge::Top,
             can_settle: true,
         };
         sim.apply_scene(Scene {
             monitors: vec![monitor_1080p()],
             surfaces: vec![front],
+            cursor: None,
         });
         for _ in 0..600 {
             sim.step(1.0 / 60.0);
@@ -1731,6 +1858,7 @@ mod tests {
         sim.apply_scene(Scene {
             monitors: vec![small, large_4k],
             surfaces: vec![],
+            cursor: None,
         });
 
         for _ in 0..1500 {
@@ -1762,12 +1890,15 @@ mod tests {
                         450 + (i as i32 * 7) % 900,
                         400 + (i as i32 * 5) % 500,
                     ),
+                    kind: wf_core::SurfaceKind::AppWindow,
+                    settle_edge: wf_core::Edge::Top,
                     can_settle: true,
                 })
                 .collect();
             sim.apply_scene(Scene {
                 monitors: vec![monitor_1080p()],
                 surfaces,
+                cursor: None,
             });
             assert!(sim.exposed_ledges().len() <= count * (count + 1) / 2);
             sim.step(1.0 / 60.0);
@@ -1780,6 +1911,8 @@ mod tests {
             surfaces.push(WindowSurface {
                 id: WindowId((i + 1) as u64),
                 rect: Rect::new(100 + i * 30, 50, 115 + i * 30, 950),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: false,
             });
         }
@@ -1788,12 +1921,15 @@ mod tests {
             surfaces.push(WindowSurface {
                 id: WindowId((i + 51) as u64),
                 rect: Rect::new(80, top, 1700, top + 12),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             });
         }
         fragmented.apply_scene(Scene {
             monitors: vec![monitor_1080p()],
             surfaces,
+            cursor: None,
         });
         let ledges = fragmented.exposed_ledges();
         assert_eq!(ledges.len(), 2550);
@@ -1826,29 +1962,40 @@ mod tests {
                 WindowSurface {
                     id: WindowId(1),
                     rect: Rect::new(-100, 100, 150, 200),
+                    kind: wf_core::SurfaceKind::AppWindow,
+                    settle_edge: wf_core::Edge::Top,
                     can_settle: false,
                 },
                 WindowSurface {
                     id: WindowId(2),
                     rect: Rect::new(80, 120, 320, 194),
+                    kind: wf_core::SurfaceKind::AppWindow,
+                    settle_edge: wf_core::Edge::Top,
                     can_settle: true,
                 },
                 WindowSurface {
                     id: WindowId(3),
                     rect: Rect::new(260, 140, 520, 198),
+                    kind: wf_core::SurfaceKind::AppWindow,
+                    settle_edge: wf_core::Edge::Top,
                     can_settle: false,
                 },
                 WindowSurface {
                     id: WindowId(4),
                     rect: Rect::new(-200, 200, 700, 600),
+                    kind: wf_core::SurfaceKind::AppWindow,
+                    settle_edge: wf_core::Edge::Top,
                     can_settle: true,
                 },
                 WindowSurface {
                     id: WindowId(5),
                     rect: Rect::new(100, 1440, 600, 1800),
+                    kind: wf_core::SurfaceKind::AppWindow,
+                    settle_edge: wf_core::Edge::Top,
                     can_settle: true,
                 },
             ],
+            cursor: None,
         };
         let ledges = compute_exposed_ledges(&complex);
 
@@ -1897,12 +2044,15 @@ mod tests {
                     600 + (i * 9) % 1000,
                     500 + (i * 6) % 700,
                 ),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             })
             .collect();
         let scene = Scene {
             monitors: vec![Rect::new(0, 0, 2560, 1440)],
             surfaces,
+            cursor: None,
         };
         let start = Instant::now();
         sim.apply_scene(scene);
@@ -1924,8 +2074,11 @@ mod tests {
             surfaces: vec![WindowSurface {
                 id,
                 rect: Rect::new(100, 100, 200, 300),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
         sim.spawn_ambient_flake(test_flake(150.0, 95.0), 0.0, 120.0);
         sim.step(0.1);
@@ -1938,8 +2091,11 @@ mod tests {
             surfaces: vec![WindowSurface {
                 id,
                 rect: Rect::new(101, 101, 201, 301),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
         assert_eq!(sim.owner_drift_mass(id), mass);
         assert_eq!(sim.detached_count(), 0);
@@ -1950,8 +2106,11 @@ mod tests {
             surfaces: vec![WindowSurface {
                 id,
                 rect: Rect::new(100, 100, 200, 300),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
         assert_eq!(sim.owner_drift_mass(id), mass);
         assert_eq!(sim.detached_count(), 0);
@@ -1962,8 +2121,11 @@ mod tests {
             surfaces: vec![WindowSurface {
                 id,
                 rect: Rect::new(101, 100, 201, 300),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
         assert_eq!(sim.owner_drift_mass(id), mass);
         sim.apply_scene(Scene {
@@ -1971,8 +2133,11 @@ mod tests {
             surfaces: vec![WindowSurface {
                 id,
                 rect: Rect::new(102, 100, 202, 300),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
         assert_eq!(sim.owner_drift_mass(id), 0);
         assert!(sim.detached_count() > 0);
@@ -1987,21 +2152,28 @@ mod tests {
         let overhang = WindowSurface {
             id: WindowId(1),
             rect: Rect::new(130, 50, 160, 196),
+            kind: wf_core::SurfaceKind::AppWindow,
+            settle_edge: wf_core::Edge::Top,
             can_settle: false,
         };
         let blocker = WindowSurface {
             id: WindowId(2),
             rect: Rect::new(160, 50, 175, 220),
+            kind: wf_core::SurfaceKind::AppWindow,
+            settle_edge: wf_core::Edge::Top,
             can_settle: false,
         };
         let target = WindowSurface {
             id: WindowId(3),
             rect: Rect::new(100, 200, 200, 400),
+            kind: wf_core::SurfaceKind::AppWindow,
+            settle_edge: wf_core::Edge::Top,
             can_settle: true,
         };
         sim.apply_scene(Scene {
             monitors: vec![monitor_1080p()],
             surfaces: vec![overhang, blocker, target],
+            cursor: None,
         });
 
         // Build a tall mound just left of the cap=18 -> cap=4 boundary (x=129) AND hit right next to the gap (x=159).
@@ -2010,28 +2182,27 @@ mod tests {
             sim.step(0.1);
         }
         // Columns in [130, 160) should receive relaxed snow across the cap transition without exceeding 4.
-        let low_cap_mass: u32 = sim
-            .frame()
-            .drifts
-            .iter()
-            .filter(|d| d.owner == WindowId(3) && d.x0 >= 130 && d.x1 <= 160)
-            .map(|d| u32::from(d.height) * (d.x1 - d.x0) as u32)
-            .sum();
+        let frame = sim.frame();
+        let mut low_cap_mass: u32 = 0;
+        for d in frame.drifts.iter().filter(|d| d.owner == WindowId(3)) {
+            let heights = frame.drift_heights(d).expect("valid contour");
+            for (offset, &h) in heights.iter().enumerate() {
+                let x = d.x0 + offset as i32;
+                if (130..160).contains(&x) {
+                    assert!(h <= 4, "drift at x={x} exceeded cap=4: h={h}");
+                    low_cap_mass += u32::from(h);
+                }
+                // Occluded gap [160, 175) and isolated right span [175, 200) must stay completely empty.
+                assert!(
+                    x < 160,
+                    "snow leaked into occluded gap or across to [175, 200): x={x}, h={h}"
+                );
+            }
+        }
         assert!(
             low_cap_mass > 0,
             "snow should relax seamlessly across cap=18..cap=4 boundary"
         );
-        for d in sim.frame().drifts.iter().filter(|d| d.owner == WindowId(3)) {
-            if d.x0 >= 130 && d.x1 <= 160 {
-                assert!(d.height <= 4, "drift in [130,160) exceeded cap=4: {:?}", d);
-            }
-            // Occluded gap [160, 175) and isolated right span [175, 200) must stay completely empty.
-            assert!(
-                d.x1 <= 160,
-                "snow leaked into occluded gap or across to [175, 200): {:?}",
-                d
-            );
-        }
     }
 
     #[test]
@@ -2047,6 +2218,7 @@ mod tests {
         sim.apply_scene(Scene {
             monitors: vec![monitor_1080p()],
             surfaces: vec![],
+            cursor: None,
         });
         assert!(sim.frame().flakes.len() <= 300);
 
@@ -2056,17 +2228,7 @@ mod tests {
         sim.step(-0.5);
         assert_eq!(sim.rng_state(), before);
 
-        sim.spawn_ambient_flake(
-            Flake {
-                x: f32::NAN,
-                y: 10.0,
-                radius: 2.0,
-                sprite: 0,
-                alpha: 200,
-            },
-            0.0,
-            50.0,
-        );
+        sim.spawn_ambient_flake(Flake::basic(f32::NAN, 10.0, 2.0, 0, 200), 0.0, 50.0);
         assert!(
             sim.frame()
                 .flakes
@@ -2084,6 +2246,7 @@ mod tests {
         nan_density.apply_scene(Scene {
             monitors: vec![monitor_1080p()],
             surfaces: vec![],
+            cursor: None,
         });
         assert!(nan_density.frame().flakes.is_empty());
     }
@@ -2097,8 +2260,11 @@ mod tests {
             surfaces: vec![WindowSurface {
                 id,
                 rect: Rect::new(100, 100, 200, 300),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
         sim.spawn_ambient_flake(test_flake(150.0, 95.0), 0.0, 120.0);
         sim.step(0.1);
@@ -2116,8 +2282,11 @@ mod tests {
                 surfaces: vec![WindowSurface {
                     id,
                     rect,
+                    kind: wf_core::SurfaceKind::AppWindow,
+                    settle_edge: wf_core::Edge::Top,
                     can_settle: true,
                 }],
+                cursor: None,
             });
             assert_eq!(sim.frame().drifts, drifts_before.as_slice());
             assert_eq!(sim.detached_count(), 0);
@@ -2130,8 +2299,11 @@ mod tests {
                 surfaces: vec![WindowSurface {
                     id,
                     rect,
+                    kind: wf_core::SurfaceKind::AppWindow,
+                    settle_edge: wf_core::Edge::Top,
                     can_settle: true,
                 }],
+                cursor: None,
             });
             assert_eq!(sim.frame().drifts, drifts_before.as_slice());
         }
@@ -2140,8 +2312,11 @@ mod tests {
             surfaces: vec![WindowSurface {
                 id,
                 rect: Rect::new(102, 100, 202, 300),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
         assert_eq!(sim.owner_drift_mass(id), 0);
         assert!(sim.detached_count() > 0);
@@ -2156,8 +2331,11 @@ mod tests {
             surfaces: vec![WindowSurface {
                 id,
                 rect: Rect::new(100, 120, 240, 320),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
         sim.spawn_ambient_flake(test_flake(170.0, 115.0), 0.0, 120.0);
         sim.step(0.1);
@@ -2171,8 +2349,11 @@ mod tests {
             surfaces: vec![WindowSurface {
                 id,
                 rect: Rect::new(100, 120, 240, 500),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
         assert_eq!(sim.owner_drift_mass(id), mass_before);
         assert_eq!(sim.detached_count(), 0);
@@ -2183,8 +2364,11 @@ mod tests {
             surfaces: vec![WindowSurface {
                 id,
                 rect: Rect::new(120, 140, 260, 520),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
         assert_eq!(sim.owner_drift_mass(id), 0);
         assert_eq!(sim.detached_count(), 0);
@@ -2197,6 +2381,7 @@ mod tests {
         sim.apply_scene(Scene {
             monitors: vec![huge; 5],
             surfaces: vec![],
+            cursor: None,
         });
         assert_eq!(sim.frame().flakes.len(), SimConfig::default().max_flakes);
         sim.step(1.0 / 60.0);
@@ -2211,8 +2396,11 @@ mod tests {
             surfaces: vec![WindowSurface {
                 id,
                 rect: Rect::new(100, 120, 200, 320),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
 
         // Hit directly onto the extreme left (x=100) and right (x=199) edge columns.
@@ -2230,8 +2418,11 @@ mod tests {
                 surfaces: vec![WindowSurface {
                     id,
                     rect,
+                    kind: wf_core::SurfaceKind::AppWindow,
+                    settle_edge: wf_core::Edge::Top,
                     can_settle: true,
                 }],
+                cursor: None,
             });
         }
         assert_eq!(sim.owner_drift_mass(id), mass_before);
@@ -2244,8 +2435,11 @@ mod tests {
                 surfaces: vec![WindowSurface {
                     id,
                     rect,
+                    kind: wf_core::SurfaceKind::AppWindow,
+                    settle_edge: wf_core::Edge::Top,
                     can_settle: true,
                 }],
+                cursor: None,
             });
         }
         assert_eq!(sim.owner_drift_mass(id), mass_before);
@@ -2260,6 +2454,7 @@ mod tests {
         sim.apply_scene(Scene {
             monitors: vec![m_pos, m_pos, m_pos, m_pos, m_pos, m_neg],
             surfaces: vec![],
+            cursor: None,
         });
         assert_eq!(sim.frame().flakes.len(), SimConfig::default().max_flakes);
         let on_sixth = sim.frame().flakes.iter().filter(|f| f.x < 0.0).count();
@@ -2279,8 +2474,11 @@ mod tests {
             surfaces: vec![WindowSurface {
                 id,
                 rect: Rect::new(100, 120, 200, 320),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
         sim.spawn_ambient_flake(test_flake(199.0, 115.0), 0.0, 120.0);
         sim.step(0.1);
@@ -2294,16 +2492,22 @@ mod tests {
             surfaces: vec![WindowSurface {
                 id,
                 rect: Rect::new(99, 120, 199, 320),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
         sim.apply_scene(Scene {
             monitors: vec![monitor_1080p()],
             surfaces: vec![WindowSurface {
                 id,
                 rect: Rect::new(99, 120, 199, 360),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
         sim.set_paused(true);
         sim.apply_scene(Scene {
@@ -2311,8 +2515,11 @@ mod tests {
             surfaces: vec![WindowSurface {
                 id,
                 rect: Rect::new(99, 120, 199, 420),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
         sim.set_paused(false);
         sim.apply_scene(Scene {
@@ -2320,8 +2527,11 @@ mod tests {
             surfaces: vec![WindowSurface {
                 id,
                 rect: Rect::new(100, 120, 200, 420),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
         assert_eq!(sim.owner_drift_mass(id), mass_before);
         assert_eq!(sim.frame().drifts, drifts_before.as_slice());
@@ -2332,8 +2542,11 @@ mod tests {
             surfaces: vec![WindowSurface {
                 id,
                 rect: Rect::new(99, 120, 199, 420),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
         assert!(sim.owner_drift_mass(id) < mass_before);
         sim.apply_scene(Scene {
@@ -2341,8 +2554,11 @@ mod tests {
             surfaces: vec![WindowSurface {
                 id,
                 rect: Rect::new(99, 120, 205, 420),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
         assert_eq!(sim.owner_drift_mass(id), mass_before);
         assert_eq!(sim.frame().drifts, drifts_before.as_slice());
@@ -2354,8 +2570,11 @@ mod tests {
             surfaces: vec![WindowSurface {
                 id,
                 rect: Rect::new(100, 120, 200, 320),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
         sim_shrink.spawn_ambient_flake(test_flake(199.0, 115.0), 0.0, 120.0);
         sim_shrink.step(0.1);
@@ -2366,32 +2585,44 @@ mod tests {
             surfaces: vec![WindowSurface {
                 id,
                 rect: Rect::new(99, 120, 199, 320),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
         sim_shrink.apply_scene(Scene {
             monitors: vec![monitor_1080p()],
             surfaces: vec![WindowSurface {
                 id,
                 rect: Rect::new(99, 120, 199, 320),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
         sim_shrink.apply_scene(Scene {
             monitors: vec![monitor_1080p()],
             surfaces: vec![WindowSurface {
                 id,
                 rect: Rect::new(99, 120, 180, 320),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
         sim_shrink.apply_scene(Scene {
             monitors: vec![monitor_1080p()],
             surfaces: vec![WindowSurface {
                 id,
                 rect: Rect::new(99, 120, 205, 320),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
         assert_eq!(sim_shrink.owner_drift_mass(id), 0);
     }
@@ -2410,14 +2641,19 @@ mod tests {
                 WindowSurface {
                     id: occluder_id,
                     rect: Rect::new(101, 80, 200, 200),
+                    kind: wf_core::SurfaceKind::AppWindow,
+                    settle_edge: wf_core::Edge::Top,
                     can_settle: false,
                 },
                 WindowSurface {
                     id,
                     rect: Rect::new(100, 120, 200, 320),
+                    kind: wf_core::SurfaceKind::AppWindow,
+                    settle_edge: wf_core::Edge::Top,
                     can_settle: true,
                 },
             ],
+            cursor: None,
         });
         sim.spawn_ambient_flake(test_flake(100.0, 115.0), 0.0, 120.0);
         sim.step(0.1);
@@ -2429,14 +2665,19 @@ mod tests {
                 WindowSurface {
                     id: occluder_id,
                     rect: Rect::new(102, 80, 201, 200),
+                    kind: wf_core::SurfaceKind::AppWindow,
+                    settle_edge: wf_core::Edge::Top,
                     can_settle: false,
                 },
                 WindowSurface {
                     id,
                     rect: Rect::new(101, 120, 201, 320),
+                    kind: wf_core::SurfaceKind::AppWindow,
+                    settle_edge: wf_core::Edge::Top,
                     can_settle: true,
                 },
             ],
+            cursor: None,
         });
         assert_eq!(sim.owner_drift_mass(id), 0);
         assert_eq!(sim.detached_count(), 0);
@@ -2446,8 +2687,11 @@ mod tests {
             surfaces: vec![WindowSurface {
                 id,
                 rect: Rect::new(102, 120, 202, 320),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
         assert_eq!(sim.detached_count(), 1);
         assert!((sim.frame().flakes[0].x - 100.0).abs() < 0.01);
@@ -2461,14 +2705,19 @@ mod tests {
                 WindowSurface {
                     id: occluder_id,
                     rect: Rect::new(100, 80, 199, 200),
+                    kind: wf_core::SurfaceKind::AppWindow,
+                    settle_edge: wf_core::Edge::Top,
                     can_settle: false,
                 },
                 WindowSurface {
                     id,
                     rect: Rect::new(100, 120, 200, 320),
+                    kind: wf_core::SurfaceKind::AppWindow,
+                    settle_edge: wf_core::Edge::Top,
                     can_settle: true,
                 },
             ],
+            cursor: None,
         });
         sim_shrink.spawn_ambient_flake(test_flake(199.0, 115.0), 0.0, 120.0);
         sim_shrink.step(0.1);
@@ -2480,14 +2729,19 @@ mod tests {
                 WindowSurface {
                     id: occluder_id,
                     rect: Rect::new(99, 80, 198, 200),
+                    kind: wf_core::SurfaceKind::AppWindow,
+                    settle_edge: wf_core::Edge::Top,
                     can_settle: false,
                 },
                 WindowSurface {
                     id,
                     rect: Rect::new(99, 120, 199, 320),
+                    kind: wf_core::SurfaceKind::AppWindow,
+                    settle_edge: wf_core::Edge::Top,
                     can_settle: true,
                 },
             ],
+            cursor: None,
         });
         assert_eq!(sim_shrink.owner_drift_mass(id), 0);
         assert_eq!(sim_shrink.detached_count(), 0);
@@ -2497,8 +2751,11 @@ mod tests {
             surfaces: vec![WindowSurface {
                 id,
                 rect: Rect::new(99, 120, 180, 320),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
         assert_eq!(sim_shrink.detached_count(), 1);
         assert!((sim_shrink.frame().flakes[0].x - 199.0).abs() < 0.01);
@@ -2511,8 +2768,11 @@ mod tests {
             surfaces: vec![WindowSurface {
                 id,
                 rect: Rect::new(100, 120, 200, 320),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
         sim_combo.spawn_ambient_flake(test_flake(180.0, 115.0), 0.0, 120.0);
         sim_combo.spawn_ambient_flake(test_flake(195.0, 115.0), 0.0, 120.0);
@@ -2524,8 +2784,11 @@ mod tests {
             surfaces: vec![WindowSurface {
                 id,
                 rect: Rect::new(99, 120, 180, 320),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
         assert!(sim_combo.detached_count() >= 2);
         assert!(
@@ -2548,15 +2811,18 @@ mod tests {
             surfaces: vec![WindowSurface {
                 id,
                 rect: Rect::new(99, 120, 205, 320),
+                kind: wf_core::SurfaceKind::AppWindow,
+                settle_edge: wf_core::Edge::Top,
                 can_settle: true,
             }],
+            cursor: None,
         });
         assert!(
             sim_combo
                 .frame()
                 .drifts
                 .iter()
-                .all(|d| d.owner != id || d.x1 <= 180),
+                .all(|d| d.owner != id || d.x1() <= 180),
             "shrunk columns >= 180 must not resurrect on regrowth: {:?}",
             sim_combo.frame().drifts
         );

@@ -1,0 +1,190 @@
+//! Borrowed per-frame simulation output primitives for rendering.
+
+use crate::WindowId;
+
+/// Visual depth layer for parallax snowfall and wind response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DepthLayer {
+    Far,
+    #[default]
+    Mid,
+    Near,
+}
+
+/// Single active snowflake to rasterize in signed physical screen space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Flake {
+    pub x: f32,
+    pub y: f32,
+    pub radius: f32,
+    pub sprite: u8,
+    pub alpha: u8,
+    pub depth: DepthLayer,
+    pub rotation_rad: f32,
+    pub flutter_phase_rad: f32,
+}
+
+impl Flake {
+    /// Creates a standard mid-layer flake with neutral rotation and flutter phase.
+    pub const fn basic(x: f32, y: f32, radius: f32, sprite: u8, alpha: u8) -> Self {
+        Self {
+            x,
+            y,
+            radius,
+            sprite,
+            alpha,
+            depth: DepthLayer::Mid,
+            rotation_rad: 0.0,
+            flutter_phase_rad: 0.0,
+        }
+    }
+}
+
+/// Contiguous horizontal snow drift span attached to `owner` along edge `y`.
+///
+/// Per-column heights reside in [`Frame::drift_contour`] at `[contour_start .. contour_start + contour_len)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DriftSegment {
+    pub owner: WindowId,
+    pub x0: i32,
+    pub y: i32,
+    pub contour_start: u32,
+    pub contour_len: u32,
+}
+
+impl DriftSegment {
+    /// Returns the exclusive right-hand screen X coordinate (`x0 + contour_len`), saturating to `i32::MAX`.
+    pub const fn x1(self) -> i32 {
+        let sum = self.x0 as i64 + self.contour_len as i64;
+        if sum > i32::MAX as i64 {
+            i32::MAX
+        } else {
+            sum as i32
+        }
+    }
+}
+
+/// Falling snow clump shed during window drags, shakes, or close cascades.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CascadeClump {
+    pub x: f32,
+    pub y: f32,
+    pub radius: f32,
+    pub angle_rad: f32,
+    pub stretch: f32,
+    pub alpha: u8,
+    pub sprite: u8,
+}
+
+/// Stationary crystalline icicle attached below a window edge.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Icicle {
+    pub owner: WindowId,
+    pub x: f32,
+    pub root_y: i32,
+    pub length: f32,
+    pub root_width: f32,
+    pub alpha: u8,
+    pub glint_phase_rad: f32,
+}
+
+/// Falling ice shard snapped from a moved, resized, or closed host window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FallingShard {
+    pub x: f32,
+    pub y: f32,
+    pub length: f32,
+    pub width: f32,
+    pub angle_rad: f32,
+    pub alpha: u8,
+}
+
+/// Horizontal facing direction for autonomous winter companions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Facing {
+    Left,
+    #[default]
+    Right,
+}
+
+/// Animation phase for the taskbar mini snowplow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SnowplowPose {
+    #[default]
+    Entering,
+    Plowing,
+    Exiting,
+}
+
+/// Renderable state for an autonomous mini snowplow clearing taskbar snow.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SnowplowState {
+    pub x: f32,
+    pub baseline_y: f32,
+    pub facing: Facing,
+    pub pose: SnowplowPose,
+    pub tread_phase: f32,
+    pub beacon_phase: f32,
+}
+
+/// Lifecycle phase for the autonomous taskbar snowman companion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SnowmanPose {
+    #[default]
+    Rolling,
+    Stacking,
+    Idle,
+    Melting,
+}
+
+/// Renderable state for an autonomous miniature snowman.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SnowmanState {
+    pub x: f32,
+    pub baseline_y: f32,
+    pub facing: Facing,
+    pub pose: SnowmanPose,
+    pub visible_tiers: u8,
+    pub tier_radii: [f32; 3],
+    pub melt: f32,
+    pub sway_phase: f32,
+    pub scarf_color: u8,
+    pub hat_style: u8,
+}
+
+/// Borrowed simulation output for a single rendered frame.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Frame<'a> {
+    pub flakes: &'a [Flake],
+    pub drifts: &'a [DriftSegment],
+    pub drift_contour: &'a [u8],
+    pub clumps: &'a [CascadeClump],
+    pub icicles: &'a [Icicle],
+    pub shards: &'a [FallingShard],
+    pub snowplows: &'a [SnowplowState],
+    pub snowmen: &'a [SnowmanState],
+}
+
+impl<'a> Frame<'a> {
+    /// Returns an empty frame referencing static empty slices.
+    pub const fn empty() -> Self {
+        Self {
+            flakes: &[],
+            drifts: &[],
+            drift_contour: &[],
+            clumps: &[],
+            icicles: &[],
+            shards: &[],
+            snowplows: &[],
+            snowmen: &[],
+        }
+    }
+
+    /// Safely resolves the per-column height slice for `segment`, returning `None` on out-of-bounds.
+    pub fn drift_heights(&self, segment: &DriftSegment) -> Option<&'a [u8]> {
+        let start = usize::try_from(segment.contour_start).ok()?;
+        let len = usize::try_from(segment.contour_len).ok()?;
+        let end = start.checked_add(len)?;
+        self.drift_contour.get(start..end)
+    }
+}

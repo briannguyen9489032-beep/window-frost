@@ -650,23 +650,14 @@ mod tests {
         );
         sim.apply_scene(Scene {
             monitors: vec![monitor],
-            surfaces: vec![WindowSurface {
-                id: WindowId(1),
-                rect: Rect::new(100, 150, 300, 350),
-                can_settle: true,
-            }],
+            surfaces: vec![WindowSurface::app(
+                WindowId(1),
+                Rect::new(100, 150, 300, 350),
+                true,
+            )],
+            cursor: None,
         });
-        sim.spawn_ambient_flake(
-            Flake {
-                x: 200.0,
-                y: 145.0,
-                radius: 2.5,
-                sprite: 0,
-                alpha: 255,
-            },
-            0.0,
-            120.0,
-        );
+        sim.spawn_ambient_flake(Flake::basic(200.0, 145.0, 2.5, 0, 255), 0.0, 120.0);
         sim.step(0.1);
         assert!(sim.owner_drift_mass(WindowId(1)) > 0);
 
@@ -678,10 +669,12 @@ mod tests {
                 Ok(Scene {
                     monitors: vec![monitor],
                     surfaces: vec![],
+                    cursor: None,
                 }),
                 Ok(Scene {
                     monitors: vec![monitor],
                     surfaces: vec![],
+                    cursor: None,
                 }),
             ]),
         };
@@ -756,6 +749,7 @@ mod tests {
             responses: VecDeque::from([Ok(Scene {
                 monitors: vec![m2],
                 surfaces: vec![],
+                cursor: None,
             })]),
             calls: 0,
         };
@@ -800,10 +794,7 @@ mod tests {
     #[test]
     fn recovery_counts_consecutive_rebuild_and_upload_failures_and_allows_fullscreen_empty() {
         let monitor = Rect::new(0, 0, 1920, 1080);
-        let frame = Frame {
-            flakes: &[],
-            drifts: &[],
-        };
+        let frame = Frame::empty();
         let mut surface = MockSurface::new();
         let mut errors = 0u32;
 
@@ -849,10 +840,12 @@ mod tests {
                 Ok(Scene {
                     monitors: vec![m1],
                     surfaces: vec![],
+                    cursor: None,
                 }),
                 Ok(Scene {
                     monitors: vec![m2],
                     surfaces: vec![],
+                    cursor: None,
                 }),
             ]),
         };
@@ -906,6 +899,7 @@ mod tests {
                 Ok(Scene {
                     monitors: vec![m2],
                     surfaces: vec![],
+                    cursor: None,
                 }),
             ]),
         };
@@ -976,6 +970,7 @@ mod tests {
                 Ok(Scene {
                     monitors: vec![m2],
                     surfaces: vec![],
+                    cursor: None,
                 }),
             ]),
             calls: 0,
