@@ -7,7 +7,7 @@ mod sprites;
 pub mod toy;
 
 use sprites::{SPRITE_COUNT, SPRITE_SIZE, SpriteMask, build_sprites};
-use wf_core::{BgraTarget, DriftSegment, Flake, Frame, Rasterizer};
+use wf_core::{BgraTarget, DepthLayer, Flake, Frame, Rasterizer};
 
 /// Software rasterizer producing premultiplied BGRA pixels for layered windows.
 #[derive(Debug, Clone)]
@@ -26,62 +26,6 @@ impl SoftwareRasterizer {
     pub fn new() -> Self {
         Self {
             sprites: build_sprites(),
-        }
-    }
-
-    fn draw_drift(&self, drift: &DriftSegment, heights: &[u8], target: &mut BgraTarget<'_>) {
-        if heights.is_empty() {
-            return;
-        }
-        let target_w = i64::from(target.screen.width());
-        let target_h = i64::from(target.screen.height());
-        let screen_left = i64::from(target.screen.left);
-        let screen_top = i64::from(target.screen.top);
-
-        let seg_x0 = i64::from(drift.x0);
-        let seg_x1 = seg_x0.saturating_add(heights.len() as i64);
-        let local_x0 = (seg_x0 - screen_left).clamp(0, target_w) as i32;
-        let local_x1 = (seg_x1 - screen_left).clamp(0, target_w) as i32;
-        if local_x1 <= local_x0 {
-            return;
-        }
-
-        let base_y = i64::from(drift.y) - screen_top;
-        for lx in local_x0..local_x1 {
-            let col_idx = ((i64::from(lx) + screen_left) - seg_x0) as usize;
-            let col_h = i64::from(heights[col_idx]);
-            if col_h <= 0 {
-                continue;
-            }
-            let top_y = base_y - col_h;
-            let y_start = top_y.clamp(0, target_h) as i32;
-            let y_end = base_y.clamp(0, target_h) as i32;
-            if y_end <= y_start {
-                continue;
-            }
-
-            let col_x_byte = (lx as usize) * 4;
-            for ly in y_start..y_end {
-                let row_from_top = (i64::from(ly) - top_y) as f32;
-                let frac = if col_h <= 1 {
-                    0.0
-                } else {
-                    (row_from_top / ((col_h - 1) as f32)).clamp(0.0, 1.0)
-                };
-
-                let (r, g, b, alpha) = if i64::from(ly) == top_y {
-                    (255u8, 255u8, 255u8, 208u8)
-                } else {
-                    let r = (255.0 - 31.0 * frac).round() as u8;
-                    let g = (255.0 - 18.0 * frac).round() as u8;
-                    let b = 255u8;
-                    let alpha = (246.0 - 14.0 * frac).round() as u8;
-                    (r, g, b, alpha)
-                };
-
-                let offset = (ly as usize) * target.stride + col_x_byte;
-                blend_premul_bgra(&mut target.bytes[offset..offset + 4], b, g, r, alpha);
-            }
         }
     }
 
@@ -111,6 +55,17 @@ impl SoftwareRasterizer {
 
         let sprite = &self.sprites[(flake.sprite as usize) % SPRITE_COUNT];
         let inv_diam = 1.0 / (2.0 * r);
+        let (tint_b, tint_g, tint_r) = match flake.depth {
+            DepthLayer::Far => (255u8, 244u8, 232u8),
+            DepthLayer::Mid => (255u8, 250u8, 245u8),
+            DepthLayer::Near => (255u8, 254u8, 252u8),
+        };
+        let rot = if flake.rotation_rad.is_finite() && flake.rotation_rad.abs() > 1e-4 {
+            let (s, c) = flake.rotation_rad.sin_cos();
+            Some((s, c))
+        } else {
+            None
+        };
 
         for ly in cy0..cy1 {
             let v = ((f64::from(ly) + 0.5) - (local_cy - r)) * inv_diam;
@@ -124,7 +79,17 @@ impl SoftwareRasterizer {
                 if !(0.0..1.0).contains(&u) {
                     continue;
                 }
-                let mask_alpha = sample_sprite_bilinear(sprite, u as f32, v as f32);
+                let (su, sv) = if let Some((sin_a, cos_a)) = rot {
+                    let du = u as f32 - 0.5;
+                    let dv = v as f32 - 0.5;
+                    (du * cos_a - dv * sin_a + 0.5, du * sin_a + dv * cos_a + 0.5)
+                } else {
+                    (u as f32, v as f32)
+                };
+                if !(0.0..1.0).contains(&su) || !(0.0..1.0).contains(&sv) {
+                    continue;
+                }
+                let mask_alpha = sample_sprite_bilinear(sprite, su, sv);
                 if mask_alpha == 0 {
                     continue;
                 }
@@ -135,7 +100,13 @@ impl SoftwareRasterizer {
                 }
 
                 let offset = row_offset + (lx as usize) * 4;
-                blend_premul_bgra(&mut target.bytes[offset..offset + 4], 255, 250, 245, src_a);
+                blend_premul_bgra(
+                    &mut target.bytes[offset..offset + 4],
+                    tint_b,
+                    tint_g,
+                    tint_r,
+                    src_a,
+                );
             }
         }
     }
@@ -191,10 +162,25 @@ impl Rasterizer for SoftwareRasterizer {
             target.bytes[start..start + row_bytes].fill(0);
         }
 
+        for ic in frame.icicles {
+            icicle::draw_icicle(ic, &mut target);
+        }
+        for shard in frame.shards {
+            icicle::draw_falling_shard(shard, &mut target);
+        }
         for drift in frame.drifts {
             if let Some(heights) = frame.drift_heights(drift) {
-                self.draw_drift(drift, heights, &mut target);
+                drift::draw_sculpted_drift(drift, heights, &mut target);
             }
+        }
+        for clump in frame.clumps {
+            clump::draw_cascade_clump(clump, &mut target);
+        }
+        for plow in frame.snowplows {
+            toy::draw_snowplow(plow, &mut target);
+        }
+        for snowman in frame.snowmen {
+            toy::draw_snowman(snowman, &mut target);
         }
         for flake in frame.flakes {
             self.draw_flake(flake, &mut target);
@@ -695,5 +681,121 @@ mod tests {
             bytes.as_chunks::<4>().0.iter().any(|px| px[3] > 0),
             "expected radius-256 flake overlapping target edge to render non-zero alpha"
         );
+    }
+
+    #[test]
+    fn composite_frame_renders_all_layers_without_premul_violation() {
+        use wf_core::{
+            CascadeClump, DepthLayer, Facing, FallingShard, Icicle, SnowmanPose, SnowmanState,
+            SnowplowPose, SnowplowState,
+        };
+
+        let mut raster = SoftwareRasterizer::new();
+        let screen = Rect::new(0, 0, 320, 240);
+        let stride = 320 * 4;
+        let mut bytes = vec![0u8; 240 * stride];
+
+        let contour = [10u8; 80];
+        let drifts = [DriftSegment {
+            owner: WindowId(1),
+            x0: 40,
+            y: 60,
+            contour_start: 0,
+            contour_len: 80,
+        }];
+        let icicles = [Icicle {
+            owner: WindowId(1),
+            x: 60.0,
+            root_y: 120,
+            length: 24.0,
+            root_width: 6.0,
+            alpha: 220,
+            glint_phase_rad: 0.4,
+        }];
+        let shards = [FallingShard {
+            x: 100.0,
+            y: 150.0,
+            length: 10.0,
+            width: 3.0,
+            angle_rad: 0.3,
+            alpha: 210,
+        }];
+        let clumps = [CascadeClump {
+            x: 150.0,
+            y: 100.0,
+            radius: 7.0,
+            angle_rad: 0.5,
+            stretch: 1.2,
+            alpha: 230,
+            sprite: 2,
+        }];
+        let snowplows = [SnowplowState {
+            x: 200.0,
+            baseline_y: 220.0,
+            facing: Facing::Right,
+            pose: SnowplowPose::Plowing,
+            tread_phase: 0.5,
+            beacon_phase: 1.0,
+        }];
+        let snowmen = [SnowmanState {
+            x: 270.0,
+            baseline_y: 220.0,
+            facing: Facing::Left,
+            pose: SnowmanPose::Idle,
+            visible_tiers: 3,
+            tier_radii: [10.0, 7.5, 5.2],
+            melt: 0.0,
+            sway_phase: 0.2,
+            scarf_color: 0,
+            hat_style: 1,
+        }];
+        let flakes = [
+            Flake {
+                x: 20.0,
+                y: 20.0,
+                radius: 3.0,
+                sprite: 0,
+                alpha: 180,
+                depth: DepthLayer::Far,
+                rotation_rad: 0.4,
+                flutter_phase_rad: 0.0,
+            },
+            Flake {
+                x: 250.0,
+                y: 40.0,
+                radius: 6.0,
+                sprite: 4,
+                alpha: 245,
+                depth: DepthLayer::Near,
+                rotation_rad: 0.8,
+                flutter_phase_rad: 0.2,
+            },
+        ];
+
+        raster.draw(
+            Frame {
+                flakes: &flakes,
+                drifts: &drifts,
+                drift_contour: &contour,
+                clumps: &clumps,
+                icicles: &icicles,
+                shards: &shards,
+                snowplows: &snowplows,
+                snowmen: &snowmen,
+            },
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut bytes,
+            },
+        );
+
+        assert_premul_invariant(&bytes);
+        // Drift, icicle, clump, snowplow, and snowman regions all have non-zero pixels.
+        assert!(bytes[55 * stride + 80 * 4 + 3] > 0);
+        assert!(bytes[126 * stride + 60 * 4 + 3] > 0);
+        assert!(bytes[100 * stride + 150 * 4 + 3] > 0);
+        assert!(bytes[212 * stride + 200 * 4 + 3] > 0);
+        assert!(bytes[210 * stride + 270 * 4 + 3] > 0);
     }
 }
