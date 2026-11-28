@@ -248,7 +248,7 @@ try {
             [string]$ProfileName,
             [string[]]$ExtraArgs
         )
-        $packages = @('wf-core', 'wf-sim', 'wf-render', 'wf-win32', 'wf-app')
+        $packages = @('wf-core', 'wf-sim', 'wf-render', 'wf-win32', 'wf-cli', 'wf-app')
         $totalPassed = 0
 
         foreach ($pkg in $packages) {
