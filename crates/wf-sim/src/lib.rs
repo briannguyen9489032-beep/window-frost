@@ -201,12 +201,16 @@ impl Simulation {
                         if surface.rect.left == owner.rect.left
                             && surface.rect.top == owner.rect.top
                         {
-                            // Preserve existing top-edge snow across paused bottom/right-only resize.
-                            owner.cells.resize(width, 0);
+                            // Preserve top-edge snow and jitter stash across paused bottom/right-only resize.
+                            let old_width = owner.cells.len();
+                            reconcile_jitter_stash_on_resize(
+                                &mut owner.cells,
+                                &mut owner.jitter_stash,
+                                owner.rect.left,
+                                old_width,
+                                width,
+                            );
                             owner.caps.resize(width, 0);
-                            owner
-                                .jitter_stash
-                                .retain(|&(sx, _)| sx < surface.rect.right);
                             owner.rect = surface.rect;
                         } else {
                             // Do not spawn stale detached bursts for top/left moves while paused.
@@ -232,7 +236,8 @@ impl Simulation {
                     } else if surface.rect.left == owner.rect.left
                         && surface.rect.top == owner.rect.top
                     {
-                        if width < owner.cells.len() {
+                        let old_width = owner.cells.len();
+                        if width < old_width {
                             Self::detach_cells_slice(
                                 owner.rect.left + width as i32,
                                 owner.rect.top,
@@ -243,10 +248,13 @@ impl Simulation {
                                 self.paused,
                             );
                         }
-                        owner
-                            .jitter_stash
-                            .retain(|&(sx, _)| sx < surface.rect.right);
-                        owner.cells.resize(width, 0);
+                        reconcile_jitter_stash_on_resize(
+                            &mut owner.cells,
+                            &mut owner.jitter_stash,
+                            owner.rect.left,
+                            old_width,
+                            width,
+                        );
                         owner.caps.resize(width, 0);
                         owner.rect = surface.rect;
                     } else {
@@ -780,6 +788,35 @@ fn shift_cells_for_jitter(
     }
 
     (shifted, new_stash)
+}
+
+fn reconcile_jitter_stash_on_resize(
+    cells: &mut Vec<u8>,
+    stash: &mut Vec<(i32, u8)>,
+    left: i32,
+    old_width: usize,
+    new_width: usize,
+) {
+    cells.resize(new_width, 0);
+    if new_width == old_width {
+        return;
+    }
+    let left_64 = i64::from(left);
+    let new_right_64 = left_64 + new_width as i64;
+    if new_width > old_width {
+        stash.retain(|&(sx, h)| {
+            let rel = i64::from(sx) - left_64;
+            if rel >= 0 && rel < new_width as i64 {
+                let idx = rel as usize;
+                cells[idx] = cells[idx].max(h);
+                false
+            } else {
+                true
+            }
+        });
+    } else {
+        stash.retain(|&(sx, _)| i64::from(sx) < new_right_64);
+    }
 }
 
 fn deposit_and_relax(owner: &mut OwnerPile, hit_x: i32) {
@@ -2166,5 +2203,131 @@ mod tests {
             on_sixth > 20,
             "expected fair area-weighted sampling on 6th huge monitor, got {on_sixth}/450"
         );
+    }
+
+    #[test]
+    fn jitter_stash_survives_bottom_resize_restores_on_growth_and_prunes_on_shrink() {
+        let mut sim = Simulation::with_config(41, static_sim_config());
+        let id = WindowId(92);
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface {
+                id,
+                rect: Rect::new(100, 120, 200, 320),
+                can_settle: true,
+            }],
+        });
+        sim.spawn_ambient_flake(test_flake(199.0, 115.0), 0.0, 120.0);
+        sim.step(0.1);
+        let mass_before = sim.owner_drift_mass(id);
+        let drifts_before = sim.frame().drifts.to_vec();
+        assert!(mass_before > 0);
+
+        // 1) Stash rightmost column by jittering left [100, 200) -> [99, 199), then resize bottom while running & paused.
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface {
+                id,
+                rect: Rect::new(99, 120, 199, 320),
+                can_settle: true,
+            }],
+        });
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface {
+                id,
+                rect: Rect::new(99, 120, 199, 360),
+                can_settle: true,
+            }],
+        });
+        sim.set_paused(true);
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface {
+                id,
+                rect: Rect::new(99, 120, 199, 420),
+                can_settle: true,
+            }],
+        });
+        sim.set_paused(false);
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface {
+                id,
+                rect: Rect::new(100, 120, 200, 420),
+                can_settle: true,
+            }],
+        });
+        assert_eq!(sim.owner_drift_mass(id), mass_before);
+        assert_eq!(sim.frame().drifts, drifts_before.as_slice());
+
+        // 2) Right-edge growth while jittered brings stashed column back into visible bounds immediately.
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface {
+                id,
+                rect: Rect::new(99, 120, 199, 420),
+                can_settle: true,
+            }],
+        });
+        assert!(sim.owner_drift_mass(id) < mass_before);
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface {
+                id,
+                rect: Rect::new(99, 120, 205, 420),
+                can_settle: true,
+            }],
+        });
+        assert_eq!(sim.owner_drift_mass(id), mass_before);
+        assert_eq!(sim.frame().drifts, drifts_before.as_slice());
+
+        // 3) Actual right-edge shrink past the stashed column prunes it so subsequent regrowth stays trimmed.
+        let mut sim_shrink = Simulation::with_config(41, static_sim_config());
+        sim_shrink.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface {
+                id,
+                rect: Rect::new(100, 120, 200, 320),
+                can_settle: true,
+            }],
+        });
+        sim_shrink.spawn_ambient_flake(test_flake(199.0, 115.0), 0.0, 120.0);
+        sim_shrink.step(0.1);
+        let mass_shrink_init = sim_shrink.owner_drift_mass(id);
+        assert!(mass_shrink_init > 0);
+        sim_shrink.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface {
+                id,
+                rect: Rect::new(99, 120, 199, 320),
+                can_settle: true,
+            }],
+        });
+        sim_shrink.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface {
+                id,
+                rect: Rect::new(99, 120, 199, 320),
+                can_settle: true,
+            }],
+        });
+        sim_shrink.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface {
+                id,
+                rect: Rect::new(99, 120, 180, 320),
+                can_settle: true,
+            }],
+        });
+        sim_shrink.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface {
+                id,
+                rect: Rect::new(99, 120, 205, 320),
+                can_settle: true,
+            }],
+        });
+        assert_eq!(sim_shrink.owner_drift_mass(id), 0);
     }
 }
