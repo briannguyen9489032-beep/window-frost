@@ -167,7 +167,7 @@ pub const DEFAULT_FLAKE_SIZE: f32 = 1.20;
 /// Default normalized drift thickness multiplier.
 pub const DEFAULT_SNOW_DEPTH: f32 = 1.35;
 /// Default normalized ambient melt speed.
-pub const DEFAULT_MELT_SPEED: f32 = 0.35;
+pub const DEFAULT_MELT_SPEED: f32 = 0.12;
 /// Default frosted screen-corner vignette intensity.
 pub const DEFAULT_FROST_VIGNETTE: f32 = 0.30;
 

@@ -16,9 +16,11 @@ const MAX_SHARDS: usize = 240;
 const EDGE_INSET_PX: i32 = 6;
 const MIN_SPAN_WIDTH_PX: i32 = 14;
 const MIN_CLEARANCE_PX: u16 = 6;
-const MIN_ICICLE_SPACING_PX: f32 = 10.0;
-const MAX_ICICLE_SPACING_PX: f32 = 36.0;
-const CLUSTER_RADIUS_PX: f32 = 64.0;
+const CLUSTER_MIN_SPACING_PX: f32 = 12.0;
+const CLUSTER_MAX_SPACING_PX: f32 = 22.0;
+const CLUSTER_LINK_DISTANCE_PX: f32 = 28.0;
+const BREATHING_GAP_MIN_PX: f32 = 45.0;
+const BREATHING_GAP_MAX_PX: f32 = 95.0;
 const SPAWN_RATE_PER_SEC: f32 = 7.0;
 const MELT_RATE_PX_PER_SEC: f32 = 10.0;
 const SHARD_GRAVITY_PX_PER_SEC2: f32 = 340.0;
@@ -601,6 +603,16 @@ impl IcicleEngine {
         });
     }
 
+    fn owner_icicle_cap(&self, owner: WindowId) -> usize {
+        let exposed_width: i32 = self
+            .exposed_edges
+            .iter()
+            .filter(|edge| edge.owner == owner)
+            .map(|edge| (edge.x1 - edge.x0).max(0))
+            .sum();
+        ((exposed_width / 44) as usize).clamp(2, 12)
+    }
+
     fn seed_new_icicles(&mut self, dt: f32, rng: &mut SplitMix64) {
         if self.slots.len() >= MAX_ICICLES || self.exposed_edges.is_empty() {
             return;
@@ -620,6 +632,8 @@ impl IcicleEngine {
                 edge.max_length >= MIN_CLEARANCE_PX
                     && (edge.x1 - edge.x0) >= MIN_SPAN_WIDTH_PX
                     && self.hosts.get(&edge.owner).is_some_and(|h| !h.moving)
+                    && self.slots.iter().filter(|s| s.owner == edge.owner).count()
+                        < self.owner_icicle_cap(edge.owner)
             })
             .collect();
 
@@ -634,47 +648,90 @@ impl IcicleEngine {
                 break;
             }
             let edge = candidates[rng.range_usize(candidates.len())];
+            let owner_count = self.slots.iter().filter(|s| s.owner == edge.owner).count();
+            if owner_count >= self.owner_icicle_cap(edge.owner) {
+                continue;
+            }
             let lo = (edge.x0 + EDGE_INSET_PX) as f32;
             let hi = (edge.x1 - EDGE_INSET_PX) as f32;
             if hi <= lo {
                 continue;
             }
 
-            let span_slots: Vec<f32> = self
+            let mut owner_slots: Vec<f32> = self
                 .slots
                 .iter()
-                .filter(|slot| {
-                    slot.owner == edge.owner
-                        && slot.root_y == edge.y
-                        && slot.x >= lo
-                        && slot.x <= hi
-                })
+                .filter(|slot| slot.owner == edge.owner && slot.root_y == edge.y)
                 .map(|slot| slot.x)
                 .collect();
+            owner_slots.sort_by(f32::total_cmp);
 
-            let cluster_anchors: Vec<f32> = span_slots
+            let span_slots: Vec<f32> = owner_slots
                 .iter()
                 .copied()
-                .filter(|&sx| {
-                    let neighbors = span_slots
-                        .iter()
-                        .filter(|&&ox| (ox - sx).abs() <= CLUSTER_RADIUS_PX)
-                        .count();
-                    neighbors < 5
-                })
+                .filter(|&sx| sx >= lo && sx <= hi)
                 .collect();
 
-            let (x, min_spacing) = if !cluster_anchors.is_empty() && rng.next_f32() < 0.55 {
-                let anchor_x = cluster_anchors[rng.range_usize(cluster_anchors.len())];
-                let side = if rng.next_u64() & 1 == 0 { -1.0 } else { 1.0 };
-                let offset = rng.range_f32(MIN_ICICLE_SPACING_PX, 22.0);
-                let candidate_x = anchor_x + side * offset;
+            // Group contiguous span slots (<= 28px apart) into clusters of 2-3 icicles.
+            let mut extendable_clusters: Vec<(f32, f32)> = Vec::new();
+            let mut idx = 0usize;
+            while idx < span_slots.len() {
+                let c_min = span_slots[idx];
+                let mut c_max = c_min;
+                let mut count = 1usize;
+                idx += 1;
+                while idx < span_slots.len() && span_slots[idx] - c_max <= CLUSTER_LINK_DISTANCE_PX
+                {
+                    c_max = span_slots[idx];
+                    count += 1;
+                    idx += 1;
+                }
+                let bits = c_min.to_bits();
+                let target_size =
+                    2 + (((bits ^ (bits >> 16)).wrapping_mul(0x9E37_79B1) >> 24) & 1) as usize;
+                if count < target_size {
+                    extendable_clusters.push((c_min, c_max));
+                }
+            }
+
+            let span_width = hi - lo;
+            let prefer_extend = !extendable_clusters.is_empty()
+                && (span_width < BREATHING_GAP_MIN_PX * 1.5 || rng.next_f32() < 0.65);
+
+            let x = if prefer_extend {
+                let (c_min, c_max) =
+                    extendable_clusters[rng.range_usize(extendable_clusters.len())];
+                let offset = rng.range_f32(CLUSTER_MIN_SPACING_PX, CLUSTER_MAX_SPACING_PX);
+                let try_left_first = rng.next_u64() & 1 == 0;
+                let left_x = c_min - offset;
+                let right_x = c_max + offset;
+                let candidate_x = if try_left_first {
+                    if left_x >= lo && left_x <= hi {
+                        left_x
+                    } else {
+                        right_x
+                    }
+                } else if right_x >= lo && right_x <= hi {
+                    right_x
+                } else {
+                    left_x
+                };
                 if candidate_x < lo || candidate_x > hi {
                     continue;
                 }
-                (candidate_x, MIN_ICICLE_SPACING_PX)
+                let crowded = owner_slots.iter().any(|&ox| {
+                    let min_dist = if ox >= c_min - 0.5 && ox <= c_max + 0.5 {
+                        CLUSTER_MIN_SPACING_PX
+                    } else {
+                        BREATHING_GAP_MIN_PX
+                    };
+                    (ox - candidate_x).abs() < min_dist
+                });
+                if crowded {
+                    continue;
+                }
+                candidate_x
             } else {
-                let span_width = hi - lo;
                 let edge_band = (span_width * 0.22).min(80.0);
                 let candidate_x = if edge_band > 2.0 && rng.next_f32() < 0.35 {
                     if rng.next_u64() & 1 == 0 {
@@ -685,18 +742,15 @@ impl IcicleEngine {
                 } else {
                     rng.range_f32(lo, hi)
                 };
-                let variable_gap = rng.range_f32(MIN_ICICLE_SPACING_PX, MAX_ICICLE_SPACING_PX);
-                (candidate_x, variable_gap)
+                let breathing_gap = rng.range_f32(BREATHING_GAP_MIN_PX, BREATHING_GAP_MAX_PX);
+                let crowded = owner_slots
+                    .iter()
+                    .any(|&ox| (ox - candidate_x).abs() < breathing_gap);
+                if crowded {
+                    continue;
+                }
+                candidate_x
             };
-
-            let crowded = self.slots.iter().any(|slot| {
-                slot.owner == edge.owner
-                    && slot.root_y == edge.y
-                    && (slot.x - x).abs() < min_spacing
-            });
-            if crowded {
-                continue;
-            }
 
             let max_len = f32::from(edge.max_length);
             let min_target = 8.0f32.min(max_len);
@@ -1028,5 +1082,88 @@ mod tests {
         engine.apply_scene(&resized, true, false);
         assert_eq!(engine.icicle_count(), 0);
         assert_eq!(engine.shard_count(), before_resize);
+    }
+
+    #[test]
+    fn icicles_respect_owner_cap_form_clusters_with_breathing_gaps_and_grow_on_narrow_spans() {
+        // Wide 1000px window: capped at (1000 / 44).clamp(2, 12) = 12 icicles in small clusters.
+        let wide_scene = make_scene(vec![WindowSurface::app(
+            WindowId(30),
+            Rect::new(100, 100, 1100, 380),
+            true,
+        )]);
+        let mut engine = IcicleEngine::new();
+        let mut rng = SplitMix64::new(888);
+        engine.apply_scene(&wide_scene, true, false);
+        for _ in 0..300 {
+            engine.step(1.0 / 30.0, &wide_scene.monitors, true, true, &mut rng);
+        }
+
+        let mut icicles = Vec::new();
+        let mut shards = Vec::new();
+        engine.fill_frame(&mut icicles, &mut shards);
+        assert!(
+            icicles.len() >= 4 && icicles.len() <= 12,
+            "expected 4..=12 icicles on 1000px window, got {}",
+            icicles.len()
+        );
+
+        icicles.sort_by(|a, b| a.x.total_cmp(&b.x));
+        let mut cluster_sizes = Vec::new();
+        let mut current_cluster = 1usize;
+        let mut breathing_gaps = Vec::new();
+        for pair in icicles.windows(2) {
+            let gap = pair[1].x - pair[0].x;
+            assert!(gap >= 12.0 - 1e-3, "within-cluster gap too tight: {gap}");
+            if gap <= 28.0 {
+                assert!(
+                    gap <= 22.0 + 1e-3,
+                    "cluster spacing exceeded 22px without forming a breathing gap: {gap}"
+                );
+                current_cluster += 1;
+            } else {
+                cluster_sizes.push(current_cluster);
+                current_cluster = 1;
+                breathing_gaps.push(gap);
+            }
+        }
+        cluster_sizes.push(current_cluster);
+
+        assert!(
+            cluster_sizes.iter().all(|&sz| sz <= 3),
+            "cluster exceeded max 3 icicles: {cluster_sizes:?}"
+        );
+        assert!(
+            breathing_gaps.iter().all(|&g| g >= 45.0 - 1e-3),
+            "breathing gap smaller than 45px: {breathing_gaps:?}"
+        );
+        assert!(
+            !breathing_gaps.is_empty(),
+            "expected breathing gaps separating clusters: {icicles:?}"
+        );
+
+        // Narrow 36px span still allows 1..=2 icicles.
+        let narrow_scene = make_scene(vec![WindowSurface::app(
+            WindowId(31),
+            Rect::new(200, 120, 236, 300),
+            true,
+        )]);
+        let mut narrow_engine = IcicleEngine::new();
+        let mut narrow_rng = SplitMix64::new(889);
+        narrow_engine.apply_scene(&narrow_scene, true, false);
+        for _ in 0..180 {
+            narrow_engine.step(
+                1.0 / 30.0,
+                &narrow_scene.monitors,
+                true,
+                true,
+                &mut narrow_rng,
+            );
+        }
+        let narrow_count = narrow_engine.icicle_count();
+        assert!(
+            (1..=2).contains(&narrow_count),
+            "expected 1..=2 icicles on 36px narrow span, got {narrow_count}"
+        );
     }
 }

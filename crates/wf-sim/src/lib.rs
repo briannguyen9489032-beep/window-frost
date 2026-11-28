@@ -699,48 +699,37 @@ impl Simulation {
                             && dy.abs() <= 12
                             && motion.kind == MotionKind::GentleDrag
                         {
-                            // Smooth gentle-drag inertia: keep ~85% of drift mass shifted horizontally
-                            // while trailing the remaining ~15% and clipped overhang as detached flakes.
-                            let dx_move = i64::from(surface.rect.left) - i64::from(owner.rect.left);
+                            // Smooth gentle-drag inertia: retain ~97-98% of drift mass per move by
+                            // carrying shifted columns at full height and shedding 1 unit on ~15%
+                            // of non-zero columns plus any clipped overhang into detached flakes.
                             let mut next_cells = vec![0u8; width];
                             let mut shed_cols: Vec<(i32, u8)> = Vec::new();
                             let old_left = i64::from(owner.rect.left);
-                            for (old_idx, &h) in owner.cells.iter().enumerate() {
-                                if h == 0 {
-                                    continue;
-                                }
-                                let Ok(old_x) = i32::try_from(old_left + old_idx as i64) else {
-                                    continue;
-                                };
-                                let rel = old_idx as i64 - dx_move;
-                                if rel >= 0 && rel < width as i64 {
-                                    let carried = ((u16::from(h) * 218) / 256) as u8;
-                                    let idx = rel as usize;
-                                    next_cells[idx] = next_cells[idx].max(carried);
-                                    let shed = h.saturating_sub(carried);
-                                    if shed > 0 {
-                                        shed_cols.push((old_x, shed));
-                                    }
-                                } else {
-                                    shed_cols.push((old_x, h));
-                                }
-                            }
                             let new_left = i64::from(surface.rect.left);
-                            for &(sx, h) in &owner.jitter_stash {
-                                if h == 0 {
-                                    continue;
-                                }
-                                let rel = i64::from(sx) - new_left;
+                            let cell_cols =
+                                owner.cells.iter().enumerate().filter_map(|(idx, &h)| {
+                                    (h > 0)
+                                        .then(|| {
+                                            i32::try_from(old_left + idx as i64)
+                                                .ok()
+                                                .map(|x| (x, h))
+                                        })
+                                        .flatten()
+                                });
+                            let stash_cols =
+                                owner.jitter_stash.iter().copied().filter(|&(_, h)| h > 0);
+                            for (screen_x, h) in cell_cols.chain(stash_cols) {
+                                let rel = i64::from(screen_x) - new_left;
                                 if rel >= 0 && rel < width as i64 {
-                                    let carried = ((u16::from(h) * 218) / 256) as u8;
+                                    let shed = u8::from(self.rng.next_f32() < 0.15);
+                                    let carried = h - shed;
                                     let idx = rel as usize;
                                     next_cells[idx] = next_cells[idx].max(carried);
-                                    let shed = h.saturating_sub(carried);
                                     if shed > 0 {
-                                        shed_cols.push((sx, shed));
+                                        shed_cols.push((screen_x, shed));
                                     }
                                 } else {
-                                    shed_cols.push((sx, h));
+                                    shed_cols.push((screen_x, h));
                                 }
                             }
                             if !shed_cols.is_empty() {
@@ -1191,7 +1180,11 @@ impl Simulation {
 
         for (owner_id, hit_x) in hits {
             if let Some(owner) = self.owners.get_mut(&owner_id) {
-                deposit_and_relax(owner, hit_x);
+                if auto_spawn {
+                    deposit_live_snow_pillow(owner, hit_x);
+                } else {
+                    deposit_and_relax(owner, hit_x);
+                }
             }
         }
 
@@ -1729,6 +1722,32 @@ fn reconcile_jitter_stash_on_resize(
 }
 
 fn deposit_and_relax(owner: &mut OwnerPile, hit_x: i32) {
+    const STATIC_PUFF: [(isize, u8); 5] = [(0, 3), (-1, 2), (1, 2), (-2, 1), (2, 1)];
+    deposit_profile_and_relax(owner, hit_x, &STATIC_PUFF, 10, 3);
+}
+
+fn deposit_live_snow_pillow(owner: &mut OwnerPile, hit_x: i32) {
+    const PILLOW_PUFF: [(isize, u8); 9] = [
+        (0, 4),
+        (-1, 3),
+        (1, 3),
+        (-2, 3),
+        (2, 3),
+        (-3, 2),
+        (3, 2),
+        (-4, 1),
+        (4, 1),
+    ];
+    deposit_profile_and_relax(owner, hit_x, &PILLOW_PUFF, 18, 8);
+}
+
+fn deposit_profile_and_relax(
+    owner: &mut OwnerPile,
+    hit_x: i32,
+    profile: &[(isize, u8)],
+    relax_radius: usize,
+    relax_passes: usize,
+) {
     if owner.cells.is_empty() || owner.cells.len() != owner.caps.len() {
         return;
     }
@@ -1741,9 +1760,9 @@ fn deposit_and_relax(owner: &mut OwnerPile, hit_x: i32) {
         return;
     }
 
-    // Relax only across contiguous exposed columns within the 10-column relaxation window.
-    let min_scan = center.saturating_sub(10);
-    let max_scan = (center + 11).min(owner.caps.len());
+    // Relax only across contiguous exposed columns within the relaxation window.
+    let min_scan = center.saturating_sub(relax_radius);
+    let max_scan = (center + relax_radius + 1).min(owner.caps.len());
     let mut run_start = center;
     while run_start > min_scan && owner.caps[run_start - 1] > 0 {
         run_start -= 1;
@@ -1753,7 +1772,7 @@ fn deposit_and_relax(owner: &mut OwnerPile, hit_x: i32) {
         run_end += 1;
     }
 
-    for (offset, amount) in [(0isize, 3u8), (-1, 2), (1, 2), (-2, 1), (2, 1)] {
+    for &(offset, amount) in profile {
         let pos = center as isize + offset;
         if pos >= run_start as isize && pos < run_end as isize {
             let idx = pos as usize;
@@ -1762,13 +1781,13 @@ fn deposit_and_relax(owner: &mut OwnerPile, hit_x: i32) {
         }
     }
 
-    let relax_start = center.saturating_sub(10).max(run_start);
-    let relax_end = (center + 10).min(run_end.saturating_sub(1));
+    let relax_start = center.saturating_sub(relax_radius).max(run_start);
+    let relax_end = (center + relax_radius).min(run_end.saturating_sub(1));
     if relax_start >= relax_end {
         return;
     }
 
-    for _ in 0..3 {
+    for _ in 0..relax_passes {
         for idx in relax_start..relax_end {
             let next_idx = idx + 1;
             let left_h = owner.cells[idx];
@@ -4109,5 +4128,122 @@ mod tests {
         engine.snap_all_icicles();
         assert_eq!(engine.icicle_count(), 0);
         assert_eq!(engine.shard_count(), count_before);
+    }
+
+    #[test]
+    fn gentle_drag_30_diagonal_moves_retains_at_least_40_percent_and_trails_flakes() {
+        let mut sim = Simulation::new(606);
+        assert!(sim.config().snow_depth > 1.0);
+        let id = WindowId(15);
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![WindowSurface::app(id, Rect::new(200, 200, 600, 500), true)],
+            cursor: None,
+        });
+
+        for x in (230..570).step_by(4) {
+            for _ in 0..4 {
+                sim.spawn_ambient_flake(test_flake(x as f32, 195.0), 0.0, 120.0);
+            }
+        }
+        sim.step(0.1);
+        let initial_mass = sim.owner_drift_mass(id);
+        assert!(initial_mass > 200);
+        assert_eq!(sim.detached_count(), 0);
+
+        for step in 1..=30 {
+            let left = 200 + step * 2;
+            let top = 200 + step;
+            sim.apply_scene(Scene {
+                monitors: vec![monitor_1080p()],
+                surfaces: vec![WindowSurface::app(
+                    id,
+                    Rect::new(left, top, left + 400, top + 300),
+                    true,
+                )],
+                cursor: None,
+            });
+        }
+
+        let final_mass = sim.owner_drift_mass(id);
+        assert!(
+            final_mass * 100 >= initial_mass * 40,
+            "expected at least 40% mass retained after 30 gentle diagonal moves: initial={initial_mass}, final={final_mass}"
+        );
+        assert!(
+            sim.detached_count() > 0,
+            "expected trailing detached flakes to be emitted across gentle drags"
+        );
+    }
+
+    #[test]
+    fn live_snow_pillow_deposits_wider_puff_than_static_and_accumulates_under_gentle_melt() {
+        let mut static_sim = Simulation::with_config(701, static_sim_config());
+        let mut live_sim = Simulation::new(702);
+        live_sim.set_runtime_density_scale(0.0);
+        let win = WindowSurface::app(WindowId(1), Rect::new(200, 200, 500, 450), true);
+        let scene = Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![win],
+            cursor: None,
+        };
+        static_sim.apply_scene(scene.clone());
+        live_sim.apply_scene(scene);
+
+        static_sim.spawn_ambient_flake(test_flake(350.0, 195.0), 0.0, 120.0);
+        live_sim.spawn_ambient_flake(test_flake(350.0, 195.0), 0.0, 120.0);
+        static_sim.step(0.1);
+        live_sim.step(0.1);
+
+        // Static mode keeps the exact 5-column spread; live auto_spawn mode deposits the 9-column pillow.
+        assert_eq!(static_sim.owner_drift_mass(WindowId(1)), 9);
+        assert_eq!(live_sim.owner_drift_mass(WindowId(1)), 22);
+        let static_cols = static_sim.owners[&WindowId(1)]
+            .cells
+            .iter()
+            .filter(|&&h| h > 0)
+            .count();
+        let live_cols = live_sim.owners[&WindowId(1)]
+            .cells
+            .iter()
+            .filter(|&&h| h > 0)
+            .count();
+        assert_eq!(static_cols, 5);
+        assert!(
+            live_cols >= 9,
+            "expected relaxed pillow width >= 9, got {live_cols}"
+        );
+
+        // With default melt_speed (0.12), both GentleSnow and WinterStorm accumulate steady drifts.
+        for preset in [
+            wf_core::WeatherPreset::GentleSnow,
+            wf_core::WeatherPreset::WinterStorm,
+        ] {
+            let mut weather_sim = Simulation::new(703);
+            let mut cfg = AppConfig::default();
+            cfg.apply_command(Command::SetPreset(preset));
+            weather_sim.apply_config(cfg);
+            weather_sim.apply_scene(Scene {
+                monitors: vec![monitor_1080p()],
+                surfaces: vec![WindowSurface::app(
+                    WindowId(1),
+                    Rect::new(200, 240, 800, 640),
+                    true,
+                )],
+                cursor: None,
+            });
+            for _ in 0..300 {
+                weather_sim.step(1.0 / 30.0);
+            }
+            let mass_10s = weather_sim.owner_drift_mass(WindowId(1));
+            for _ in 0..300 {
+                weather_sim.step(1.0 / 30.0);
+            }
+            let mass_20s = weather_sim.owner_drift_mass(WindowId(1));
+            assert!(
+                mass_10s > 500 && mass_20s > mass_10s,
+                "expected steady growth under {preset:?} with default melt: 10s={mass_10s}, 20s={mass_20s}"
+            );
+        }
     }
 }
