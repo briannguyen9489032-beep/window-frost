@@ -1,5 +1,7 @@
 //! Validated configuration schema, weather presets, and pure-Rust JSON codec.
 
+use std::borrow::Cow;
+
 /// Current persisted configuration schema version.
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 
@@ -199,7 +201,7 @@ impl AppConfig {
         let mut saw_version = false;
 
         for (key, val) in entries {
-            match (key, val) {
+            match (key.as_ref(), val) {
                 ("schema_version", JsonVal::Num(n)) => {
                     if !n.is_finite()
                         || n < 0.0
@@ -211,7 +213,7 @@ impl AppConfig {
                     saw_version = true;
                 }
                 ("preset", JsonVal::Str(s)) => {
-                    if let Some(p) = WeatherPreset::from_id(s) {
+                    if let Some(p) = WeatherPreset::from_id(s.as_ref()) {
                         cfg.preset = p;
                     }
                 }
@@ -232,7 +234,7 @@ impl AppConfig {
                 ("toys_enabled", JsonVal::Bool(b)) => cfg.toys_enabled = b,
                 ("startup_enabled", JsonVal::Bool(b)) => cfg.startup_enabled = b,
                 ("battery_mode", JsonVal::Str(s)) => {
-                    if let Some(m) = BatteryMode::from_id(s) {
+                    if let Some(m) = BatteryMode::from_id(s.as_ref()) {
                         cfg.battery_mode = m;
                     }
                 }
@@ -248,12 +250,12 @@ impl AppConfig {
 }
 
 enum JsonVal<'a> {
-    Str(&'a str),
+    Str(Cow<'a, str>),
     Num(f32),
     Bool(bool),
 }
 
-fn parse_flat_json_object(input: &str) -> Option<Vec<(&str, JsonVal<'_>)>> {
+fn parse_flat_json_object(input: &str) -> Option<Vec<(Cow<'_, str>, JsonVal<'_>)>> {
     let bytes = input.as_bytes();
     let mut idx = skip_ws(bytes, 0);
     if bytes.get(idx).copied() != Some(b'{') {
@@ -262,7 +264,8 @@ fn parse_flat_json_object(input: &str) -> Option<Vec<(&str, JsonVal<'_>)>> {
     idx = skip_ws(bytes, idx + 1);
     let mut out = Vec::new();
     if bytes.get(idx).copied() == Some(b'}') {
-        return Some(out);
+        idx = skip_ws(bytes, idx + 1);
+        return if idx == bytes.len() { Some(out) } else { None };
     }
 
     loop {
@@ -316,7 +319,24 @@ fn skip_ws(bytes: &[u8], mut idx: usize) -> usize {
     idx
 }
 
-fn parse_json_str(input: &str, idx: usize) -> Option<(&str, usize)> {
+fn parse_hex_u16(hex: &[u8]) -> Option<u16> {
+    if hex.len() != 4 {
+        return None;
+    }
+    let mut val = 0u16;
+    for &b in hex {
+        let digit = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return None,
+        };
+        val = (val << 4) | u16::from(digit);
+    }
+    Some(val)
+}
+
+fn parse_json_str(input: &str, idx: usize) -> Option<(Cow<'_, str>, usize)> {
     let bytes = input.as_bytes();
     if bytes.get(idx).copied() != Some(b'"') {
         return None;
@@ -324,15 +344,88 @@ fn parse_json_str(input: &str, idx: usize) -> Option<(&str, usize)> {
     let start = idx + 1;
     let mut cur = start;
     while cur < bytes.len() {
-        if bytes[cur] == b'\\' {
+        let b = bytes[cur];
+        if b == b'"' {
+            return Some((Cow::Borrowed(&input[start..cur]), cur + 1));
+        }
+        if b < 0x20 {
             return None;
         }
-        if bytes[cur] == b'"' {
-            return Some((&input[start..cur], cur + 1));
+        if b == b'\\' {
+            break;
         }
         cur += 1;
     }
-    None
+
+    if cur >= bytes.len() {
+        return None;
+    }
+
+    let mut out = String::from(&input[start..cur]);
+    loop {
+        if cur >= bytes.len() {
+            return None;
+        }
+        let b = bytes[cur];
+        if b == b'"' {
+            return Some((Cow::Owned(out), cur + 1));
+        }
+        if b < 0x20 {
+            return None;
+        }
+        if b == b'\\' {
+            cur += 1;
+            let esc = *bytes.get(cur)?;
+            cur += 1;
+            match esc {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'b' => out.push('\u{0008}'),
+                b'f' => out.push('\u{000C}'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'u' => {
+                    let hex_end = cur.checked_add(4)?;
+                    let code = parse_hex_u16(bytes.get(cur..hex_end)?)?;
+                    cur = hex_end;
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        let esc_end = cur.checked_add(2)?;
+                        if bytes.get(cur..esc_end) != Some(b"\\u") {
+                            return None;
+                        }
+                        cur = esc_end;
+                        let low_end = cur.checked_add(4)?;
+                        let low = parse_hex_u16(bytes.get(cur..low_end)?)?;
+                        cur = low_end;
+                        if !(0xDC00..=0xDFFF).contains(&low) {
+                            return None;
+                        }
+                        let cp = 0x10000
+                            + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
+                        out.push(char::from_u32(cp)?);
+                    } else if (0xDC00..=0xDFFF).contains(&code) {
+                        return None;
+                    } else {
+                        out.push(char::from_u32(u32::from(code))?);
+                    }
+                }
+                _ => return None,
+            }
+        } else {
+            let chunk_start = cur;
+            cur += 1;
+            while cur < bytes.len()
+                && bytes[cur] != b'\\'
+                && bytes[cur] != b'"'
+                && bytes[cur] >= 0x20
+            {
+                cur += 1;
+            }
+            out.push_str(&input[chunk_start..cur]);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -404,5 +497,49 @@ mod tests {
             AppConfig::from_json(r#"{"preset": "blizzard"}"#),
             AppConfig::default()
         );
+    }
+
+    #[test]
+    fn json_escapes_preserve_known_fields_and_reject_malformed_escapes() {
+        let with_escapes = concat!(
+            "{\n",
+            "  \"schema_version\": 1,\n",
+            "  \"note\": \"a\\\\b \\\"quoted\\\" \\/ \\b\\f\\n\\r\\t \\u0041 \\uD83D\\uDE00\",\n",
+            "  \"\\u0070reset\": \"winter_storm\",\n",
+            "  \"intensity\": 0.85,\n",
+            "  \"toys_enabled\": false,\n",
+            "  \"battery_mode\": \"full\"\n",
+            "}"
+        );
+        let parsed = AppConfig::from_json(with_escapes);
+        assert_eq!(parsed.preset, WeatherPreset::WinterStorm);
+        assert!((parsed.intensity - 0.85).abs() < 0.001);
+        assert!(!parsed.toys_enabled);
+        assert_eq!(parsed.battery_mode, BatteryMode::Full);
+
+        let (borrowed, _) = super::parse_json_str(r#""plain""#, 0).expect("valid plain string");
+        assert!(matches!(borrowed, std::borrow::Cow::Borrowed("plain")));
+
+        let (owned, _) =
+            super::parse_json_str(r#""a\\b \"quoted\" \u0041 \uD83D\uDE00""#, 0).expect("escaped");
+        assert!(matches!(owned, std::borrow::Cow::Owned(_)));
+        assert_eq!(owned.as_ref(), "a\\b \"quoted\" A 😀");
+
+        let malformed_inputs = [
+            r#"{"schema_version": 1, "preset": "blizzard", "note": "dangling\"}"#,
+            r#"{"schema_version": 1, "preset": "blizzard", "note": "bad \x escape"}"#,
+            r#"{"schema_version": 1, "preset": "blizzard", "note": "short \u12"}"#,
+            r#"{"schema_version": 1, "preset": "blizzard", "note": "nonhex \u12ZZ"}"#,
+            r#"{"schema_version": 1, "preset": "blizzard", "note": "lone high \uD83D"}"#,
+            r#"{"schema_version": 1, "preset": "blizzard", "note": "bad pair \uD83D\u0041"}"#,
+            r#"{"schema_version": 1, "preset": "blizzard", "note": "lone low \uDE00"}"#,
+        ];
+        for bad in malformed_inputs {
+            assert_eq!(
+                AppConfig::from_json(bad),
+                AppConfig::default(),
+                "malformed JSON must fall back to defaults: {bad}"
+            );
+        }
     }
 }

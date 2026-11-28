@@ -316,6 +316,8 @@ mod imp {
         }
         let mut alpha = 255u8;
         let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+        // SAFETY: `alpha` and `flags` point to valid stack variables for the call duration;
+        // Win32 validates `hwnd` and returns an error if the handle is invalid.
         if unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)) }
             .is_ok()
         {
@@ -355,7 +357,10 @@ mod imp {
     impl DesktopTracker {
         /// Creates a new tracker and installs an out-of-context top-level destroy hook.
         pub fn new() -> Result<Self, Win32Error> {
+            // SAFETY: `GetCurrentProcessId` is a thread-safe query taking no pointers.
             let self_pid = unsafe { GetCurrentProcessId() };
+            // SAFETY: `on_object_destroy` matches `WINEVENTPROC` and `WINEVENT_OUTOFCONTEXT`
+            // requires no injected DLL (`hmodWinEventProc = None`).
             let destroy_hook = unsafe {
                 SetWinEventHook(
                     EVENT_OBJECT_DESTROY,
@@ -585,19 +590,23 @@ mod imp {
             desktop: HWND,
             shell: HWND,
         ) -> Option<Rect> {
+            // SAFETY: `GetForegroundWindow` takes no pointers and returns the foreground `HWND` or null.
             let fg = unsafe { GetForegroundWindow() };
             if fg.0.is_null() || fg == desktop || fg == shell {
                 return None;
             }
             let mut pid = 0u32;
+            // SAFETY: `pid` points to a valid stack `u32` for the call duration.
             let tid = unsafe { GetWindowThreadProcessId(fg, Some(&mut pid)) };
             if tid == 0 || pid == self.self_pid {
                 return None;
             }
+            // SAFETY: `IsWindowVisible` and `IsIconic` safely inspect state for `fg`.
             if !unsafe { IsWindowVisible(fg).as_bool() } || unsafe { IsIconic(fg).as_bool() } {
                 return None;
             }
             let mut cloaked: u32 = 0;
+            // SAFETY: `cloaked` is a valid stack `u32` matching `size_of::<u32>()` bytes.
             if unsafe {
                 DwmGetWindowAttribute(
                     fg,
@@ -612,8 +621,11 @@ mod imp {
                 return None;
             }
             let cls = read_class_name(fg);
+            // SAFETY: `GetWindowLongPtrW` reads style bits for `fg` without aliasing.
             let style = unsafe { GetWindowLongPtrW(fg, GWL_STYLE) } as u32;
+            // SAFETY: `GetWindowLongPtrW` reads extended style bits for `fg` without aliasing.
             let ex_style = unsafe { GetWindowLongPtrW(fg, GWL_EXSTYLE) } as u32;
+            // SAFETY: `IsZoomed` safely queries maximized state for `fg`.
             let is_zoomed = unsafe { IsZoomed(fg).as_bool() };
             let layered_visibility =
                 classify_layered_window(ex_style, read_layered_attrs(fg, ex_style));
@@ -635,6 +647,8 @@ mod imp {
         fn drop(&mut self) {
             if !self.destroy_hook.0.is_null() {
                 let hook_key = self.destroy_hook.0 as isize;
+                // SAFETY: `self.destroy_hook` is a non-null `HWINEVENTHOOK` created by
+                // `SetWinEventHook` on this thread and unhooked once in `Drop`.
                 unsafe {
                     let _ = UnhookWinEvent(self.destroy_hook);
                 }
@@ -683,6 +697,7 @@ mod imp {
 
     fn read_class_name(hwnd: HWND) -> String {
         let mut buf = [0u16; 128];
+        // SAFETY: `buf` is a valid mutable 128-element `u16` stack buffer bounded by the slice length.
         let len = unsafe { GetClassNameW(hwnd, &mut buf) };
         if len <= 0 {
             return String::new();
@@ -692,6 +707,7 @@ mod imp {
 
     fn read_physical_bounds(hwnd: HWND) -> Option<Rect> {
         let mut rect = RECT::default();
+        // SAFETY: `rect` is a valid mutable stack `RECT` matching `size_of::<RECT>()` bytes.
         let dwm_res = unsafe {
             DwmGetWindowAttribute(
                 hwnd,
@@ -703,6 +719,7 @@ mod imp {
         if dwm_res.is_ok() {
             return Some(Rect::new(rect.left, rect.top, rect.right, rect.bottom));
         }
+        // SAFETY: `rect` is a valid mutable stack `RECT` for the call duration.
         if unsafe { GetWindowRect(hwnd, &mut rect).is_ok() } {
             return Some(Rect::new(rect.left, rect.top, rect.right, rect.bottom));
         }

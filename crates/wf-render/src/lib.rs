@@ -7,23 +7,11 @@ mod sprites;
 pub mod toy;
 
 use sprites::{SPRITE_COUNT, SPRITE_SIZE, SpriteMask, build_sprites};
-use wf_core::{BgraTarget, DepthLayer, Flake, Frame, Rasterizer, Rect};
+use wf_core::{BgraTarget, DepthLayer, DirtyRegionState, Flake, Frame, Rasterizer, Rect};
 
 /// Tracks the previous rendered bounding box in target pixel coordinates so redundant
 /// full-frame buffer clears can be skipped on sparse updates.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct DirtyTracker {
-    last_screen: Option<Rect>,
-    last_bounds: Option<Rect>,
-}
-
-impl DirtyTracker {
-    /// Clears cached screen and dirty-bounds state so the next `draw_dirty` performs a full clear.
-    pub fn invalidate(&mut self) {
-        self.last_screen = None;
-        self.last_bounds = None;
-    }
-}
+pub type DirtyTracker = DirtyRegionState;
 
 /// Software rasterizer producing premultiplied BGRA pixels for layered windows.
 #[derive(Debug, Clone)]
@@ -509,6 +497,15 @@ impl Rasterizer for SoftwareRasterizer {
         }
 
         self.draw_primitives(frame, &mut target);
+    }
+
+    fn draw_tracked(
+        &mut self,
+        frame: Frame<'_>,
+        target: BgraTarget<'_>,
+        dirty: &mut DirtyRegionState,
+    ) -> bool {
+        self.draw_dirty(frame, target, dirty).is_some()
     }
 }
 
@@ -1460,5 +1457,71 @@ mod tests {
         assert_eq!(invalid_res, None);
         assert_eq!(tiny, [0xAA; 4]);
         assert_eq!(dirty, prev_dirty);
+    }
+
+    #[test]
+    fn draw_tracked_skips_consecutive_empty_frames_until_invalidated_or_populated() {
+        let mut raster = SoftwareRasterizer::new();
+        let screen = Rect::new(0, 0, 32, 32);
+        let stride = 32 * 4;
+        let mut bytes = vec![0xFFu8; 32 * stride];
+        let mut dirty = wf_core::DirtyRegionState::default();
+
+        assert!(raster.draw_tracked(
+            Frame::empty(),
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut bytes,
+            },
+            &mut dirty,
+        ));
+        assert!(bytes.iter().all(|&b| b == 0));
+
+        assert!(!raster.draw_tracked(
+            Frame::empty(),
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut bytes,
+            },
+            &mut dirty,
+        ));
+
+        dirty.invalidate();
+        assert!(raster.draw_tracked(
+            Frame::empty(),
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut bytes,
+            },
+            &mut dirty,
+        ));
+
+        assert!(!raster.draw_tracked(
+            Frame::empty(),
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut bytes,
+            },
+            &mut dirty,
+        ));
+
+        let flakes = [Flake::basic(16.0, 16.0, 3.0, 0, 255)];
+        assert!(raster.draw_tracked(
+            Frame {
+                flakes: &flakes,
+                ..Frame::empty()
+            },
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut bytes,
+            },
+            &mut dirty,
+        ));
+        assert!(bytes[16 * stride + 16 * 4 + 3] > 0);
     }
 }

@@ -8,8 +8,8 @@ pub mod scene;
 pub use command::{COMMAND_CATALOG, Command, CommandMeta, CommandOutcome, HostAction};
 pub use config::{AppConfig, BatteryMode, CONFIG_SCHEMA_VERSION, WeatherPreset};
 pub use frame::{
-    CascadeClump, DepthLayer, DriftSegment, Facing, FallingShard, Flake, Frame, Icicle,
-    SnowmanPose, SnowmanState, SnowplowPose, SnowplowState,
+    CascadeClump, DepthLayer, DirtyRegionState, DriftSegment, Facing, FallingShard, Flake, Frame,
+    Icicle, SnowmanPose, SnowmanState, SnowplowPose, SnowplowState,
 };
 pub use scene::{CursorSample, CursorSource, Edge, Scene, SurfaceKind, WindowSurface};
 
@@ -119,6 +119,21 @@ pub trait SceneSource {
 /// Renderer that draws a [`Frame`] into a caller-owned [`BgraTarget`].
 pub trait Rasterizer {
     fn draw(&mut self, frame: Frame<'_>, target: BgraTarget<'_>);
+
+    /// Draws `frame` into a persistent `target` using `dirty` state, returning `true` when
+    /// pixels were modified and presentation is required.
+    fn draw_tracked(
+        &mut self,
+        frame: Frame<'_>,
+        target: BgraTarget<'_>,
+        dirty: &mut DirtyRegionState,
+    ) -> bool {
+        let screen = target.screen;
+        self.draw(frame, target);
+        dirty.last_screen = Some(screen);
+        dirty.last_bounds = Some(screen);
+        true
+    }
 }
 
 #[cfg(test)]

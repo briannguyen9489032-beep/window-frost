@@ -1,10 +1,30 @@
 //! Per-monitor click-through layered overlay windows using top-down premultiplied BGRA DIBs.
 
-#[cfg(not(windows))]
-use wf_core::{Frame, Rasterizer, Rect};
+use wf_core::{BgraTarget, DirtyRegionState, Frame, Rasterizer, Rect};
 
 #[cfg(not(windows))]
 use crate::error::Win32Error;
+
+/// Rasterizes `frame` into a caller-provided BGRA slice using `dirty` tracking, returning
+/// `true` when pixels changed and window presentation is required.
+pub(crate) fn render_tracked_into_slice<R: Rasterizer>(
+    rasterizer: &mut R,
+    frame: Frame<'_>,
+    screen: Rect,
+    stride: usize,
+    bytes: &mut [u8],
+    dirty: &mut DirtyRegionState,
+) -> bool {
+    rasterizer.draw_tracked(
+        frame,
+        BgraTarget {
+            screen,
+            stride,
+            bytes,
+        },
+        dirty,
+    )
+}
 
 #[cfg(windows)]
 mod imp {
@@ -12,7 +32,7 @@ mod imp {
     use std::sync::Once;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use wf_core::{BgraTarget, Frame, Rasterizer, Rect};
+    use wf_core::{DirtyRegionState, Frame, Rasterizer, Rect};
     use windows::Win32::Foundation::{
         COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM,
     };
@@ -31,6 +51,7 @@ mod imp {
     };
     use windows::core::{PCWSTR, w};
 
+    use super::render_tracked_into_slice;
     use crate::error::Win32Error;
 
     const OVERLAY_CLASS_NAME: PCWSTR = w!("WindowFrostOverlayClass");
@@ -46,10 +67,12 @@ mod imp {
         if matches!(msg, WM_DISPLAYCHANGE | WM_DPICHANGED) {
             OVERLAY_DISPLAY_DIRTY.store(true, Ordering::Relaxed);
         }
+        // SAFETY: Forwarding message arguments received from Win32 for `hwnd` to `DefWindowProcW`.
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
     fn ensure_overlay_class() -> Result<HINSTANCE, Win32Error> {
+        // SAFETY: Passing `None` queries the current process executable module handle.
         let hmodule = unsafe { GetModuleHandleW(None) }
             .map_err(|e| Win32Error::from_windows("GetModuleHandleW failed", e))?;
         let hinstance = HINSTANCE(hmodule.0);
@@ -64,6 +87,8 @@ mod imp {
                 lpszClassName: OVERLAY_CLASS_NAME,
                 ..Default::default()
             };
+            // SAFETY: `wc` has valid `cbSize`, static `OVERLAY_CLASS_NAME`, `overlay_wndproc`,
+            // and valid `hinstance`; guarded by `REGISTER_CLASS` `Once`.
             if unsafe { RegisterClassExW(&wc) } == 0 {
                 reg_ok = false;
             }
@@ -84,6 +109,7 @@ mod imp {
         bits_ptr: *mut u8,
         byte_len: usize,
         stride: usize,
+        dirty: DirtyRegionState,
     }
 
     impl MonitorOverlay {
@@ -102,6 +128,8 @@ mod imp {
                 | WS_EX_NOACTIVATE
                 | WS_EX_TOOLWINDOW
                 | WS_EX_TOPMOST;
+            // SAFETY: `OVERLAY_CLASS_NAME` is registered and `hinstance` is valid; creates an
+            // unowned popup overlay window covering `screen`.
             let hwnd = unsafe {
                 CreateWindowExW(
                     ex_style,
@@ -120,8 +148,10 @@ mod imp {
             }
             .map_err(|e| Win32Error::from_windows("CreateWindowExW(overlay) failed", e))?;
 
+            // SAFETY: Passing `None` creates a screen-compatible memory DC owned by `MonitorOverlay`.
             let mem_dc = unsafe { CreateCompatibleDC(None) };
             if mem_dc.0.is_null() {
+                // SAFETY: `hwnd` was just created and is destroyed on failure before returning.
                 unsafe {
                     let _ = DestroyWindow(hwnd);
                 }
@@ -142,10 +172,13 @@ mod imp {
             };
 
             let mut raw_bits: *mut c_void = std::ptr::null_mut();
+            // SAFETY: `mem_dc` is valid, `bmi` describes a non-empty 32bpp top-down DIB, and
+            // `raw_bits` receives the pixel buffer pointer.
             let dib = unsafe {
                 CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut raw_bits, None, 0)
             }
             .map_err(|e| {
+                // SAFETY: `mem_dc` and `hwnd` are owned handles cleaned up on `CreateDIBSection` failure.
                 unsafe {
                     let _ = DeleteDC(mem_dc);
                     let _ = DestroyWindow(hwnd);
@@ -154,6 +187,7 @@ mod imp {
             })?;
 
             if raw_bits.is_null() {
+                // SAFETY: `dib`, `mem_dc`, and `hwnd` are owned handles cleaned up when `raw_bits` is null.
                 unsafe {
                     let _ = DeleteObject(dib.into());
                     let _ = DeleteDC(mem_dc);
@@ -165,8 +199,10 @@ mod imp {
                 ));
             }
 
+            // SAFETY: `mem_dc` and `dib` are valid owned GDI handles; `old_bitmap` is saved to restore on drop.
             let old_bitmap = unsafe { SelectObject(mem_dc, dib.into()) };
             if old_bitmap.0.is_null() {
+                // SAFETY: `dib`, `mem_dc`, and `hwnd` are owned handles cleaned up on `SelectObject` failure.
                 unsafe {
                     let _ = DeleteObject(dib.into());
                     let _ = DeleteDC(mem_dc);
@@ -186,6 +222,7 @@ mod imp {
                 bits_ptr: raw_bits.cast::<u8>(),
                 byte_len,
                 stride,
+                dirty: DirtyRegionState::default(),
             };
 
             // Initialize fully transparent; show without activating only when visible.
@@ -199,8 +236,11 @@ mod imp {
         }
 
         fn clear_transparent(&mut self) {
+            // SAFETY: `self.bits_ptr` points to the live top-down DIB allocation of `self.byte_len`
+            // bytes created by `CreateDIBSection` and is exclusively borrowed via `&mut self`.
             let bytes = unsafe { std::slice::from_raw_parts_mut(self.bits_ptr, self.byte_len) };
             bytes.fill(0);
+            self.dirty.invalidate();
         }
 
         fn render_and_present<R: Rasterizer>(
@@ -208,18 +248,23 @@ mod imp {
             rasterizer: &mut R,
             frame: Frame<'_>,
         ) -> Result<(), Win32Error> {
-            {
+            let changed = {
+                // SAFETY: `self.bits_ptr` points to the live top-down DIB allocation of `self.byte_len`
+                // bytes created by `CreateDIBSection` and is exclusively borrowed via `&mut self`.
                 let bytes = unsafe { std::slice::from_raw_parts_mut(self.bits_ptr, self.byte_len) };
-                rasterizer.draw(
+                render_tracked_into_slice(
+                    rasterizer,
                     frame,
-                    BgraTarget {
-                        screen: self.screen,
-                        stride: self.stride,
-                        bytes,
-                    },
-                );
+                    self.screen,
+                    self.stride,
+                    bytes,
+                    &mut self.dirty,
+                )
+            };
+            if changed {
+                self.present()?;
             }
-            self.present()
+            Ok(())
         }
 
         fn present(&self) -> Result<(), Win32Error> {
@@ -239,6 +284,8 @@ mod imp {
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
 
+            // SAFETY: `self.hwnd` is a valid `WS_EX_LAYERED` window and `self.mem_dc` has the
+            // matching `size` DIB selected; `pt_dst`, `pt_src`, `size`, and `blend` live on stack.
             unsafe {
                 UpdateLayeredWindow(
                     self.hwnd,
@@ -256,6 +303,7 @@ mod imp {
         }
 
         fn set_visible(&self, visible: bool) {
+            // SAFETY: `self.hwnd` is a valid overlay window handle owned by `self`.
             unsafe {
                 let _ = ShowWindow(self.hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
                 if visible {
@@ -275,6 +323,8 @@ mod imp {
 
     impl Drop for MonitorOverlay {
         fn drop(&mut self) {
+            // SAFETY: Restores `old_bitmap` before deleting `dib` and `mem_dc`, then destroys
+            // `hwnd`; each handle is owned by `self` and cleaned up once in `Drop`.
             unsafe {
                 if !self.mem_dc.0.is_null() && !self.old_bitmap.0.is_null() {
                     let _ = SelectObject(self.mem_dc, self.old_bitmap);
@@ -340,6 +390,9 @@ mod imp {
 
         /// Destroys cached overlay windows/DIBs so the next `sync_monitors` rebuilds them.
         pub fn invalidate_all(&mut self) {
+            for overlay in &mut self.overlays {
+                overlay.dirty.invalidate();
+            }
             self.overlays.clear();
             self.monitors.clear();
         }
@@ -400,4 +453,118 @@ impl OverlayPresenter {
     }
 
     pub fn set_visible(&mut self, _visible: bool) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use wf_core::{BgraTarget, DirtyRegionState, Flake, Frame, Rasterizer, Rect};
+
+    use super::render_tracked_into_slice;
+
+    struct TrackedTestRasterizer {
+        draw_calls: usize,
+    }
+
+    impl Rasterizer for TrackedTestRasterizer {
+        fn draw(&mut self, frame: Frame<'_>, target: BgraTarget<'_>) {
+            self.draw_calls += 1;
+            target.bytes.fill(0);
+            if !frame.flakes.is_empty() && target.bytes.len() >= 4 {
+                target.bytes[0..4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+
+        fn draw_tracked(
+            &mut self,
+            frame: Frame<'_>,
+            target: BgraTarget<'_>,
+            dirty: &mut DirtyRegionState,
+        ) -> bool {
+            let screen = target.screen;
+            let has_primitives = !frame.flakes.is_empty();
+            if dirty.last_screen != Some(screen) {
+                self.draw(frame, target);
+                dirty.last_screen = Some(screen);
+                dirty.last_bounds = has_primitives.then_some(screen);
+                return true;
+            }
+            if dirty.last_bounds.is_none() && !has_primitives {
+                return false;
+            }
+            self.draw(frame, target);
+            dirty.last_bounds = has_primitives.then_some(screen);
+            true
+        }
+    }
+
+    #[test]
+    fn render_tracked_into_slice_skips_consecutive_empty_frames_and_respects_invalidate() {
+        let mut rasterizer = TrackedTestRasterizer { draw_calls: 0 };
+        let screen = Rect::new(0, 0, 8, 8);
+        let stride = 8 * 4;
+        let mut bytes = vec![0xAAu8; 8 * stride];
+        let mut dirty = DirtyRegionState::default();
+
+        // Initial empty frame performs full clear and requests present.
+        assert!(render_tracked_into_slice(
+            &mut rasterizer,
+            Frame::empty(),
+            screen,
+            stride,
+            &mut bytes,
+            &mut dirty,
+        ));
+        assert_eq!(rasterizer.draw_calls, 1);
+        assert!(bytes.iter().all(|&b| b == 0));
+
+        // Second consecutive empty frame skips draw and present.
+        assert!(!render_tracked_into_slice(
+            &mut rasterizer,
+            Frame::empty(),
+            screen,
+            stride,
+            &mut bytes,
+            &mut dirty,
+        ));
+        assert_eq!(rasterizer.draw_calls, 1);
+
+        // Invalidating dirty state forces full clear and present on the next empty frame.
+        dirty.invalidate();
+        assert!(render_tracked_into_slice(
+            &mut rasterizer,
+            Frame::empty(),
+            screen,
+            stride,
+            &mut bytes,
+            &mut dirty,
+        ));
+        assert_eq!(rasterizer.draw_calls, 2);
+
+        // Subsequent empty frame skips again.
+        assert!(!render_tracked_into_slice(
+            &mut rasterizer,
+            Frame::empty(),
+            screen,
+            stride,
+            &mut bytes,
+            &mut dirty,
+        ));
+        assert_eq!(rasterizer.draw_calls, 2);
+
+        // Appearing primitive draws and requests present.
+        let flakes = [Flake::basic(4.0, 4.0, 2.0, 0, 255)];
+        assert!(render_tracked_into_slice(
+            &mut rasterizer,
+            Frame {
+                flakes: &flakes,
+                ..Frame::empty()
+            },
+            screen,
+            stride,
+            &mut bytes,
+            &mut dirty,
+        ));
+        assert_eq!(rasterizer.draw_calls, 3);
+        assert_eq!(&bytes[0..4], &[255, 255, 255, 255]);
+    }
 }

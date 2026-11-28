@@ -173,12 +173,15 @@ mod imp {
 
     fn add_tray_icon(hwnd: HWND, icon: HICON, paused: bool) -> Result<(), Win32Error> {
         let mut nid = build_full_nid(hwnd, icon, paused);
+        // SAFETY: `nid` has valid `cbSize`, null-terminated UTF-16 `szTip`, and live `hwnd`/`icon`.
         if !unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() } {
             return Err(Win32Error::last_error("Shell_NotifyIconW(NIM_ADD) failed"));
         }
         nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+        // SAFETY: `nid` identifies the tray icon just registered on `hwnd` via `NIM_ADD`.
         if !unsafe { Shell_NotifyIconW(NIM_SETVERSION, &nid).as_bool() } {
             let err = Win32Error::last_error("Shell_NotifyIconW(NIM_SETVERSION) failed");
+            // SAFETY: Roll back the registered tray icon on `hwnd` after `NIM_SETVERSION` failure.
             unsafe {
                 let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
             }
@@ -201,6 +204,7 @@ mod imp {
             "Window Frost"
         };
         copy_wide_into(&mut nid.szTip, tip);
+        // SAFETY: `nid` has valid `cbSize`, live owner `hwnd`, and null-terminated UTF-16 `szTip`.
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
         }
@@ -213,11 +217,13 @@ mod imp {
             uID: TRAY_ICON_ID,
             ..Default::default()
         };
+        // SAFETY: `ident` has `cbSize = size_of::<NOTIFYICONIDENTIFIER>()` and identifies `hwnd`'s tray icon.
         let icon_rect = unsafe { Shell_NotifyIconGetRect(&ident) }
             .ok()
             .map(|r| Rect::new(r.left, r.top, r.right, r.bottom));
 
         let mut cursor_pt = POINT::default();
+        // SAFETY: `cursor_pt` is a valid mutable stack `POINT` for the call duration.
         let cursor = if unsafe { GetCursorPos(&mut cursor_pt).is_ok() } {
             Some((cursor_pt.x, cursor_pt.y))
         } else {
@@ -341,16 +347,23 @@ mod imp {
         lparam: LPARAM,
     ) -> LRESULT {
         if msg == WM_NCCREATE {
+            // SAFETY: During `WM_NCCREATE`, Win32 passes a valid `CREATESTRUCTW` pointer in `lparam`.
             let cs = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
+            // SAFETY: `hwnd` is the tray owner window being created; `lpCreateParams` holds `state_ptr`.
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize) };
+            // SAFETY: Forwarding `WM_NCCREATE` with Win32-supplied arguments to `DefWindowProcW`.
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
 
+        // SAFETY: `hwnd` is a `TrayHost` window whose `GWLP_USERDATA` holds 0 or `state_ptr`.
         let cell_ptr =
             unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<TrayState>;
         if cell_ptr.is_null() {
+            // SAFETY: `GWLP_USERDATA` is null; forward message arguments to `DefWindowProcW`.
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
+        // SAFETY: `cell_ptr` points to the heap-allocated `RefCell<TrayState>` kept alive until
+        // `TrayHost::drop` clears `GWLP_USERDATA` and destroys `hwnd` on this UI thread.
         let cell = unsafe { &*cell_ptr };
 
         let taskbar_created_msg = cell.borrow().taskbar_created_msg;
@@ -371,6 +384,7 @@ mod imp {
             }
             WM_DISPLAYCHANGE | WM_DPICHANGED => {
                 cell.borrow_mut().commands.push(TrayCommand::DisplayChanged);
+                // SAFETY: `hwnd` and message arguments are valid for default display/DPI handling.
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
             WM_CLOSE => {
@@ -418,11 +432,13 @@ mod imp {
                 }
                 LRESULT(0)
             }
+            // SAFETY: Forward unhandled window messages for `hwnd` to `DefWindowProcW`.
             _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
         }
     }
 
     fn ensure_tray_class() -> Result<HINSTANCE, Win32Error> {
+        // SAFETY: Passing `None` queries the current process executable module handle.
         let hmodule = unsafe { GetModuleHandleW(None) }
             .map_err(|e| Win32Error::from_windows("GetModuleHandleW(tray) failed", e))?;
         let hinstance = HINSTANCE(hmodule.0);
@@ -436,6 +452,8 @@ mod imp {
                 lpszClassName: TRAY_CLASS_NAME,
                 ..Default::default()
             };
+            // SAFETY: `wc` has valid `cbSize`, static `TRAY_CLASS_NAME`, `tray_wndproc`, and
+            // valid `hinstance`; guarded by `REGISTER_TRAY_CLASS` `Once`.
             if unsafe { RegisterClassExW(&wc) } == 0 {
                 reg_ok = false;
             }
@@ -450,6 +468,7 @@ mod imp {
     /// Creates an original 16x16 frost crystal `HICON` programmatically.
     fn create_frost_icon() -> Result<HICON, Win32Error> {
         const SIZE: i32 = 16;
+        // SAFETY: Passing `None` creates a screen-compatible memory DC owned by this function.
         let mem_dc = unsafe { CreateCompatibleDC(None) };
         if mem_dc.0.is_null() {
             return Err(Win32Error::last_error("CreateCompatibleDC(icon) failed"));
@@ -469,11 +488,14 @@ mod imp {
         };
 
         let mut raw_bits: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `mem_dc` is valid, `bmi` describes a 16x16 32bpp top-down DIB, and `raw_bits`
+        // receives the allocated DIB buffer pointer.
         let color_bmp: HBITMAP = match unsafe {
             CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut raw_bits, None, 0)
         } {
             Ok(bmp) => bmp,
             Err(e) => {
+                // SAFETY: `mem_dc` is an owned DC cleaned up on `CreateDIBSection` failure.
                 unsafe {
                     let _ = DeleteDC(mem_dc);
                 }
@@ -481,6 +503,20 @@ mod imp {
             }
         };
 
+        if raw_bits.is_null() {
+            // SAFETY: `color_bmp` and `mem_dc` are owned handles cleaned up when `raw_bits` is null.
+            unsafe {
+                let _ = DeleteObject(color_bmp.into());
+                let _ = DeleteDC(mem_dc);
+            }
+            return Err(Win32Error::new(
+                "CreateDIBSection(icon)",
+                "returned null bits pointer",
+            ));
+        }
+
+        // SAFETY: `CreateDIBSection` succeeded with non-null `raw_bits` for a 16x16 32bpp DIB
+        // (`16 * 16 * 4` bytes), exclusively accessed here while `color_bmp` is alive.
         let pixels = unsafe {
             std::slice::from_raw_parts_mut(raw_bits.cast::<u8>(), (SIZE * SIZE * 4) as usize)
         };
@@ -505,6 +541,7 @@ mod imp {
         }
 
         let mask_bits = [0u8; 32]; // 16x16 monochrome mask (2 bytes stride * 16 rows)
+        // SAFETY: `mask_bits` is a 32-byte array matching a 16x16 1bpp mask (2-byte stride * 16 rows).
         let mask_bmp = unsafe { CreateBitmap(SIZE, SIZE, 1, 1, Some(mask_bits.as_ptr().cast())) };
         let icon_info = ICONINFO {
             fIcon: true.into(),
@@ -513,8 +550,10 @@ mod imp {
             hbmMask: mask_bmp,
             hbmColor: color_bmp,
         };
+        // SAFETY: `icon_info` holds valid `mask_bmp` and `color_bmp` handles for the call duration.
         let icon = unsafe { CreateIconIndirect(&icon_info) };
 
+        // SAFETY: `mask_bmp`, `color_bmp`, and `mem_dc` are owned by this function and unused after `CreateIconIndirect`.
         unsafe {
             if !mask_bmp.0.is_null() {
                 let _ = DeleteObject(mask_bmp.into());
@@ -544,6 +583,7 @@ mod imp {
         /// Creates the hidden top-level owner window and registers the tray icon.
         pub fn new() -> Result<Self, Win32Error> {
             let hinstance = ensure_tray_class()?;
+            // SAFETY: `w!("TaskbarCreated")` is a static null-terminated UTF-16 string literal.
             let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
             let icon = create_frost_icon()?;
             let state_ptr: *mut RefCell<TrayState> =
@@ -560,6 +600,8 @@ mod imp {
                 })));
 
             // Hidden top-level window (NOT HWND_MESSAGE) so broadcasts like TaskbarCreated arrive.
+            // SAFETY: `TRAY_CLASS_NAME` is registered, `hinstance` is valid, and `state_ptr` is a
+            // valid heap allocation passed as `lpCreateParams` for `WM_NCCREATE`.
             let hwnd = unsafe {
                 CreateWindowExW(
                     Default::default(),
@@ -577,6 +619,8 @@ mod imp {
                 )
             }
             .map_err(|e| {
+                // SAFETY: `CreateWindowExW` failed so no `HWND` references `state_ptr`; `icon` and
+                // `state_ptr` are uniquely owned and freed here.
                 unsafe {
                     let _ = DestroyIcon(icon);
                     drop(Box::from_raw(state_ptr));
@@ -585,6 +629,8 @@ mod imp {
             })?;
 
             if let Err(err) = add_tray_icon(hwnd, icon, false) {
+                // SAFETY: `GWLP_USERDATA` is cleared before destroying `hwnd` on the creating
+                // thread, after which `icon` and `state_ptr` have no remaining references.
                 unsafe {
                     let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     let _ = DestroyWindow(hwnd);
@@ -605,6 +651,7 @@ mod imp {
             if self.state.is_null() {
                 return Vec::new();
             }
+            // SAFETY: `self.state` is non-null and remains valid for `&mut self` until `TrayHost::drop` on this UI thread.
             let cell = unsafe { &*self.state };
             std::mem::take(&mut cell.borrow_mut().commands)
         }
@@ -614,6 +661,7 @@ mod imp {
             if self.state.is_null() {
                 return false;
             }
+            // SAFETY: `self.state` is non-null and remains valid for `&mut self` until `TrayHost::drop` on this UI thread.
             let cell = unsafe { &*self.state };
             let mut st = cell.borrow_mut();
             std::mem::take(&mut st.menu_completed)
@@ -626,6 +674,7 @@ mod imp {
             }
             let now = Instant::now();
             let attempt = {
+                // SAFETY: `self.state` is non-null and remains valid for `&mut self` until `TrayHost::drop` on this UI thread.
                 let cell = unsafe { &*self.state };
                 let mut st = cell.borrow_mut();
                 if !st.needs_reregister {
@@ -641,6 +690,7 @@ mod imp {
             };
 
             if add_tray_icon(self.hwnd, attempt.0, attempt.1).is_ok() {
+                // SAFETY: `self.state` is non-null and remains valid until `TrayHost::drop` on this UI thread.
                 let cell = unsafe { &*self.state };
                 let mut st = cell.borrow_mut();
                 st.needs_reregister = false;
@@ -674,6 +724,8 @@ mod imp {
 
     impl Drop for TrayHost {
         fn drop(&mut self) {
+            // SAFETY: `self.hwnd` is an owned window handle; clearing `GWLP_USERDATA` prevents
+            // further window messages from dereferencing `self.state`.
             unsafe {
                 if !self.hwnd.0.is_null() {
                     let _ = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
@@ -682,6 +734,8 @@ mod imp {
             let icon = if self.state.is_null() {
                 HICON::default()
             } else {
+                // SAFETY: `self.state` is non-null and still allocated; `GWLP_USERDATA` was cleared
+                // and `&mut self` guarantees exclusive access while extracting `st.icon`.
                 let cell = unsafe { &*self.state };
                 let mut st = cell.borrow_mut();
                 let ic = st.icon;
@@ -694,6 +748,8 @@ mod imp {
                 uID: TRAY_ICON_ID,
                 ..Default::default()
             };
+            // SAFETY: `nid` identifies the tray icon on `self.hwnd`; destroying `self.hwnd`,
+            // `icon`, and freeing `self.state` via `Box::from_raw` runs once after `GWLP_USERDATA` is cleared.
             unsafe {
                 if !self.hwnd.0.is_null() {
                     let _ = Shell_NotifyIconW(NIM_DELETE, &nid);

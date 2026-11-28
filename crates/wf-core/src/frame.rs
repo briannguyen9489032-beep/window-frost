@@ -1,6 +1,21 @@
 //! Borrowed per-frame simulation output primitives for rendering.
 
-use crate::WindowId;
+use crate::{Rect, WindowId};
+
+/// Tracks the previous rendered screen and dirty bounding box for a persistent target buffer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DirtyRegionState {
+    pub last_screen: Option<Rect>,
+    pub last_bounds: Option<Rect>,
+}
+
+impl DirtyRegionState {
+    /// Resets cached bounds so the next render performs a full-target redraw.
+    pub fn invalidate(&mut self) {
+        self.last_screen = None;
+        self.last_bounds = None;
+    }
+}
 
 /// Visual depth layer for parallax snowfall and wind response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
