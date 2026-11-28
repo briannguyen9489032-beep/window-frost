@@ -152,7 +152,7 @@ Tasks are scoped for atomic commits (typically 100–350 LOC) with explicit crat
 - [x] **M7-04** (`wf-win32`): Add `PowerState` / `PowerThrottle` sampler (`GetSystemPowerStatus`: AC vs battery, Battery Saver flag). Verify: power-policy decision unit tests.
 - [x] **M7-05** (`wf-core` + `wf-app`): `BatteryMode` (`AutoThrottle`, `PauseOnBattery`, `Full`) wired across `AppConfig`, `SettingsWindow`, `apply_power_policy`, and `Simulation::set_runtime_density_scale` for dynamic FPS + flake density throttling without mutating saved intensity. Verify: power-state throttling unit tests.
 - [x] **M7-06** (`wf-app`): Reduce background wakeups (`MsgWaitForMultipleObjectsEx`) when idle/paused/fullscreen-suppressed/battery-throttled (`FramePacer::set_throttle_scale` scales sim, snapshot, and present intervals). Verify: `FramePacer` throttle & deadline tests.
-- [ ] **M7-07** (`wf-win32`): Harden mixed-DPI multi-monitor & monitor hot-plug recovery with settings window open (off-monitor work-area clamp & high-DPI fit landed; full per-monitor simulation scaling pending). Verify: simulated monitor hot-plug tests.
+- [ ] **M7-07** (`wf-win32`): Harden mixed-DPI multi-monitor & monitor hot-plug recovery with settings window open (per-monitor `GetDpiForMonitor` scaling across overlays, toys, and snowfall + DPI-only `WM_DPICHANGED` refresh + off-monitor work-area clamp landed; live physical multi-monitor hot-plug QA pending). Verify: simulated monitor hot-plug tests.
 
 ### Wave 7C — Release Engineering & `v1.0.0` Sign-Off
 - [x] **M7-08** (`wf-cli`): Add 4K benchmark subcommand (`bench`) reporting sim/full/dirty `p50`/`p95`/`max` raster frame times. Verify: `wf-cli` benchmark unit test + CLI execution.

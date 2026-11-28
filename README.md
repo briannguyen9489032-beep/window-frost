@@ -6,11 +6,11 @@ Window Frost is an original Rust desktop snowfall application for Windows 11. Sn
 
 - **Click-through transparent overlay:** Per-monitor layered topmost windows (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`) presented via `UpdateLayeredWindow` with premultiplied BGRA DIBs and Per-Monitor DPI Awareness v2.
 - **Physical DWM window & taskbar tracking:** Bounded z-order traversal using `DWMWA_EXTENDED_FRAME_BOUNDS` and `DWMWA_CLOAKED`, `LWA_ALPHA == 0` filtering, out-of-context `EVENT_OBJECT_DESTROY` handle retirement, fullscreen foreground suppression, and visible docked bottom taskbar detection (`Shell_TrayWnd` / `Shell_SecondaryTrayWnd`, with auto-hide fallback ledges).
-- **Multi-depth snowfall & seasonal themes:** Depth-sorted `Far`, `Mid`, and `Near` flake cohorts across eight original 32×32 procedural snowflake sprites, subtle light-mode micro-shadows, five `WinterTheme` palettes (`ClassicFrost`, `ArcticAurora`, `MoonlitSilver`, `CozyHearth`, `HolidaySparkle`), and a spatially/temporally coherent wind field with gusts and flutter.
-- **Sculpted 3D pillow drifts & organic corner frost:** Curvature-relaxed snowbanks with an 11-tap pillow smoother, subpixel anti-aliased crests, cool icy shading, crystal crest glints, and optional curved frosted-window corner rime rendered through an 8-entry intensity-free LRU cache (`CornerFrostCache`).
-- **Window motion inertia, cascade clumps & clustered icicles:** Per-window velocity/acceleration tracking across 40 Hz snapshots (`snapshot_dt`)—gentle drags carry owner-space drifts and clustered icicles smoothly with soft trailing powder puffs, vigorous shakes shed tumbling `CascadeClump` clusters, and closing or minimizing an upper window avalanches snow onto exposed lower ledges.
+- **Multi-depth optical snowfall & seasonal themes:** 3-plane parallax (`Far` behind drifts/icicles/toys; translucent `Near` bokeh orbs and shimmering `Mid` crystals in front) across eight original 32×32 procedural sprites, subtle depth micro-shadows, five `WinterTheme` palettes (`ClassicFrost`, `ArcticAurora`, `MoonlitSilver`, `CozyHearth`, `HolidaySparkle`), and a spatially/temporally coherent wind field with `flutter_phase` turbulence.
+- **Sculpted 3D pillow drifts, bezel overhang & ring-free corner frost:** Curvature-relaxed snowbanks with directional `dh/dx` slope lighting, scalloped bezel overhang lips with foreground occlusion clamping, owner-anchored crystal crest glints, visible crest-height flake landing, mass-conserving cursor furrow rims, and rotated 4-octave quintic fBm corner frost rendered through an 8-entry intensity-free LRU cache (`CornerFrostCache`).
+- **Rate-independent & HiDPI-scaled window motion physics:** Per-monitor DPI-scaled velocity/acceleration tracking across 60 Hz (`16ms`) AC snapshots (`apply_scene_with_dt`)—gentle drags carry owner-space drifts and clustered icicles coherently across 10 Hz–60 Hz poll rates, vigorous shakes shed irregular multi-lobed `CascadeClump` clusters progressively while keeping a remnant, shaken icicles snap and shatter into 2-fragment slivers, and closing/minimizing an upper window launches vertically staggered avalanches onto exposed lower ledges.
 - **Autonomous winter desktop toys:** Taskbar snow supports a miniature patrolling snowplow (reversing cleanly around snowmen while clearing lanes with spray) and an interactive 3-tier snowman (rolling/stacking, idle swaying, slow melt, and tier-by-tier cursor knock-down), both triggerable on demand.
-- **Unified commands, modern Windows 11 UI & adaptive power/DPI:** All actions route through `wf-core`'s `Command` registry across the 32×32 frosted system tray menu and a compact, Per-Monitor DPI-aware, dark/light-themed Win32 Settings window (`ComCtl32 v6` + `PerMonitorV2` manifest), with `%APPDATA%\WindowFrost\config.json` atomic persistence, Startup registry sync, real OS DPI scaling, and AC/battery wakeup throttling (`60 FPS` AC target).
+- **Unified commands, modern Windows 11 UI & per-monitor mixed-DPI scaling:** All actions route through `wf-core`'s `Command` registry across the 32×32 frosted system tray menu and a compact, Per-Monitor DPI-aware, dark/light-themed Win32 Settings window (`ComCtl32 v6` + `PerMonitorV2` manifest), with `%APPDATA%\WindowFrost\config.json` atomic persistence, Startup registry sync, per-monitor `GetDpiForMonitor` scaling across overlays, toys, and snowfall (including seamless cross-seam flake rescaling), and AC/battery wakeup throttling (`60 FPS` AC target).
 - **Standalone static-CRT executable:** Pure-Rust software rasterizer and zero-dependency JSON codec compiled as a portable Windows GUI binary (`+crt-static`, verified `RT_MANIFEST`).
 
 ## Workspace Architecture
@@ -58,6 +58,12 @@ Supported `--theme` values: `dark`, `light`.
 Supported `--winter-theme` values: `classic_frost`, `arctic_aurora`, `moonlit_silver`, `cozy_hearth`, `holiday_sparkle`.  
 Supported `--preset` values: `light_flurry`, `gentle_snow`, `winter_storm`, `blizzard`.  
 Additional tuning flags: `--scale <f32>`, `--frost <f32>`, `--flake-size <f32>`, `--snow-depth <f32>`, `--melt-speed <f32>`, `--intensity <f32>`, `--wind <f32>`.
+
+Capture a deterministic 12s (720 frames @ 60 FPS) 1280×720 motion sequence + 4×2 keyframe storyboard PNG (`--snapshot-every 2` for 30 Hz or `6` for 10 Hz scene polling):
+
+```powershell
+cargo run --release -p wf-cli -- capture-motion --theme dark --winter-theme classic_frost --preset winter_storm --frost 0.35 --snapshot-every 2 --raw-out out\motion.rgba --storyboard-out out\motion-storyboard.png
+```
 
 Inspect the registered `Command` catalog:
 
