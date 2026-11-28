@@ -106,6 +106,8 @@ struct DetachedFlake {
 pub struct Simulation {
     config: SimConfig,
     app_config: AppConfig,
+    runtime_density_scale: f32,
+    pending_density_sync: bool,
     rng: SplitMix64,
     paused: bool,
     sim_time: f32,
@@ -148,6 +150,8 @@ impl Simulation {
             wind_field: WindField::new(app_config.wind),
             config,
             app_config,
+            runtime_density_scale: 1.0,
+            pending_density_sync: false,
             rng: SplitMix64::new(seed),
             paused: false,
             sim_time: 0.0,
@@ -187,6 +191,29 @@ impl Simulation {
         self.config.enable_monitor_bottom_fallback = enabled;
     }
 
+    /// Sets a runtime ambient flake density multiplier in `0.0..=1.0` without altering user intensity.
+    pub fn set_runtime_density_scale(&mut self, scale: f32) {
+        if !scale.is_finite() {
+            return;
+        }
+        let clamped = scale.clamp(0.0, 1.0);
+        if (clamped - self.runtime_density_scale).abs() <= f32::EPSILON {
+            return;
+        }
+        self.runtime_density_scale = clamped;
+        if !self.paused && self.config.auto_spawn && !self.monitors.is_empty() {
+            self.sync_ambient_population();
+            self.rebuild_frame();
+        } else {
+            self.pending_density_sync = true;
+        }
+    }
+
+    /// Returns the number of currently active ambient snowflakes.
+    pub fn ambient_flake_count(&self) -> usize {
+        self.ambient.len()
+    }
+
     /// Applies an [`AppConfig`] snapshot to simulation density, wind, and feature flags.
     pub fn apply_config(&mut self, cfg: AppConfig) {
         let cfg = cfg.sanitized();
@@ -209,6 +236,8 @@ impl Simulation {
         }
         if !self.paused && self.config.auto_spawn && !self.monitors.is_empty() {
             self.sync_ambient_population();
+        } else {
+            self.pending_density_sync = true;
         }
         self.rebuild_frame();
     }
@@ -229,7 +258,7 @@ impl Simulation {
                 self.rebuild_frame();
             }
             Command::TogglePause => {
-                self.paused = !self.paused;
+                self.set_paused(!self.paused);
             }
             _ => {
                 self.apply_config(self.app_config);
@@ -327,6 +356,14 @@ impl Simulation {
     /// Pauses or resumes the simulation.
     pub fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
+        if !paused
+            && self.pending_density_sync
+            && self.config.auto_spawn
+            && !self.monitors.is_empty()
+        {
+            self.sync_ambient_population();
+            self.rebuild_frame();
+        }
     }
 
     /// Returns whether the simulation is currently paused.
@@ -993,6 +1030,7 @@ impl Simulation {
     }
 
     fn sync_ambient_population(&mut self) {
+        self.pending_density_sync = false;
         let target = self.target_flake_count();
         if self.ambient.len() > target {
             self.ambient.truncate(target);
@@ -1025,7 +1063,19 @@ impl Simulation {
         let raw = ((total_area as f64 / 1_000_000.0) * f64::from(self.config.flakes_per_megapixel))
             .round()
             .clamp(0.0, hi as f64) as usize;
-        raw.clamp(lo, hi)
+        let base = raw.clamp(lo, hi);
+        let scale = if self.runtime_density_scale.is_finite() {
+            f64::from(self.runtime_density_scale.clamp(0.0, 1.0))
+        } else {
+            1.0
+        };
+        if (scale - 1.0).abs() <= f64::EPSILON {
+            base
+        } else if scale <= 0.0 {
+            0
+        } else {
+            ((base as f64) * scale).round().clamp(0.0, base as f64) as usize
+        }
     }
 
     fn spawn_random_flake(&mut self, random_y: bool) -> Option<AmbientFlake> {
@@ -3378,5 +3428,69 @@ mod tests {
         });
         assert_eq!(sim.icicle_count(), 0);
         assert!(!sim.frame().shards.is_empty());
+    }
+
+    #[test]
+    fn runtime_density_scale_throttles_and_restores_ambient_flakes_without_mutating_intensity() {
+        let mut sim = Simulation::new(505);
+        sim.apply_scene(Scene {
+            monitors: vec![monitor_1080p()],
+            surfaces: vec![],
+            cursor: None,
+        });
+
+        let baseline_intensity = sim.config().intensity;
+        let baseline_flakes = sim.ambient_flake_count();
+        assert!(baseline_flakes > 0);
+        assert_eq!(sim.frame().flakes.len(), baseline_flakes);
+
+        // Non-finite values are ignored cleanly.
+        sim.set_runtime_density_scale(f32::NAN);
+        sim.set_runtime_density_scale(f32::INFINITY);
+        assert_eq!(sim.ambient_flake_count(), baseline_flakes);
+
+        // 0.75 scale trims ambient flakes proportionally without altering config intensity.
+        sim.set_runtime_density_scale(0.75);
+        let scaled_75 = sim.ambient_flake_count();
+        assert!(scaled_75 < baseline_flakes);
+        assert_eq!(
+            scaled_75,
+            ((baseline_flakes as f64) * 0.75).round() as usize
+        );
+        assert_eq!(sim.frame().flakes.len(), scaled_75);
+        assert!((sim.config().intensity - baseline_intensity).abs() <= f32::EPSILON);
+
+        // 0.50 scale trims further.
+        sim.set_runtime_density_scale(0.50);
+        let scaled_50 = sim.ambient_flake_count();
+        assert!(scaled_50 < scaled_75);
+        assert_eq!(
+            scaled_50,
+            ((baseline_flakes as f64) * 0.50).round() as usize
+        );
+        assert_eq!(sim.frame().flakes.len(), scaled_50);
+        assert!((sim.config().intensity - baseline_intensity).abs() <= f32::EPSILON);
+
+        // 0.0 scale reduces target to zero; negative values clamp to 0.0.
+        sim.set_runtime_density_scale(-0.5);
+        assert_eq!(sim.ambient_flake_count(), 0);
+        assert_eq!(sim.frame().flakes.len(), 0);
+        assert!((sim.config().intensity - baseline_intensity).abs() <= f32::EPSILON);
+
+        // Restoring to 1.0 (or >1.0 clamped) restores baseline flake count.
+        sim.set_runtime_density_scale(1.5);
+        assert_eq!(sim.ambient_flake_count(), baseline_flakes);
+        assert_eq!(sim.frame().flakes.len(), baseline_flakes);
+        assert!((sim.config().intensity - baseline_intensity).abs() <= f32::EPSILON);
+
+        // Paused scale changes take effect on resume without touching paused RNG.
+        sim.set_paused(true);
+        let rng_paused = sim.rng_state();
+        sim.set_runtime_density_scale(0.50);
+        assert_eq!(sim.rng_state(), rng_paused);
+        assert_eq!(sim.ambient_flake_count(), baseline_flakes);
+        sim.set_paused(false);
+        sim.step(1.0 / 60.0);
+        assert_eq!(sim.ambient_flake_count(), scaled_50);
     }
 }

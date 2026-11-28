@@ -20,6 +20,7 @@ const PRESENT_INTERVAL: Duration = Duration::from_millis(33);
 const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(50);
 const PAUSED_WAIT_INTERVAL: Duration = Duration::from_millis(250);
 const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+const CONFIG_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const POWER_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_CATCHUP: Duration = Duration::from_millis(100);
 const MAX_CONSECUTIVE_PRESENT_ERRORS: u32 = 60;
@@ -69,37 +70,67 @@ impl OverlaySurface for Win32Surface<'_> {
 #[derive(Debug, Clone, Default)]
 struct ConfigSaver {
     dirty_since: Option<Instant>,
+    next_retry_at: Option<Instant>,
 }
 
 impl ConfigSaver {
     const fn new() -> Self {
-        Self { dirty_since: None }
+        Self {
+            dirty_since: None,
+            next_retry_at: None,
+        }
     }
 
     /// Marks configuration dirty, resetting the 500ms debounce window from `now`.
     fn mark_dirty(&mut self, now: Instant) {
         self.dirty_since = Some(now);
+        self.next_retry_at = None;
     }
 
-    /// Invokes `save` and clears dirty state if at least 500ms has elapsed since the last mark.
-    fn flush_if_due(&mut self, now: Instant, save: impl FnOnce()) -> bool {
-        if let Some(since) = self.dirty_since
-            && now.saturating_duration_since(since) >= CONFIG_SAVE_DEBOUNCE
-        {
-            self.dirty_since = None;
-            save();
-            return true;
+    /// Invokes `save` when debounce and retry backoff have elapsed; clears dirty only on `Ok(())`.
+    fn flush_if_due<E: std::fmt::Display>(
+        &mut self,
+        now: Instant,
+        save: impl FnOnce() -> Result<(), E>,
+    ) -> bool {
+        let Some(since) = self.dirty_since else {
+            return false;
+        };
+        if now.saturating_duration_since(since) < CONFIG_SAVE_DEBOUNCE {
+            return false;
         }
-        false
+        if self.next_retry_at.is_some_and(|retry| now < retry) {
+            return false;
+        }
+        match save() {
+            Ok(()) => {
+                self.dirty_since = None;
+                self.next_retry_at = None;
+                true
+            }
+            Err(err) => {
+                eprintln!("window-frost: failed to save config: {err}");
+                self.next_retry_at = Some(now + CONFIG_RETRY_INTERVAL);
+                false
+            }
+        }
     }
 
-    /// Invokes `save` immediately when dirty and clears dirty state.
-    fn flush_now(&mut self, save: impl FnOnce()) -> bool {
-        if self.dirty_since.take().is_some() {
-            save();
-            true
-        } else {
-            false
+    /// Invokes `save` immediately when dirty; clears dirty only on `Ok(())`.
+    fn flush_now<E: std::fmt::Display>(&mut self, save: impl FnOnce() -> Result<(), E>) -> bool {
+        if self.dirty_since.is_none() {
+            return false;
+        }
+        match save() {
+            Ok(()) => {
+                self.dirty_since = None;
+                self.next_retry_at = None;
+                true
+            }
+            Err(err) => {
+                eprintln!("window-frost: failed to save config: {err}");
+                false
+            }
         }
     }
 
@@ -109,7 +140,14 @@ impl ConfigSaver {
 
     fn next_flush_deadline(&self, fallback: Instant) -> Instant {
         match self.dirty_since {
-            Some(since) => fallback.min(since + CONFIG_SAVE_DEBOUNCE),
+            Some(since) => {
+                let debounce_at = since + CONFIG_SAVE_DEBOUNCE;
+                let due_at = match self.next_retry_at {
+                    Some(retry) => debounce_at.max(retry),
+                    None => debounce_at,
+                };
+                fallback.min(due_at)
+            }
             None => fallback,
         }
     }
@@ -223,27 +261,32 @@ fn pace_after_commands(pacer: &mut FramePacer, had_activity: bool, now: Instant)
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct DisplaySyncState {
+    last_monitors: Vec<Rect>,
+    pending_display_dirty: bool,
+    consecutive_errors: u32,
+}
+
 fn handle_display_change<S: SceneSource, O: OverlaySurface>(
     tracker: &mut S,
     sim: &mut Simulation,
     surface: &mut O,
-    last_monitors: &mut Vec<Rect>,
+    display: &mut DisplaySyncState,
     mode: RunMode,
-    pending_display_dirty: &mut bool,
-    consecutive_errors: &mut u32,
 ) -> Result<(), String> {
     let Ok(fresh) = tracker.snapshot() else {
-        *pending_display_dirty = true;
+        display.pending_display_dirty = true;
         return Ok(());
     };
 
-    let layout_changed = fresh.monitors != *last_monitors;
-    let needs_rebuild = layout_changed || *pending_display_dirty;
-    *last_monitors = fresh.monitors.clone();
+    let layout_changed = fresh.monitors != display.last_monitors;
+    let needs_rebuild = layout_changed || display.pending_display_dirty;
+    display.last_monitors = fresh.monitors.clone();
     sim.apply_scene(fresh);
 
     if !needs_rebuild {
-        *pending_display_dirty = false;
+        display.pending_display_dirty = false;
         return Ok(());
     }
 
@@ -251,13 +294,13 @@ fn handle_display_change<S: SceneSource, O: OverlaySurface>(
     if mode == RunMode::Running {
         let rebuilt = sync_and_present_with_recovery(
             surface,
-            last_monitors,
+            &display.last_monitors,
             sim.frame(),
-            consecutive_errors,
+            &mut display.consecutive_errors,
         )?;
-        *pending_display_dirty = !rebuilt;
+        display.pending_display_dirty = !rebuilt;
     } else {
-        *pending_display_dirty = false;
+        display.pending_display_dirty = false;
     }
     Ok(())
 }
@@ -266,59 +309,38 @@ fn apply_display_event<S: SceneSource, O: OverlaySurface>(
     tracker: &mut S,
     sim: &mut Simulation,
     surface: &mut O,
-    last_monitors: &mut Vec<Rect>,
+    display: &mut DisplaySyncState,
     mode: RunMode,
-    pending_display_dirty: &mut bool,
-    consecutive_errors: &mut u32,
 ) -> Result<(), String> {
     if mode == RunMode::Resuming {
         // try_complete_resume owns the single fresh snapshot for this tick.
-        *pending_display_dirty = true;
+        display.pending_display_dirty = true;
         return Ok(());
     }
-    handle_display_change(
-        tracker,
-        sim,
-        surface,
-        last_monitors,
-        mode,
-        pending_display_dirty,
-        consecutive_errors,
-    )
+    handle_display_change(tracker, sim, surface, display, mode)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_scheduled_snapshot<S: SceneSource, O: OverlaySurface>(
     tracker: &mut S,
     sim: &mut Simulation,
     surface: &mut O,
-    last_monitors: &mut Vec<Rect>,
+    display: &mut DisplaySyncState,
     pacer: &mut FramePacer,
     had_activity: bool,
     now: Instant,
-    pending_display_dirty: &mut bool,
-    consecutive_errors: &mut u32,
 ) -> Result<(), String> {
     pace_after_commands(pacer, had_activity, now);
     if !pacer.due_snapshot(now) {
         return Ok(());
     }
-    if *pending_display_dirty {
-        handle_display_change(
-            tracker,
-            sim,
-            surface,
-            last_monitors,
-            RunMode::Running,
-            pending_display_dirty,
-            consecutive_errors,
-        )?;
-        pacer.mark_snapshot(now, !*pending_display_dirty);
+    if display.pending_display_dirty {
+        handle_display_change(tracker, sim, surface, display, RunMode::Running)?;
+        pacer.mark_snapshot(now, !display.pending_display_dirty);
     } else {
         match tracker.snapshot() {
             Ok(scene) => {
-                let layout_changed = scene.monitors != *last_monitors;
-                *last_monitors = scene.monitors.clone();
+                let layout_changed = scene.monitors != display.last_monitors;
+                display.last_monitors = scene.monitors.clone();
                 sim.apply_scene(scene);
                 if layout_changed {
                     surface.invalidate_all();
@@ -390,32 +412,34 @@ fn try_complete_resume<S: SceneSource, O: OverlaySurface>(
     tracker: &mut S,
     sim: &mut Simulation,
     surface: &mut O,
-    last_monitors: &mut Vec<Rect>,
-    pending_display_dirty: &mut bool,
-    consecutive_errors: &mut u32,
+    display: &mut DisplaySyncState,
 ) -> Result<bool, String> {
     let Ok(fresh) = tracker.snapshot() else {
         return Ok(false);
     };
-    let layout_changed = fresh.monitors != *last_monitors;
+    let layout_changed = fresh.monitors != display.last_monitors;
     let monitors = fresh.monitors.clone();
     sim.apply_scene(fresh);
 
-    if *pending_display_dirty || layout_changed {
+    if display.pending_display_dirty || layout_changed {
         surface.invalidate_all();
     }
 
-    let uploaded =
-        sync_and_present_with_recovery(surface, &monitors, sim.frame(), consecutive_errors)?;
+    let uploaded = sync_and_present_with_recovery(
+        surface,
+        &monitors,
+        sim.frame(),
+        &mut display.consecutive_errors,
+    )?;
     if !uploaded {
-        *pending_display_dirty = true;
+        display.pending_display_dirty = true;
         sim.set_paused(true);
         surface.set_visible(false);
         return Ok(false);
     }
 
-    *pending_display_dirty = false;
-    *last_monitors = monitors;
+    display.pending_display_dirty = false;
+    display.last_monitors = monitors;
     sim.set_paused(false);
     surface.set_visible(true);
     Ok(true)
@@ -426,7 +450,7 @@ trait CommandHost {
     fn set_tray_paused(&mut self, paused: bool);
     fn sync_settings(&mut self, cfg: AppConfig, paused: bool);
     fn show_settings(&mut self);
-    fn set_startup_enabled(&mut self, enabled: bool);
+    fn set_startup_enabled(&mut self, enabled: bool) -> Result<(), String>;
     fn sample_power(&mut self) -> PowerState;
 }
 
@@ -453,9 +477,13 @@ impl CommandHost for Win32CommandHost<'_> {
         self.settings.show();
     }
 
-    fn set_startup_enabled(&mut self, enabled: bool) {
+    fn set_startup_enabled(&mut self, enabled: bool) -> Result<(), String> {
         if let Some(path) = self.exe_path {
-            let _ = StartupEntry::new().set_enabled(path, enabled);
+            StartupEntry::new()
+                .set_enabled(path, enabled)
+                .map_err(|e| e.to_string())
+        } else {
+            Err("executable path unavailable".to_string())
         }
     }
 
@@ -505,6 +533,7 @@ fn apply_power_policy<O: OverlaySurface, H: CommandHost>(
             ctx.state.mode = RunMode::Resuming;
         }
     }
+    ctx.sim.set_runtime_density_scale(throttle.density_scale);
 
     if prev_power_paused != ctx.state.power_paused {
         ctx.host.set_tray_paused(ctx.state.user_paused);
@@ -539,6 +568,22 @@ fn dispatch_user_command<O: OverlaySurface, H: CommandHost>(
             ctx.host
                 .sync_settings(ctx.sim.config(), ctx.state.user_paused);
         }
+        Command::SetStartupEnabled(enabled) => {
+            if let Err(err) = ctx.host.set_startup_enabled(enabled) {
+                eprintln!("window-frost: failed to update startup setting: {err}");
+                let cfg = ctx.sim.config();
+                ctx.host.sync_tray(cfg);
+                ctx.host.sync_settings(cfg, ctx.state.user_paused);
+                return ControlFlow::Continue(());
+            }
+            let outcome = ctx.sim.apply_command(Command::SetStartupEnabled(enabled));
+            let cfg = ctx.sim.config();
+            ctx.host.sync_tray(cfg);
+            ctx.host.sync_settings(cfg, ctx.state.user_paused);
+            if outcome.config_changed {
+                ctx.config_saver.mark_dirty(now);
+            }
+        }
         other => {
             let outcome = ctx.sim.apply_command(other);
             ctx.pacer.mark_dirty();
@@ -548,10 +593,6 @@ fn dispatch_user_command<O: OverlaySurface, H: CommandHost>(
             if outcome.config_changed
                 || matches!(outcome.host_action, Some(HostAction::PersistConfig))
             {
-                ctx.config_saver.mark_dirty(now);
-            }
-            if let Some(HostAction::SetStartup(enabled)) = outcome.host_action {
-                ctx.host.set_startup_enabled(enabled);
                 ctx.config_saver.mark_dirty(now);
             }
             if matches!(other, Command::SetBatteryMode(_)) {
@@ -611,7 +652,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut rasterizer = SoftwareRasterizer::new();
 
     let initial_scene = tracker.snapshot()?;
-    let mut last_monitors = initial_scene.monitors.clone();
+    let mut display_sync = DisplaySyncState {
+        last_monitors: initial_scene.monitors.clone(),
+        pending_display_dirty: false,
+        consecutive_errors: 0,
+    };
     sim.apply_scene(initial_scene);
 
     let start_now = Instant::now();
@@ -623,8 +668,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         power_paused: false,
         last_power_poll: start_now,
     };
-    let mut consecutive_present_errors = 0u32;
-    let mut pending_display_dirty = false;
 
     {
         let mut surface = Win32Surface {
@@ -654,9 +697,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         };
         let _ = sync_and_present_with_recovery(
             &mut surface,
-            &last_monitors,
+            &display_sync.last_monitors,
             sim.frame(),
-            &mut consecutive_present_errors,
+            &mut display_sync.consecutive_errors,
         )
         .map_err(std::io::Error::other)?;
     }
@@ -669,7 +712,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let display_dirty = presenter.take_display_dirty();
         let menu_ran = tray.take_menu_activity();
         if display_dirty {
-            pending_display_dirty = true;
+            display_sync.pending_display_dirty = true;
         }
         let mut display_change_requested = display_dirty;
         let commands_dirtied_pacer = {
@@ -727,9 +770,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             ctx.pacer.has_unpresented_update
         };
 
-        config_saver.flush_if_due(loop_start, || {
-            let _ = config_store.save(&sim.config());
-        });
+        config_saver.flush_if_due(loop_start, || config_store.save(&sim.config()));
 
         if display_change_requested {
             let mut surface = Win32Surface {
@@ -740,10 +781,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 &mut tracker,
                 &mut sim,
                 &mut surface,
-                &mut last_monitors,
+                &mut display_sync,
                 state.mode,
-                &mut pending_display_dirty,
-                &mut consecutive_present_errors,
             )
             .map_err(std::io::Error::other)?;
         }
@@ -767,15 +806,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         presenter: &mut presenter,
                         rasterizer: &mut rasterizer,
                     };
-                    try_complete_resume(
-                        &mut tracker,
-                        &mut sim,
-                        &mut surface,
-                        &mut last_monitors,
-                        &mut pending_display_dirty,
-                        &mut consecutive_present_errors,
-                    )
-                    .map_err(std::io::Error::other)?
+                    try_complete_resume(&mut tracker, &mut sim, &mut surface, &mut display_sync)
+                        .map_err(std::io::Error::other)?
                 };
                 if completed {
                     tray.set_paused(state.user_paused);
@@ -806,12 +838,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 &mut tracker,
                 &mut sim,
                 &mut surface,
-                &mut last_monitors,
+                &mut display_sync,
                 &mut pacer,
                 had_activity,
                 loop_now,
-                &mut pending_display_dirty,
-                &mut consecutive_present_errors,
             )
             .map_err(std::io::Error::other)?;
         }
@@ -831,9 +861,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             };
             let _ = sync_and_present_with_recovery(
                 &mut surface,
-                &last_monitors,
+                &display_sync.last_monitors,
                 sim.frame(),
-                &mut consecutive_present_errors,
+                &mut display_sync.consecutive_errors,
             )
             .map_err(std::io::Error::other)?;
             pacer.mark_presented(loop_now);
@@ -847,9 +877,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if config_saver.is_dirty() {
-        config_saver.flush_now(|| {
-            let _ = config_store.save(&sim.config());
-        });
+        config_saver.flush_now(|| config_store.save(&sim.config()));
     }
     Ok(())
 }
@@ -1011,58 +1039,39 @@ mod tests {
             .push_back(Err("transient ULW error"));
         surface.present_results.push_back(Ok(()));
 
-        let mut last_monitors = vec![monitor];
-        let mut pending_dirty = false;
-        let mut errors = 0u32;
+        let mut display = DisplaySyncState {
+            last_monitors: vec![monitor],
+            pending_display_dirty: false,
+            consecutive_errors: 0,
+        };
 
         // 1) Failed snapshot keeps simulation paused and overlay hidden.
-        let r1 = try_complete_resume(
-            &mut tracker,
-            &mut sim,
-            &mut surface,
-            &mut last_monitors,
-            &mut pending_dirty,
-            &mut errors,
-        )
-        .expect("transient snapshot error should retry");
+        let r1 = try_complete_resume(&mut tracker, &mut sim, &mut surface, &mut display)
+            .expect("transient snapshot error should retry");
         assert!(!r1);
         assert!(sim.is_paused());
         assert!(!surface.visible);
         assert_eq!(sim.rng_state(), rng_before);
-        assert_eq!(errors, 0);
+        assert_eq!(display.consecutive_errors, 0);
 
         // 2) Snapshot succeeds, but upload fails -> must stay Resuming (paused + hidden)!
-        let r2 = try_complete_resume(
-            &mut tracker,
-            &mut sim,
-            &mut surface,
-            &mut last_monitors,
-            &mut pending_dirty,
-            &mut errors,
-        )
-        .expect("transient upload error should keep Resuming");
+        let r2 = try_complete_resume(&mut tracker, &mut sim, &mut surface, &mut display)
+            .expect("transient upload error should keep Resuming");
         assert!(!r2);
         assert!(sim.is_paused());
         assert!(!surface.visible);
-        assert!(pending_dirty);
-        assert_eq!(errors, 1);
+        assert!(display.pending_display_dirty);
+        assert_eq!(display.consecutive_errors, 1);
         assert_eq!(surface.invalidations, 1);
 
         // 3) Next attempt succeeds -> rebuilds overlays, uploads reconciled frame, reveals overlay.
-        let r3 = try_complete_resume(
-            &mut tracker,
-            &mut sim,
-            &mut surface,
-            &mut last_monitors,
-            &mut pending_dirty,
-            &mut errors,
-        )
-        .expect("reconciled resume should succeed");
+        let r3 = try_complete_resume(&mut tracker, &mut sim, &mut surface, &mut display)
+            .expect("reconciled resume should succeed");
         assert!(r3);
         assert!(!sim.is_paused());
         assert!(surface.visible);
-        assert!(!pending_dirty);
-        assert_eq!(errors, 0);
+        assert!(!display.pending_display_dirty);
+        assert_eq!(display.consecutive_errors, 0);
         assert_eq!(surface.presented_drifts, vec![0]);
     }
 
@@ -1081,36 +1090,29 @@ mod tests {
             calls: 0,
         };
         let mut surface = MockSurface::new();
-        let mut last_monitors = vec![m1];
-        let mut pending_dirty = true;
-        let mut errors = 0u32;
+        let mut display = DisplaySyncState {
+            last_monitors: vec![m1],
+            pending_display_dirty: true,
+            consecutive_errors: 0,
+        };
 
         apply_display_event(
             &mut tracker,
             &mut sim,
             &mut surface,
-            &mut last_monitors,
+            &mut display,
             RunMode::Resuming,
-            &mut pending_dirty,
-            &mut errors,
         )
         .expect("display event in Resuming mode should defer to resume");
         assert_eq!(tracker.calls, 0);
 
-        let completed = try_complete_resume(
-            &mut tracker,
-            &mut sim,
-            &mut surface,
-            &mut last_monitors,
-            &mut pending_dirty,
-            &mut errors,
-        )
-        .expect("resume should succeed with single snapshot");
+        let completed = try_complete_resume(&mut tracker, &mut sim, &mut surface, &mut display)
+            .expect("resume should succeed with single snapshot");
 
         assert!(completed);
         assert_eq!(tracker.calls, 1);
-        assert!(!pending_dirty);
-        assert_eq!(last_monitors, vec![m2]);
+        assert!(!display.pending_display_dirty);
+        assert_eq!(display.last_monitors, vec![m2]);
         assert_eq!(surface.invalidations, 1);
         assert_eq!(surface.synced, vec![vec![m2]]);
         assert_eq!(surface.presented_drifts.len(), 1);
@@ -1177,39 +1179,37 @@ mod tests {
             ]),
         };
         let mut surface = MockSurface::new();
-        let mut last_monitors = vec![m1];
-        let mut errors = 0u32;
-        let mut pending_dirty = false;
+        let mut display = DisplaySyncState {
+            last_monitors: vec![m1],
+            pending_display_dirty: false,
+            consecutive_errors: 0,
+        };
 
         // Unchanged monitor layout with pending_dirty=false skips invalidation/present.
         handle_display_change(
             &mut tracker,
             &mut sim,
             &mut surface,
-            &mut last_monitors,
+            &mut display,
             RunMode::Running,
-            &mut pending_dirty,
-            &mut errors,
         )
         .expect("unchanged display event should succeed");
-        assert!(!pending_dirty);
+        assert!(!display.pending_display_dirty);
         assert_eq!(surface.invalidations, 0);
         assert!(surface.synced.is_empty());
 
         // Changed monitor layout with pending_dirty=true invalidates and rebuilds once.
-        pending_dirty = true;
+        display.pending_display_dirty = true;
         handle_display_change(
             &mut tracker,
             &mut sim,
             &mut surface,
-            &mut last_monitors,
+            &mut display,
             RunMode::Running,
-            &mut pending_dirty,
-            &mut errors,
         )
         .expect("changed display event should succeed");
-        assert!(!pending_dirty);
-        assert_eq!(last_monitors, vec![m2]);
+        assert!(!display.pending_display_dirty);
+        assert_eq!(display.last_monitors, vec![m2]);
         assert_eq!(surface.invalidations, 1);
         assert_eq!(surface.synced, vec![vec![m2]]);
         assert_eq!(surface.presented_drifts.len(), 1);
@@ -1231,22 +1231,22 @@ mod tests {
             ]),
         };
         let mut surface = MockSurface::new();
-        let mut last_monitors = vec![m1];
-        let mut pending_dirty = true;
-        let mut errors = 0u32;
+        let mut display = DisplaySyncState {
+            last_monitors: vec![m1],
+            pending_display_dirty: true,
+            consecutive_errors: 0,
+        };
 
         handle_display_change(
             &mut tracker,
             &mut sim,
             &mut surface,
-            &mut last_monitors,
+            &mut display,
             RunMode::Running,
-            &mut pending_dirty,
-            &mut errors,
         )
         .expect("failed topology snapshot should not abort loop");
-        assert!(pending_dirty);
-        assert_eq!(last_monitors, vec![m1]);
+        assert!(display.pending_display_dirty);
+        assert_eq!(display.last_monitors, vec![m1]);
         assert_eq!(surface.invalidations, 0);
         assert!(surface.synced.is_empty());
         assert!(surface.presented_drifts.is_empty());
@@ -1255,14 +1255,12 @@ mod tests {
             &mut tracker,
             &mut sim,
             &mut surface,
-            &mut last_monitors,
+            &mut display,
             RunMode::Running,
-            &mut pending_dirty,
-            &mut errors,
         )
         .expect("recovered topology snapshot should rebuild once");
-        assert!(!pending_dirty);
-        assert_eq!(last_monitors, vec![m2]);
+        assert!(!display.pending_display_dirty);
+        assert_eq!(display.last_monitors, vec![m2]);
         assert_eq!(surface.invalidations, 1);
         assert_eq!(surface.synced, vec![vec![m2]]);
         assert_eq!(surface.presented_drifts.len(), 1);
@@ -1303,9 +1301,11 @@ mod tests {
             calls: 0,
         };
         let mut surface = MockSurface::new();
-        let mut last_monitors = vec![m1];
-        let mut pending_dirty = true;
-        let mut errors = 0u32;
+        let mut display = DisplaySyncState {
+            last_monitors: vec![m1],
+            pending_display_dirty: true,
+            consecutive_errors: 0,
+        };
 
         // Tick 1 at +60ms (even though 50ms deadline had passed): immediate event snapshots ONCE.
         let t1 = t0 + Duration::from_millis(60);
@@ -1313,26 +1313,22 @@ mod tests {
             &mut tracker,
             &mut sim,
             &mut surface,
-            &mut last_monitors,
+            &mut display,
             RunMode::Running,
-            &mut pending_dirty,
-            &mut errors,
         )
         .expect("initial failed display snapshot should not error");
         run_scheduled_snapshot(
             &mut tracker,
             &mut sim,
             &mut surface,
-            &mut last_monitors,
+            &mut display,
             &mut pacer,
             true,
             t1,
-            &mut pending_dirty,
-            &mut errors,
         )
         .expect("rebased snapshot phase should not error");
         assert_eq!(tracker.calls, 1);
-        assert!(pending_dirty);
+        assert!(display.pending_display_dirty);
         assert_eq!(surface.invalidations, 0);
 
         // Tick 2 at +16ms later: pending_dirty is true, no fresh event, 50ms deadline NOT due -> 0 calls.
@@ -1341,16 +1337,14 @@ mod tests {
             &mut tracker,
             &mut sim,
             &mut surface,
-            &mut last_monitors,
+            &mut display,
             &mut pacer,
             false,
             t2,
-            &mut pending_dirty,
-            &mut errors,
         )
         .expect("intermediate frame should wait for 50ms deadline");
         assert_eq!(tracker.calls, 1);
-        assert!(pending_dirty);
+        assert!(display.pending_display_dirty);
 
         // Tick 3 at +55ms after t1: single 50ms deadline fires -> retries ONCE and recovers.
         let t3 = t1 + Duration::from_millis(55);
@@ -1358,17 +1352,15 @@ mod tests {
             &mut tracker,
             &mut sim,
             &mut surface,
-            &mut last_monitors,
+            &mut display,
             &mut pacer,
             false,
             t3,
-            &mut pending_dirty,
-            &mut errors,
         )
         .expect("deadline retry should recover");
         assert_eq!(tracker.calls, 2);
-        assert!(!pending_dirty);
-        assert_eq!(last_monitors, vec![m2]);
+        assert!(!display.pending_display_dirty);
+        assert_eq!(display.last_monitors, vec![m2]);
         assert_eq!(surface.invalidations, 1);
         assert_eq!(surface.synced, vec![vec![m2]]);
         assert_eq!(surface.presented_drifts.len(), 1);
@@ -1392,6 +1384,7 @@ mod tests {
         synced_settings: Vec<(AppConfig, bool)>,
         show_settings_calls: usize,
         startup_calls: Vec<bool>,
+        startup_error: Option<&'static str>,
         power_state: PowerState,
     }
 
@@ -1403,6 +1396,7 @@ mod tests {
                 synced_settings: Vec::new(),
                 show_settings_calls: 0,
                 startup_calls: Vec::new(),
+                startup_error: None,
                 power_state: PowerState::default(),
             }
         }
@@ -1425,8 +1419,12 @@ mod tests {
             self.show_settings_calls += 1;
         }
 
-        fn set_startup_enabled(&mut self, enabled: bool) {
+        fn set_startup_enabled(&mut self, enabled: bool) -> Result<(), String> {
             self.startup_calls.push(enabled);
+            match self.startup_error {
+                Some(err) => Err(err.to_string()),
+                None => Ok(()),
+            }
         }
 
         fn sample_power(&mut self) -> PowerState {
@@ -1519,7 +1517,10 @@ mod tests {
         // 2) ClearSnow clears settled drift and marks pacer dirty without marking config dirty.
         ctx.pacer.mark_presented(t0 + Duration::from_millis(20));
         let mut dummy_saves = 0usize;
-        assert!(ctx.config_saver.flush_now(|| dummy_saves += 1));
+        assert!(ctx.config_saver.flush_now(|| {
+            dummy_saves += 1;
+            Ok::<(), &str>(())
+        }));
         assert_eq!(dummy_saves, 1);
         assert!(!ctx.config_saver.is_dirty());
 
@@ -1609,34 +1610,227 @@ mod tests {
         let mut saves = 0usize;
 
         assert!(!saver.is_dirty());
-        assert!(!saver.flush_if_due(t0, || saves += 1));
-        assert!(!saver.flush_now(|| saves += 1));
+        assert!(!saver.flush_if_due(t0, || {
+            saves += 1;
+            Ok::<(), &str>(())
+        }));
+        assert!(!saver.flush_now(|| {
+            saves += 1;
+            Ok::<(), &str>(())
+        }));
         assert_eq!(saves, 0);
 
         saver.mark_dirty(t0);
         assert!(saver.is_dirty());
-        assert!(!saver.flush_if_due(t0 + Duration::from_millis(499), || saves += 1));
+        assert!(!saver.flush_if_due(t0 + Duration::from_millis(499), || {
+            saves += 1;
+            Ok::<(), &str>(())
+        }));
         assert_eq!(saves, 0);
 
         // Continuous drag resets the 500ms window from the latest mark.
         let t_drag = t0 + Duration::from_millis(300);
         saver.mark_dirty(t_drag);
-        assert!(!saver.flush_if_due(t0 + Duration::from_millis(500), || saves += 1));
+        assert!(!saver.flush_if_due(t0 + Duration::from_millis(500), || {
+            saves += 1;
+            Ok::<(), &str>(())
+        }));
         assert_eq!(saves, 0);
         assert!(saver.is_dirty());
 
         // 500ms after the last drag flushes once.
-        assert!(saver.flush_if_due(t_drag + CONFIG_SAVE_DEBOUNCE, || saves += 1));
+        assert!(saver.flush_if_due(t_drag + CONFIG_SAVE_DEBOUNCE, || {
+            saves += 1;
+            Ok::<(), &str>(())
+        }));
         assert_eq!(saves, 1);
         assert!(!saver.is_dirty());
-        assert!(!saver.flush_if_due(t_drag + Duration::from_secs(2), || saves += 1));
+        assert!(!saver.flush_if_due(t_drag + Duration::from_secs(2), || {
+            saves += 1;
+            Ok::<(), &str>(())
+        }));
         assert_eq!(saves, 1);
 
         // Immediate flush on exit persists pending changes without waiting 500ms.
         saver.mark_dirty(t_drag + Duration::from_secs(3));
-        assert!(saver.flush_now(|| saves += 1));
+        assert!(saver.flush_now(|| {
+            saves += 1;
+            Ok::<(), &str>(())
+        }));
         assert_eq!(saves, 2);
         assert!(!saver.is_dirty());
+    }
+
+    #[test]
+    fn config_saver_retains_dirty_and_backs_off_on_save_failure_until_retry_succeeds() {
+        let t0 = Instant::now();
+        let mut saver = ConfigSaver::new();
+        let mut attempts = 0usize;
+
+        saver.mark_dirty(t0);
+        let t_due = t0 + CONFIG_SAVE_DEBOUNCE;
+
+        // First attempt fails -> dirty state stays set and sets 5s retry backoff.
+        assert!(!saver.flush_if_due(t_due, || {
+            attempts += 1;
+            Err::<(), _>("disk full")
+        }));
+        assert_eq!(attempts, 1);
+        assert!(saver.is_dirty());
+
+        // Before CONFIG_RETRY_INTERVAL elapses, save is skipped and deadline respects backoff.
+        let t_mid = t_due + Duration::from_secs(2);
+        assert!(!saver.flush_if_due(t_mid, || {
+            attempts += 1;
+            Ok::<(), &str>(())
+        }));
+        assert_eq!(attempts, 1);
+        assert!(saver.is_dirty());
+        assert_eq!(
+            saver.next_flush_deadline(t_mid + Duration::from_secs(30)),
+            t_due + CONFIG_RETRY_INTERVAL
+        );
+
+        // Once CONFIG_RETRY_INTERVAL elapses, retry runs and clears dirty state on Ok(()).
+        let t_retry = t_due + CONFIG_RETRY_INTERVAL;
+        assert!(saver.flush_if_due(t_retry, || {
+            attempts += 1;
+            Ok::<(), &str>(())
+        }));
+        assert_eq!(attempts, 2);
+        assert!(!saver.is_dirty());
+
+        // flush_now failure retains dirty state; subsequent success clears it.
+        saver.mark_dirty(t_retry + Duration::from_secs(1));
+        assert!(!saver.flush_now(|| Err::<(), _>("permission denied")));
+        assert!(saver.is_dirty());
+        assert!(saver.flush_now(|| Ok::<(), &str>(())));
+        assert!(!saver.is_dirty());
+    }
+
+    #[test]
+    fn startup_command_failure_preserves_config_reverts_ui_and_skips_dirty_mark() {
+        let t0 = Instant::now();
+        let mut sim = Simulation::new(11);
+        assert!(!sim.config().startup_enabled);
+        let mut surface = MockSurface::new();
+        let mut pacer = FramePacer::new(t0);
+        let mut saver = ConfigSaver::new();
+        let mut host = MockCommandHost::new();
+        host.startup_error = Some("registry access denied");
+        let mut state = LoopState {
+            mode: RunMode::Running,
+            user_paused: false,
+            power_paused: false,
+            last_power_poll: t0,
+        };
+        let mut ctx = DispatchContext {
+            sim: &mut sim,
+            surface: &mut surface,
+            pacer: &mut pacer,
+            config_saver: &mut saver,
+            host: &mut host,
+            state: &mut state,
+        };
+
+        let flow = dispatch_user_command(Command::SetStartupEnabled(true), t0, &mut ctx);
+        assert!(matches!(flow, ControlFlow::Continue(())));
+        assert_eq!(ctx.host.startup_calls, vec![true]);
+        assert!(!ctx.sim.config().startup_enabled);
+        assert!(!ctx.config_saver.is_dirty());
+        assert_eq!(
+            ctx.host
+                .synced_settings
+                .last()
+                .map(|(c, _)| c.startup_enabled),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn power_policy_auto_throttle_scales_sim_density_without_mutating_intensity() {
+        use wf_core::BatteryMode;
+
+        let t0 = Instant::now();
+        let mut sim = Simulation::new(88);
+        sim.apply_config(AppConfig::default());
+        sim.apply_scene(Scene {
+            monitors: vec![Rect::new(0, 0, 1920, 1080)],
+            surfaces: vec![],
+            cursor: None,
+        });
+        let base_intensity = sim.config().intensity;
+        let ac_flakes = sim.ambient_flake_count();
+        assert!(ac_flakes > 0);
+
+        let mut surface = MockSurface::new();
+        surface.visible = true;
+        let mut pacer = FramePacer::new(t0);
+        let mut saver = ConfigSaver::new();
+        let mut host = MockCommandHost::new();
+        let mut state = LoopState {
+            mode: RunMode::Running,
+            user_paused: false,
+            power_paused: false,
+            last_power_poll: t0,
+        };
+        let mut ctx = DispatchContext {
+            sim: &mut sim,
+            surface: &mut surface,
+            pacer: &mut pacer,
+            config_saver: &mut saver,
+            host: &mut host,
+            state: &mut state,
+        };
+
+        let _ = dispatch_user_command(
+            Command::SetBatteryMode(BatteryMode::AutoThrottle),
+            t0,
+            &mut ctx,
+        );
+
+        // On battery -> 0.75 density scale.
+        apply_power_policy(
+            PowerState {
+                on_battery: true,
+                battery_saver: false,
+                battery_percent: Some(65),
+            },
+            t0 + Duration::from_secs(5),
+            &mut ctx,
+        );
+        let battery_flakes = ctx.sim.ambient_flake_count();
+        assert!(battery_flakes < ac_flakes);
+        assert_eq!(battery_flakes, ((ac_flakes as f64) * 0.75).round() as usize);
+        assert!((ctx.sim.config().intensity - base_intensity).abs() <= f32::EPSILON);
+
+        // Battery Saver -> 0.50 density scale.
+        apply_power_policy(
+            PowerState {
+                on_battery: true,
+                battery_saver: true,
+                battery_percent: Some(20),
+            },
+            t0 + Duration::from_secs(10),
+            &mut ctx,
+        );
+        let saver_flakes = ctx.sim.ambient_flake_count();
+        assert!(saver_flakes < battery_flakes);
+        assert_eq!(saver_flakes, ((ac_flakes as f64) * 0.50).round() as usize);
+        assert!((ctx.sim.config().intensity - base_intensity).abs() <= f32::EPSILON);
+
+        // AC restored -> 1.0 density scale restores baseline count.
+        apply_power_policy(
+            PowerState {
+                on_battery: false,
+                battery_saver: false,
+                battery_percent: Some(90),
+            },
+            t0 + Duration::from_secs(15),
+            &mut ctx,
+        );
+        assert_eq!(ctx.sim.ambient_flake_count(), ac_flakes);
+        assert!((ctx.sim.config().intensity - base_intensity).abs() <= f32::EPSILON);
     }
 
     #[test]
