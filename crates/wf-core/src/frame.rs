@@ -1,5 +1,6 @@
 //! Borrowed per-frame simulation output primitives for rendering.
 
+use crate::config::WinterTheme;
 use crate::{Rect, WindowId};
 
 /// Tracks the previous rendered screen and dirty bounding box for a persistent target buffer.
@@ -178,6 +179,9 @@ pub struct Frame<'a> {
     pub shards: &'a [FallingShard],
     pub snowplows: &'a [SnowplowState],
     pub snowmen: &'a [SnowmanState],
+    pub theme: WinterTheme,
+    pub frost_vignette: f32,
+    pub ui_scale: f32,
 }
 
 impl<'a> Frame<'a> {
@@ -192,6 +196,9 @@ impl<'a> Frame<'a> {
             shards: &[],
             snowplows: &[],
             snowmen: &[],
+            theme: WinterTheme::ClassicFrost,
+            frost_vignette: 0.0,
+            ui_scale: 1.0,
         }
     }
 

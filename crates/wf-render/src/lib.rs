@@ -1103,6 +1103,7 @@ mod tests {
                 shards: &shards,
                 snowplows: &snowplows,
                 snowmen: &snowmen,
+                ..Frame::empty()
             },
             BgraTarget {
                 screen,
@@ -1211,6 +1212,7 @@ mod tests {
             shards: &shards_a,
             snowplows: &plows_a,
             snowmen: &snowmen_a,
+            ..Frame::empty()
         };
 
         // Frame 1: populated initial draw -> full screen dirty rect.
@@ -1299,6 +1301,7 @@ mod tests {
             shards: &shards_b,
             snowplows: &plows_b,
             snowmen: &snowmen_b,
+            ..Frame::empty()
         };
 
         let r2 = raster.draw_dirty(

@@ -847,6 +847,9 @@ impl Simulation {
             shards: &self.frame_shards,
             snowplows: &self.frame_snowplows,
             snowmen: &self.frame_snowmen,
+            theme: self.app_config.theme,
+            frost_vignette: self.app_config.frost_vignette,
+            ui_scale: 1.0,
         }
     }
 

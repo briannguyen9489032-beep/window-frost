@@ -106,13 +106,83 @@ impl BatteryMode {
     }
 }
 
+/// Visual color & atmosphere theme for snowflakes, drifts, icicles, and corner frost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum WinterTheme {
+    #[default]
+    ClassicFrost,
+    ArcticAurora,
+    MoonlitSilver,
+    CozyHearth,
+    HolidaySparkle,
+}
+
+impl WinterTheme {
+    /// All themes in menu/UI display order.
+    pub const ALL: [WinterTheme; 5] = [
+        WinterTheme::ClassicFrost,
+        WinterTheme::ArcticAurora,
+        WinterTheme::MoonlitSilver,
+        WinterTheme::CozyHearth,
+        WinterTheme::HolidaySparkle,
+    ];
+
+    /// Stable machine identifier used in JSON persistence and CLI arguments.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::ClassicFrost => "classic_frost",
+            Self::ArcticAurora => "arctic_aurora",
+            Self::MoonlitSilver => "moonlit_silver",
+            Self::CozyHearth => "cozy_hearth",
+            Self::HolidaySparkle => "holiday_sparkle",
+        }
+    }
+
+    /// Human-readable English label for UI controls.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ClassicFrost => "Classic Frost",
+            Self::ArcticAurora => "Arctic Aurora",
+            Self::MoonlitSilver => "Moonlit Silver",
+            Self::CozyHearth => "Cozy Hearth",
+            Self::HolidaySparkle => "Holiday Sparkle",
+        }
+    }
+
+    /// Parses a theme identifier, returning `None` for unknown values.
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "classic_frost" => Some(Self::ClassicFrost),
+            "arctic_aurora" => Some(Self::ArcticAurora),
+            "moonlit_silver" => Some(Self::MoonlitSilver),
+            "cozy_hearth" => Some(Self::CozyHearth),
+            "holiday_sparkle" => Some(Self::HolidaySparkle),
+            _ => None,
+        }
+    }
+}
+
+/// Default normalized flake size multiplier.
+pub const DEFAULT_FLAKE_SIZE: f32 = 1.20;
+/// Default normalized drift thickness multiplier.
+pub const DEFAULT_SNOW_DEPTH: f32 = 1.35;
+/// Default normalized ambient melt speed.
+pub const DEFAULT_MELT_SPEED: f32 = 0.35;
+/// Default frosted screen-corner vignette intensity.
+pub const DEFAULT_FROST_VIGNETTE: f32 = 0.30;
+
 /// User-facing Window Frost configuration persisted across sessions.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AppConfig {
     pub schema_version: u32,
     pub preset: WeatherPreset,
+    pub theme: WinterTheme,
     pub intensity: f32,
     pub wind: f32,
+    pub flake_size: f32,
+    pub snow_depth: f32,
+    pub melt_speed: f32,
+    pub frost_vignette: f32,
     pub accumulation_enabled: bool,
     pub icicles_enabled: bool,
     pub cursor_brush_enabled: bool,
@@ -128,8 +198,13 @@ impl Default for AppConfig {
         Self {
             schema_version: CONFIG_SCHEMA_VERSION,
             preset,
+            theme: WinterTheme::default(),
             intensity: preset.default_intensity(),
             wind: preset.default_wind(),
+            flake_size: DEFAULT_FLAKE_SIZE,
+            snow_depth: DEFAULT_SNOW_DEPTH,
+            melt_speed: DEFAULT_MELT_SPEED,
+            frost_vignette: DEFAULT_FROST_VIGNETTE,
             accumulation_enabled: true,
             icicles_enabled: true,
             cursor_brush_enabled: true,
@@ -142,7 +217,7 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    /// Clamps numeric fields to valid ranges and replaces non-finite floats with preset defaults.
+    /// Clamps numeric fields to valid ranges and replaces non-finite floats with defaults.
     pub fn sanitized(mut self) -> Self {
         self.schema_version = CONFIG_SCHEMA_VERSION;
         self.intensity = if self.intensity.is_finite() {
@@ -155,6 +230,26 @@ impl AppConfig {
         } else {
             self.preset.default_wind()
         };
+        self.flake_size = if self.flake_size.is_finite() {
+            self.flake_size.clamp(0.5, 2.0)
+        } else {
+            DEFAULT_FLAKE_SIZE
+        };
+        self.snow_depth = if self.snow_depth.is_finite() {
+            self.snow_depth.clamp(0.3, 2.0)
+        } else {
+            DEFAULT_SNOW_DEPTH
+        };
+        self.melt_speed = if self.melt_speed.is_finite() {
+            self.melt_speed.clamp(0.0, 2.0)
+        } else {
+            DEFAULT_MELT_SPEED
+        };
+        self.frost_vignette = if self.frost_vignette.is_finite() {
+            self.frost_vignette.clamp(0.0, 1.0)
+        } else {
+            DEFAULT_FROST_VIGNETTE
+        };
         self
     }
 
@@ -166,8 +261,13 @@ impl AppConfig {
                 "{{\n",
                 "  \"schema_version\": {},\n",
                 "  \"preset\": \"{}\",\n",
+                "  \"theme\": \"{}\",\n",
                 "  \"intensity\": {:.4},\n",
                 "  \"wind\": {:.4},\n",
+                "  \"flake_size\": {:.4},\n",
+                "  \"snow_depth\": {:.4},\n",
+                "  \"melt_speed\": {:.4},\n",
+                "  \"frost_vignette\": {:.4},\n",
                 "  \"accumulation_enabled\": {},\n",
                 "  \"icicles_enabled\": {},\n",
                 "  \"cursor_brush_enabled\": {},\n",
@@ -179,8 +279,13 @@ impl AppConfig {
             ),
             cfg.schema_version,
             cfg.preset.id(),
+            cfg.theme.id(),
             cfg.intensity,
             cfg.wind,
+            cfg.flake_size,
+            cfg.snow_depth,
+            cfg.melt_speed,
+            cfg.frost_vignette,
             cfg.accumulation_enabled,
             cfg.icicles_enabled,
             cfg.cursor_brush_enabled,
@@ -217,6 +322,11 @@ impl AppConfig {
                         cfg.preset = p;
                     }
                 }
+                ("theme", JsonVal::Str(s)) => {
+                    if let Some(t) = WinterTheme::from_id(s.as_ref()) {
+                        cfg.theme = t;
+                    }
+                }
                 ("intensity", JsonVal::Num(n)) => {
                     if n.is_finite() {
                         cfg.intensity = n;
@@ -225,6 +335,26 @@ impl AppConfig {
                 ("wind", JsonVal::Num(n)) => {
                     if n.is_finite() {
                         cfg.wind = n;
+                    }
+                }
+                ("flake_size", JsonVal::Num(n)) => {
+                    if n.is_finite() {
+                        cfg.flake_size = n;
+                    }
+                }
+                ("snow_depth", JsonVal::Num(n)) => {
+                    if n.is_finite() {
+                        cfg.snow_depth = n;
+                    }
+                }
+                ("melt_speed", JsonVal::Num(n)) => {
+                    if n.is_finite() {
+                        cfg.melt_speed = n;
+                    }
+                }
+                ("frost_vignette", JsonVal::Num(n)) => {
+                    if n.is_finite() {
+                        cfg.frost_vignette = n;
                     }
                 }
                 ("accumulation_enabled", JsonVal::Bool(b)) => cfg.accumulation_enabled = b,
@@ -462,11 +592,21 @@ mod tests {
 
     #[test]
     fn json_round_trip_and_invalid_fallbacks() {
+        use super::{
+            DEFAULT_FLAKE_SIZE, DEFAULT_FROST_VIGNETTE, DEFAULT_MELT_SPEED, DEFAULT_SNOW_DEPTH,
+            WinterTheme,
+        };
+
         let cfg = AppConfig {
             schema_version: CONFIG_SCHEMA_VERSION,
             preset: WeatherPreset::Blizzard,
+            theme: WinterTheme::ArcticAurora,
             intensity: 0.92,
             wind: -0.35,
+            flake_size: 1.65,
+            snow_depth: 1.80,
+            melt_speed: 0.75,
+            frost_vignette: 0.55,
             accumulation_enabled: false,
             icicles_enabled: true,
             cursor_brush_enabled: false,
@@ -478,8 +618,13 @@ mod tests {
         let encoded = cfg.to_json();
         let decoded = AppConfig::from_json(&encoded);
         assert_eq!(decoded.preset, cfg.preset);
+        assert_eq!(decoded.theme, cfg.theme);
         assert!((decoded.intensity - cfg.intensity).abs() < 0.001);
         assert!((decoded.wind - cfg.wind).abs() < 0.001);
+        assert!((decoded.flake_size - cfg.flake_size).abs() < 0.001);
+        assert!((decoded.snow_depth - cfg.snow_depth).abs() < 0.001);
+        assert!((decoded.melt_speed - cfg.melt_speed).abs() < 0.001);
+        assert!((decoded.frost_vignette - cfg.frost_vignette).abs() < 0.001);
         assert_eq!(decoded.accumulation_enabled, cfg.accumulation_enabled);
         assert_eq!(decoded.icicles_enabled, cfg.icicles_enabled);
         assert_eq!(decoded.cursor_brush_enabled, cfg.cursor_brush_enabled);
@@ -487,6 +632,16 @@ mod tests {
         assert_eq!(decoded.toys_enabled, cfg.toys_enabled);
         assert_eq!(decoded.startup_enabled, cfg.startup_enabled);
         assert_eq!(decoded.battery_mode, cfg.battery_mode);
+
+        // Existing v0.2.0 config files without visual tuning fields load cleanly with defaults.
+        let v02_json = r#"{"schema_version": 1, "preset": "winter_storm", "intensity": 0.78}"#;
+        let compat = AppConfig::from_json(v02_json);
+        assert_eq!(compat.preset, WeatherPreset::WinterStorm);
+        assert_eq!(compat.theme, WinterTheme::ClassicFrost);
+        assert!((compat.flake_size - DEFAULT_FLAKE_SIZE).abs() < f32::EPSILON);
+        assert!((compat.snow_depth - DEFAULT_SNOW_DEPTH).abs() < f32::EPSILON);
+        assert!((compat.melt_speed - DEFAULT_MELT_SPEED).abs() < f32::EPSILON);
+        assert!((compat.frost_vignette - DEFAULT_FROST_VIGNETTE).abs() < f32::EPSILON);
 
         assert_eq!(AppConfig::from_json("not valid json"), AppConfig::default());
         assert_eq!(

@@ -1,19 +1,27 @@
 //! Unified command enum and metadata connecting GUI, config, CLI, and simulation.
 
-use crate::config::{AppConfig, BatteryMode, WeatherPreset};
+use crate::config::{AppConfig, BatteryMode, WeatherPreset, WinterTheme};
 
 /// Canonical user and automation commands for Window Frost.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Command {
     SetPreset(WeatherPreset),
+    SetTheme(WinterTheme),
     SetIntensity(f32),
     SetWind(f32),
+    SetFlakeSize(f32),
+    SetSnowDepth(f32),
+    SetMeltSpeed(f32),
+    SetFrostVignette(f32),
     SetAccumulationEnabled(bool),
     SetIciclesEnabled(bool),
     SetCursorBrushEnabled(bool),
     SetTaskbarSnowEnabled(bool),
     SetToysEnabled(bool),
     SetBatteryMode(BatteryMode),
+    TriggerSnowplow,
+    TriggerSnowman,
+    ShakeAllSnow,
     ClearSnow,
     TogglePause,
     SetStartupEnabled(bool),
@@ -53,6 +61,11 @@ pub const COMMAND_CATALOG: &[CommandMeta] = &[
         persistent: true,
     },
     CommandMeta {
+        id: "theme.set",
+        label: "Set Winter Theme",
+        persistent: true,
+    },
+    CommandMeta {
         id: "snow.intensity",
         label: "Set Snowfall Intensity",
         persistent: true,
@@ -60,6 +73,26 @@ pub const COMMAND_CATALOG: &[CommandMeta] = &[
     CommandMeta {
         id: "snow.wind",
         label: "Set Wind Strength",
+        persistent: true,
+    },
+    CommandMeta {
+        id: "snow.flake_size",
+        label: "Set Snowflake Size",
+        persistent: true,
+    },
+    CommandMeta {
+        id: "snow.depth",
+        label: "Set Snow Depth",
+        persistent: true,
+    },
+    CommandMeta {
+        id: "snow.melt_speed",
+        label: "Set Snow Melt Speed",
+        persistent: true,
+    },
+    CommandMeta {
+        id: "frost.vignette",
+        label: "Set Corner Frost Intensity",
         persistent: true,
     },
     CommandMeta {
@@ -93,6 +126,21 @@ pub const COMMAND_CATALOG: &[CommandMeta] = &[
         persistent: true,
     },
     CommandMeta {
+        id: "toy.snowplow",
+        label: "Send Snowplow Now",
+        persistent: false,
+    },
+    CommandMeta {
+        id: "toy.snowman",
+        label: "Build Snowman Now",
+        persistent: false,
+    },
+    CommandMeta {
+        id: "snow.shake_all",
+        label: "Shake All Snow Loose",
+        persistent: false,
+    },
+    CommandMeta {
         id: "snow.clear",
         label: "Clear All Snow",
         persistent: false,
@@ -124,19 +172,27 @@ impl Command {
     pub const fn meta(self) -> &'static CommandMeta {
         let idx = match self {
             Self::SetPreset(_) => 0,
-            Self::SetIntensity(_) => 1,
-            Self::SetWind(_) => 2,
-            Self::SetAccumulationEnabled(_) => 3,
-            Self::SetIciclesEnabled(_) => 4,
-            Self::SetCursorBrushEnabled(_) => 5,
-            Self::SetTaskbarSnowEnabled(_) => 6,
-            Self::SetToysEnabled(_) => 7,
-            Self::SetBatteryMode(_) => 8,
-            Self::ClearSnow => 9,
-            Self::TogglePause => 10,
-            Self::SetStartupEnabled(_) => 11,
-            Self::OpenSettings => 12,
-            Self::Quit => 13,
+            Self::SetTheme(_) => 1,
+            Self::SetIntensity(_) => 2,
+            Self::SetWind(_) => 3,
+            Self::SetFlakeSize(_) => 4,
+            Self::SetSnowDepth(_) => 5,
+            Self::SetMeltSpeed(_) => 6,
+            Self::SetFrostVignette(_) => 7,
+            Self::SetAccumulationEnabled(_) => 8,
+            Self::SetIciclesEnabled(_) => 9,
+            Self::SetCursorBrushEnabled(_) => 10,
+            Self::SetTaskbarSnowEnabled(_) => 11,
+            Self::SetToysEnabled(_) => 12,
+            Self::SetBatteryMode(_) => 13,
+            Self::TriggerSnowplow => 14,
+            Self::TriggerSnowman => 15,
+            Self::ShakeAllSnow => 16,
+            Self::ClearSnow => 17,
+            Self::TogglePause => 18,
+            Self::SetStartupEnabled(_) => 19,
+            Self::OpenSettings => 20,
+            Self::Quit => 21,
         };
         &COMMAND_CATALOG[idx]
     }
@@ -155,6 +211,14 @@ impl AppConfig {
                 self.preset = preset;
                 self.intensity = next_intensity;
                 self.wind = next_wind;
+                CommandOutcome {
+                    config_changed: changed,
+                    host_action: changed.then_some(HostAction::PersistConfig),
+                }
+            }
+            Command::SetTheme(theme) => {
+                let changed = self.theme != theme;
+                self.theme = theme;
                 CommandOutcome {
                     config_changed: changed,
                     host_action: changed.then_some(HostAction::PersistConfig),
@@ -179,6 +243,54 @@ impl AppConfig {
                 let clamped = value.clamp(-1.0, 1.0);
                 let changed = (self.wind - clamped).abs() > f32::EPSILON;
                 self.wind = clamped;
+                CommandOutcome {
+                    config_changed: changed,
+                    host_action: changed.then_some(HostAction::PersistConfig),
+                }
+            }
+            Command::SetFlakeSize(value) => {
+                if !value.is_finite() {
+                    return CommandOutcome::default();
+                }
+                let clamped = value.clamp(0.5, 2.0);
+                let changed = (self.flake_size - clamped).abs() > f32::EPSILON;
+                self.flake_size = clamped;
+                CommandOutcome {
+                    config_changed: changed,
+                    host_action: changed.then_some(HostAction::PersistConfig),
+                }
+            }
+            Command::SetSnowDepth(value) => {
+                if !value.is_finite() {
+                    return CommandOutcome::default();
+                }
+                let clamped = value.clamp(0.3, 2.0);
+                let changed = (self.snow_depth - clamped).abs() > f32::EPSILON;
+                self.snow_depth = clamped;
+                CommandOutcome {
+                    config_changed: changed,
+                    host_action: changed.then_some(HostAction::PersistConfig),
+                }
+            }
+            Command::SetMeltSpeed(value) => {
+                if !value.is_finite() {
+                    return CommandOutcome::default();
+                }
+                let clamped = value.clamp(0.0, 2.0);
+                let changed = (self.melt_speed - clamped).abs() > f32::EPSILON;
+                self.melt_speed = clamped;
+                CommandOutcome {
+                    config_changed: changed,
+                    host_action: changed.then_some(HostAction::PersistConfig),
+                }
+            }
+            Command::SetFrostVignette(value) => {
+                if !value.is_finite() {
+                    return CommandOutcome::default();
+                }
+                let clamped = value.clamp(0.0, 1.0);
+                let changed = (self.frost_vignette - clamped).abs() > f32::EPSILON;
+                self.frost_vignette = clamped;
                 CommandOutcome {
                     config_changed: changed,
                     host_action: changed.then_some(HostAction::PersistConfig),
@@ -240,7 +352,11 @@ impl AppConfig {
                     host_action: Some(HostAction::SetStartup(enabled)),
                 }
             }
-            Command::ClearSnow | Command::TogglePause => CommandOutcome::default(),
+            Command::TriggerSnowplow
+            | Command::TriggerSnowman
+            | Command::ShakeAllSnow
+            | Command::ClearSnow
+            | Command::TogglePause => CommandOutcome::default(),
             Command::OpenSettings => CommandOutcome {
                 config_changed: false,
                 host_action: Some(HostAction::OpenSettings),
@@ -256,20 +372,28 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::{COMMAND_CATALOG, Command, HostAction};
-    use crate::config::{AppConfig, BatteryMode, WeatherPreset};
+    use crate::config::{AppConfig, BatteryMode, WeatherPreset, WinterTheme};
 
     #[test]
     fn command_catalog_covers_all_variants() {
         let samples = [
             Command::SetPreset(WeatherPreset::Blizzard),
+            Command::SetTheme(WinterTheme::ArcticAurora),
             Command::SetIntensity(0.7),
             Command::SetWind(-0.2),
+            Command::SetFlakeSize(1.5),
+            Command::SetSnowDepth(1.6),
+            Command::SetMeltSpeed(0.5),
+            Command::SetFrostVignette(0.4),
             Command::SetAccumulationEnabled(false),
             Command::SetIciclesEnabled(false),
             Command::SetCursorBrushEnabled(false),
             Command::SetTaskbarSnowEnabled(false),
             Command::SetToysEnabled(false),
             Command::SetBatteryMode(BatteryMode::Full),
+            Command::TriggerSnowplow,
+            Command::TriggerSnowman,
+            Command::ShakeAllSnow,
             Command::ClearSnow,
             Command::TogglePause,
             Command::SetStartupEnabled(true),

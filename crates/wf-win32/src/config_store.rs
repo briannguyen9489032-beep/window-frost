@@ -207,6 +207,7 @@ mod tests {
             toys_enabled: true,
             startup_enabled: true,
             battery_mode: BatteryMode::PauseOnBattery,
+            ..AppConfig::default()
         };
         store.save(&initial).expect("initial save should succeed");
 
