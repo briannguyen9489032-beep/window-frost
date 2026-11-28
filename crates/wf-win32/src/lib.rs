@@ -1,5 +1,7 @@
 //! Windows 11 desktop integration for Window Frost.
 
+#![allow(unsafe_code)]
+
 pub mod dpi;
 pub mod error;
 pub mod instance;
