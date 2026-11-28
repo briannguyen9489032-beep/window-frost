@@ -6,7 +6,7 @@ use wf_core::{BgraTarget, CascadeClump};
 
 const COLOR_CENTER: [f64; 3] = [255.0, 255.0, 255.0];
 const COLOR_UPPER_ICE: [f64; 3] = [234.0, 244.0, 255.0];
-const COLOR_UNDERSIDE_ICE: [f64; 3] = [196.0, 223.0, 248.0];
+const COLOR_UNDERSIDE_ICE: [f64; 3] = [176.0, 208.0, 240.0];
 
 #[inline]
 fn lerp_rgb(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
@@ -107,7 +107,7 @@ pub fn draw_cascade_clump(clump: &CascadeClump, target: &mut BgraTarget<'_>) {
 
             let sprite_a = sample_sprite_bilinear(sprite, u as f32, v as f32);
             let sprite_f = f64::from(sprite_a) / 255.0;
-            let radial_puff = (1.0 - d2).powf(1.55);
+            let radial_puff = (1.0 - d2).powf(1.35);
             let edge_feather = 1.0 - d2 * d2;
             let mask_f =
                 ((sprite_f * 0.65 + radial_puff * 0.55).min(1.0) * edge_feather).clamp(0.0, 1.0);

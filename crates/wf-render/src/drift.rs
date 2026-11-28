@@ -5,8 +5,8 @@ use wf_core::{BgraTarget, DriftSegment};
 
 const COLOR_CREST: [f64; 3] = [255.0, 255.0, 255.0]; // #FFFFFF
 const COLOR_UPPER: [f64; 3] = [244.0, 250.0, 255.0]; // #F4FAFF
-const COLOR_LOWER: [f64; 3] = [207.0, 228.0, 250.0]; // #CFE4FA
-const COLOR_BASE: [f64; 3] = [181.0, 210.0, 238.0]; // #B5D2EE
+const COLOR_LOWER: [f64; 3] = [194.0, 219.0, 245.0]; // #C2DBF5
+const COLOR_BASE: [f64; 3] = [150.0, 184.0, 220.0]; // #96B8DC
 
 #[inline]
 fn lerp_rgb(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
@@ -57,7 +57,7 @@ fn validate_target(target: &BgraTarget<'_>) -> Option<(i64, i64)> {
 
 /// Renders a sculpted 3D snow drift strictly within `[y - heights[i], y)` clipped to `target.screen`.
 ///
-/// Smooths each column with `[0.2, 0.6, 0.2]` clamped `<= heights[i]`, anti-aliases the top crest,
+/// Smooths each column with `[0.06, 0.14, 0.60, 0.14, 0.06]` clamped `<= heights[i]`, anti-aliases the top crest,
 /// applies a 4-stop winter shading gradient down to the bottom 2 contact rows, and adds subtle
 /// deterministic crystal glints on thicker crests (`heights[i] >= 6`).
 pub fn draw_sculpted_drift(drift: &DriftSegment, heights: &[u8], target: &mut BgraTarget<'_>) {
@@ -93,10 +93,13 @@ pub fn draw_sculpted_drift(drift: &DriftSegment, heights: &[u8], target: &mut Bg
             continue;
         }
 
-        let left_h = f64::from(heights[col_idx.saturating_sub(1)]);
+        let h_m2 = f64::from(heights[col_idx.saturating_sub(2)]);
+        let h_m1 = f64::from(heights[col_idx.saturating_sub(1)]);
         let center_h = f64::from(raw_h);
-        let right_h = f64::from(heights[(col_idx + 1).min(last_col)]);
-        let smooth_h = (0.2 * left_h + 0.6 * center_h + 0.2 * right_h).clamp(0.0, center_h);
+        let h_p1 = f64::from(heights[(col_idx + 1).min(last_col)]);
+        let h_p2 = f64::from(heights[(col_idx + 2).min(last_col)]);
+        let smooth_h = (0.06 * h_m2 + 0.14 * h_m1 + 0.60 * center_h + 0.14 * h_p1 + 0.06 * h_p2)
+            .clamp(0.0, center_h);
         if smooth_h <= 0.0 {
             continue;
         }

@@ -118,9 +118,9 @@ pub fn draw_icicle(icicle: &Icicle, target: &mut BgraTarget<'_>) {
             let right_refract = (-((u - 0.78) / 0.16).powi(2)).exp() * 0.40;
             let shadow_t = ((u + 0.15) / 1.15).clamp(0.0, 1.0);
 
-            let base_r = 212.0 - 66.0 * shadow_t;
-            let base_g = 244.0 - 34.0 * shadow_t;
-            let base_b = 255.0 - 5.0 * shadow_t;
+            let base_r = 196.0 - 78.0 * shadow_t;
+            let base_g = 236.0 - 44.0 * shadow_t;
+            let base_b = 255.0 - 12.0 * shadow_t;
 
             let spec =
                 (left_ridge * 0.90 + left_rim + right_refract + tip_glint * 1.15).clamp(0.0, 1.0);
@@ -130,7 +130,7 @@ pub fn draw_icicle(icicle: &Icicle, target: &mut BgraTarget<'_>) {
 
             // Slightly denser frosty root, clearer mid-crystal, bright specular ridge & droplet.
             let body_opacity =
-                (0.76 - 0.12 * t + 0.18 * left_ridge + 0.08 * (1.0 - t).powi(2)).clamp(0.0, 0.96);
+                (0.82 - 0.12 * t + 0.18 * left_ridge + 0.08 * (1.0 - t).powi(2)).clamp(0.0, 0.96);
             let combined_cov =
                 (body_cov * body_opacity).max(tip_glint * (0.45 + 0.55 * glint_pulse));
             let src_a = (combined_cov * alpha_scale * 255.0)

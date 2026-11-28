@@ -506,7 +506,7 @@ impl CascadeEngine {
                 clump.x = new_x;
                 clump.y = new_y;
                 clump.angle_rad += clump.spin_rate * sub_dt;
-                clump.stretch = 1.0 + (clump.vy.abs() / 420.0).clamp(0.0, 0.75);
+                clump.stretch = 1.0 + (clump.vy.abs() / 900.0).clamp(0.0, 0.22);
 
                 if new_y > prev_y
                     && let Some((owner, hit_x)) =
