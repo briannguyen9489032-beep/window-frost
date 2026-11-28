@@ -252,6 +252,17 @@ impl FramePacer {
         now.saturating_duration_since(self.last_snapshot) >= self.snapshot_interval
     }
 
+    fn snapshot_dt_secs(&self, now: Instant) -> f32 {
+        let elapsed = now
+            .saturating_duration_since(self.last_snapshot)
+            .as_secs_f32();
+        if elapsed.is_finite() && elapsed > 0.0 {
+            elapsed.clamp(0.005, 0.25)
+        } else {
+            self.snapshot_interval.as_secs_f32().clamp(0.005, 0.25)
+        }
+    }
+
     fn mark_snapshot(&mut self, now: Instant, updated: bool) {
         self.last_snapshot = now;
         if updated {
@@ -393,12 +404,13 @@ fn run_scheduled_snapshot<S: SceneSource, O: OverlaySurface>(
     } else {
         match tracker.snapshot() {
             Ok(scene) => {
+                let snapshot_dt = pacer.snapshot_dt_secs(now);
                 let layout_changed = scene.monitors != display.last_monitors;
                 display.last_monitors = scene.monitors.clone();
                 if layout_changed {
                     sim.set_display_scale(effective_display_scale());
                 }
-                sim.apply_scene(scene);
+                sim.apply_scene_with_dt(scene, snapshot_dt);
                 if layout_changed {
                     surface.invalidate_all();
                 }
