@@ -2,21 +2,29 @@
 
 #![allow(unsafe_code)]
 
+pub mod config_store;
+pub mod cursor;
 pub mod dpi;
 pub mod error;
 pub mod instance;
 pub mod monitors;
 pub mod overlay;
+pub mod power;
+pub mod startup;
 pub mod tracker;
 pub mod tray;
 
 use std::time::Instant;
 
+pub use config_store::ConfigStore;
+pub use cursor::Win32CursorSource;
 pub use dpi::init_dpi_awareness;
 pub use error::Win32Error;
 pub use instance::SingleInstanceGuard;
 pub use monitors::enumerate_monitors;
 pub use overlay::OverlayPresenter;
+pub use power::{PowerState, PowerThrottle, effective_throttle, sample_power_state};
+pub use startup::{StartupEntry, format_startup_command};
 pub use tracker::DesktopTracker;
 pub use tray::{TrayCommand, TrayHost};
 
