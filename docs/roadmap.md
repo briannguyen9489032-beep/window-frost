@@ -152,13 +152,13 @@ Tasks are scoped for atomic commits (typically 100–350 LOC) with explicit crat
 - [x] **M7-04** (`wf-win32`): Add `PowerState` / `PowerThrottle` sampler (`GetSystemPowerStatus`: AC vs battery, Battery Saver flag). Verify: power-policy decision unit tests.
 - [x] **M7-05** (`wf-core` + `wf-app`): `BatteryMode` (`AutoThrottle`, `PauseOnBattery`, `Full`) wired across `AppConfig`, `SettingsWindow`, `apply_power_policy`, and `Simulation::set_runtime_density_scale` for dynamic FPS + flake density throttling without mutating saved intensity. Verify: power-state throttling unit tests.
 - [x] **M7-06** (`wf-app`): Reduce background wakeups (`MsgWaitForMultipleObjectsEx`) when idle/paused/fullscreen-suppressed/battery-throttled (`FramePacer::set_throttle_scale` scales sim, snapshot, and present intervals). Verify: `FramePacer` throttle & deadline tests.
-- [ ] **M7-07** (`wf-win32`): Harden mixed-DPI multi-monitor & monitor hot-plug recovery with settings window open (per-monitor `GetDpiForMonitor` scaling across overlays, toys, and snowfall + DPI-only `WM_DPICHANGED` refresh + off-monitor work-area clamp landed; live physical multi-monitor hot-plug QA pending). Verify: simulated monitor hot-plug tests.
+- [ ] **M7-07** (`wf-win32`): Harden mixed-DPI multi-monitor & monitor hot-plug recovery with settings window open (per-monitor `GetDpiForMonitor` scaling across overlays, toys, and snowfall + DPI-only `WM_DPICHANGED` refresh + `simulated_mixed_dpi_hotplug_sequence_rebuilds_and_rescales_cleanly` + secondary 4K unplug work-area clamp `settings_window_clamps_back_to_primary_after_secondary_4k_unplug` landed; live physical multi-monitor hot-plug QA pending). Verify: simulated monitor hot-plug tests.
 
 ### Wave 7C — Release Engineering & `v1.0.0` Sign-Off
 - [x] **M7-08** (`wf-cli`): Add 4K benchmark subcommand (`bench`) reporting sim/full/dirty `p50`/`p95`/`max` raster frame times. Verify: `wf-cli` benchmark unit test + CLI execution.
 - [ ] **M7-09** (`wf-cli`): Generate comprehensive visual regression gallery across M2–M6 features and perform final maintainer visual sign-off.
 - [x] **M7-10** (`scripts/verify.ps1`): Update `verify.ps1` to validate all crates (`wf-cli`), embedded `RT_MANIFEST`, zero dynamic CRT imports, and `unsafe_code = "deny"` compliance. Verify: `./scripts/test-verify.ps1` + CI checks.
-- [ ] **M7-11** (`docs`): Update `README.md`, `CHANGELOG.md`, and verification matrix for `v1.0.0` (`v0.3.0` docs updated; `v1.0.0` sign-off pending).
+- [ ] **M7-11** (`docs`): Update `README.md`, `CHANGELOG.md`, and verification matrix for `v1.0.0` (`v0.8.0` docs updated; `v1.0.0` sign-off pending).
 - [ ] **M7-12** (`Cargo.toml`): Bump workspace version cleanly when maintainer approves `v1.0.0`.
 - [ ] **M7-13** (CI): Verify GitHub Actions Windows CI (`x86_64-pc-windows-msvc` static-CRT) green on `main`.
 - [ ] **M7-14** (Release): Tag & publish `v1.0.0` portable Windows release.
