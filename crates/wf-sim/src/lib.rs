@@ -736,7 +736,7 @@ impl Simulation {
                         &self.monitor_scales,
                         self.display_scale,
                         owner.rect.left as f32,
-                        owner.rect.top as f32,
+                        owner.rect.top.saturating_sub(1) as f32,
                     );
                     self.cascade.spawn_from_closed_pile_scaled(
                         owner.rect.top,
@@ -1332,7 +1332,7 @@ impl Simulation {
                         &self.monitor_scales,
                         self.display_scale,
                         hit_x as f32,
-                        ledge_y as f32,
+                        ledge_y.saturating_sub(1) as f32,
                     );
                     deposit_clump_mass_and_relax_scaled(
                         owner,
@@ -1744,12 +1744,7 @@ impl Simulation {
                             let idx = (i64::from(approx_x) - i64::from(owner.rect.left))
                                 .clamp(0, owner.cells.len().saturating_sub(1) as i64)
                                 as usize;
-                            owner
-                                .cells
-                                .get(idx)
-                                .copied()
-                                .unwrap_or(0)
-                                .min(ledge.max_height)
+                            visible_crest_height_at(&owner.cells, idx, ledge.max_height)
                         })
                     } else {
                         0
@@ -1829,7 +1824,7 @@ impl Simulation {
                         &self.monitor_scales,
                         self.display_scale,
                         hit_x as f32,
-                        owner.rect.top as f32,
+                        owner.rect.top.saturating_sub(1) as f32,
                     );
                     deposit_live_snow_pillow_scaled(owner, hit_x, hit_scale);
                 } else {
@@ -2669,6 +2664,61 @@ const PILLOW_PUFF: [(isize, u8); 23] = [
 
 fn deposit_and_relax(owner: &mut OwnerPile, hit_x: i32) {
     deposit_profile_and_relax(owner, hit_x, &STATIC_PUFF, 10, 3, false);
+}
+
+fn visible_crest_height_at(cells: &[u8], idx: usize, max_height: u8) -> u8 {
+    let Some(&raw_cell) = cells.get(idx) else {
+        return 0;
+    };
+    let raw_h = raw_cell.min(max_height);
+    if raw_h == 0 {
+        return 0;
+    }
+
+    let mut run_start = idx;
+    let mut left_steps = 0usize;
+    while run_start > 0 && left_steps < 16 && cells[run_start - 1] > 0 {
+        run_start -= 1;
+        left_steps += 1;
+    }
+    let mut run_end = idx + 1;
+    let mut right_steps = 0usize;
+    while run_end < cells.len() && right_steps < 16 && cells[run_end] > 0 {
+        run_end += 1;
+        right_steps += 1;
+    }
+
+    let dist_left = idx - run_start;
+    let dist_right = run_end - 1 - idx;
+    // Fast-path interior columns strictly outside the 12px max shoulder radius.
+    if dist_left >= 12 && dist_right >= 12 {
+        return raw_h;
+    }
+    if run_end - run_start < 16 {
+        return raw_h;
+    }
+
+    let mut factor = 1.0_f32;
+    if left_steps < 16 && cells[run_start] >= 4 {
+        let shoulder_w = (f32::from(cells[run_start]) * 0.65).clamp(4.0, 12.0);
+        let d = dist_left as f32;
+        if d < shoulder_w {
+            let frac = ((d + 0.5) / shoulder_w).clamp(0.0, 1.0);
+            factor *= (frac * std::f32::consts::FRAC_PI_2).sin();
+        }
+    }
+    if right_steps < 16 && cells[run_end - 1] >= 4 {
+        let shoulder_w = (f32::from(cells[run_end - 1]) * 0.65).clamp(4.0, 12.0);
+        let d = dist_right as f32;
+        if d < shoulder_w {
+            let frac = ((d + 0.5) / shoulder_w).clamp(0.0, 1.0);
+            factor *= (frac * std::f32::consts::FRAC_PI_2).sin();
+        }
+    }
+
+    (f32::from(raw_h) * factor)
+        .round()
+        .clamp(0.0, f32::from(max_height)) as u8
 }
 
 #[cfg(test)]

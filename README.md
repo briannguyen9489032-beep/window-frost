@@ -46,7 +46,7 @@ target\x86_64-pc-windows-msvc\release\window-frost.exe
 
 ## Updates & Verification
 
-Window Frost is offline-by-default and contains **zero background networking or telemetry** (enforced at build verification by rejecting standard and delay PE imports of `winhttp`, `wininet`, `ws2_32`, `wsock32`, `dnsapi`, `mswsock`, `urlmon`, `webio`, `iphlpapi`, and `cryptnet`).
+Window Frost is offline-by-default and contains **zero background networking or telemetry** (verified at build time by inspecting standard and delay-load PE import tables to reject `winhttp`, `wininet`, `ws2_32`, `wsock32`, `dnsapi`, `mswsock`, `urlmon`, `webio`, `iphlpapi`, and `cryptnet`).
 
 - **Check the releases page manually:** Open **Tray -> Releases Page...** or click **Releases Page...** in Settings to open the public GitHub Releases page (`https://github.com/briannguyen9489032-beep/window-frost/releases/latest`) in your default browser.
 - **Same-path portable upgrade:**
@@ -67,16 +67,16 @@ cargo run -p wf-cli -- render --scenario drag-inertia --theme dark --winter-them
 ```
 
 Supported `--scenario` values: `two-windows`, `overlap-close`, `taskbar-basic`, `full-showcase`, `drag-inertia`.  
-Supported `--theme` values: `dark`, `light`.  
+Supported `--theme` values: `dark`, `light`, `win11-light`.  
 Supported `--winter-theme` values: `classic_frost`, `arctic_aurora`, `moonlit_silver`, `cozy_hearth`, `holiday_sparkle`.  
 Supported `--preset` values: `light_flurry`, `gentle_snow`, `winter_storm`, `blizzard`.  
 Additional tuning flags: `--scale <f32>`, `--frost <f32>`, `--flake-size <f32>`, `--snow-depth <f32>`, `--melt-speed <f32>`, `--intensity <f32>`, `--wind <f32>`.
 
-Capture a deterministic 12s (720 frames @ 60 FPS) 1280×720 motion sequence + 4×2 keyframe storyboard PNG (`--snapshot-every 2` for 30 Hz or `6` for 10 Hz scene polling) or toy choreography storyboard (`toys-demo`):
+Capture a deterministic 12s (720 frames @ 60 FPS) 1280×720 motion sequence + 4×2 keyframe storyboard PNG (`--snapshot-every 2` for 30 Hz or `6` for 10 Hz scene polling) or toy choreography storyboard (`capture-motion --toys-demo`):
 
 ```powershell
 cargo run --release -p wf-cli -- capture-motion --theme dark --winter-theme classic_frost --preset winter_storm --frost 0.35 --snapshot-every 2 --raw-out out\motion.rgba --storyboard-out out\motion-storyboard.png
-cargo run --release -p wf-cli -- toys-demo --theme dark --scale 2.0 --raw-out out\toys-demo.rgba --storyboard-out out\toys-demo.png
+cargo run --release -p wf-cli -- capture-motion --toys-demo --theme dark --scale 2.0 --raw-out out\toys-demo.rgba --storyboard-out out\toys-demo.png
 ```
 
 Inspect the registered `Command` catalog:

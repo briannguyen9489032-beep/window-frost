@@ -278,8 +278,9 @@ pub(crate) fn should_emit_preset_command(
             is_custom
         }
     } else if notif == selendcancel_code {
+        let was_pending = *selchange_pending;
         *selchange_pending = false;
-        false
+        was_pending
     } else {
         false
     }
@@ -2616,7 +2617,7 @@ mod tests {
             &mut pending
         ));
 
-        // 4) Canceling dropdown clears pending flag cleanly.
+        // 4) Canceling dropdown after an exploratory SELCHANGE emits command once to revert preview.
         assert!(should_emit_preset_command(
             SELCHANGE,
             SELCHANGE,
@@ -2626,6 +2627,17 @@ mod tests {
             &mut pending
         ));
         assert!(pending);
+        assert!(should_emit_preset_command(
+            SELENDCANCEL,
+            SELCHANGE,
+            SELENDOK,
+            SELENDCANCEL,
+            true,
+            &mut pending
+        ));
+        assert!(!pending);
+
+        // 5) Canceling dropdown without prior SELCHANGE is a no-op.
         assert!(!should_emit_preset_command(
             SELENDCANCEL,
             SELCHANGE,

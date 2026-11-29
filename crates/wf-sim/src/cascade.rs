@@ -301,6 +301,10 @@ impl WindowMotionTracker {
     }
 }
 
+/// Maximum distance (logical pixels at 1.0x) within which full-pool cascade overflow
+/// may merge into existing active clumps before culling off-locality overflow mass.
+pub const MAX_OVERFLOW_MERGE_RADIUS_PX: f32 = 420.0;
+
 #[derive(Debug, Clone)]
 struct ActiveClump {
     x: f32,
@@ -324,12 +328,16 @@ struct ActiveClump {
 #[derive(Debug, Clone, Default)]
 pub struct CascadeEngine {
     clumps: Vec<ActiveClump>,
+    culled_overflow_mass: u64,
 }
 
 impl CascadeEngine {
     /// Creates an empty cascade engine.
     pub fn new() -> Self {
-        Self { clumps: Vec::new() }
+        Self {
+            clumps: Vec::new(),
+            culled_overflow_mass: 0,
+        }
     }
 
     /// Returns the number of active falling clumps.
@@ -337,14 +345,21 @@ impl CascadeEngine {
         self.clumps.len()
     }
 
+    /// Returns cumulative overflow mass culled when the clump pool was saturated
+    /// and no active clump fell within [`MAX_OVERFLOW_MERGE_RADIUS_PX`].
+    pub const fn culled_overflow_mass(&self) -> u64 {
+        self.culled_overflow_mass
+    }
+
     /// Returns the total mass across all currently falling cascade clumps.
     pub fn total_active_mass(&self) -> u64 {
         self.clumps.iter().map(|c| u64::from(c.mass)).sum()
     }
 
-    /// Removes all active clumps.
+    /// Removes all active clumps and resets overflow accounting.
     pub fn clear(&mut self) {
         self.clumps.clear();
+        self.culled_overflow_mass = 0;
     }
 
     /// Populates `out` with renderable [`CascadeClump`] snapshots of all active clumps.
@@ -401,14 +416,20 @@ impl CascadeEngine {
                 }
                 let pile_cx = left_x as f32 + (sum_wx / total_mass as f32) + 0.5;
                 let pile_cy = top_y as f32;
+                let max_radius = MAX_OVERFLOW_MERGE_RADIUS_PX * s;
+                let max_dist_sq = max_radius * max_radius;
 
-                // Distribute into up to 4 spatially nearest clumps so overflow mass stays local to the closing window.
+                // Distribute into up to 4 spatially nearest local clumps so overflow mass stays local
+                // and never teleports onto another monitor when no local clumps exist.
                 let mut nearest = [(0usize, f32::INFINITY); 4];
                 let mut count = 0usize;
                 for (idx, clump) in self.clumps.iter().enumerate() {
                     let dx = clump.x - pile_cx;
                     let dy = clump.y - pile_cy;
                     let dist_sq = dx * dx + dy * dy;
+                    if dist_sq > max_dist_sq {
+                        continue;
+                    }
                     if count < nearest.len() {
                         nearest[count] = (idx, dist_sq);
                         count += 1;
@@ -422,13 +443,24 @@ impl CascadeEngine {
                     }
                 }
 
-                let n = count.max(1) as u32;
-                let base_add = total_mass / n;
-                let extra = (total_mass % n) as usize;
-                for (pos, &(clump_idx, _)) in nearest[..count].iter().enumerate() {
-                    let add = base_add + u32::from(pos < extra);
-                    self.clumps[clump_idx].mass = self.clumps[clump_idx].mass.saturating_add(add);
+                if count > 0 {
+                    let n = count as u32;
+                    let base_add = total_mass / n;
+                    let extra = (total_mass % n) as usize;
+                    for (pos, &(clump_idx, _)) in nearest[..count].iter().enumerate() {
+                        let add = base_add + u32::from(pos < extra);
+                        self.clumps[clump_idx].mass =
+                            self.clumps[clump_idx].mass.saturating_add(add);
+                    }
+                } else {
+                    self.culled_overflow_mass = self
+                        .culled_overflow_mass
+                        .saturating_add(u64::from(total_mass));
                 }
+            } else {
+                self.culled_overflow_mass = self
+                    .culled_overflow_mass
+                    .saturating_add(u64::from(total_mass));
             }
             return;
         }
@@ -1453,5 +1485,30 @@ mod tests {
 
         assert_eq!(far_mass_after, far_mass_before);
         assert_eq!(near_mass_after, near_mass_before + close_mass);
+    }
+
+    #[test]
+    fn full_pool_overflow_does_not_teleport_mass_across_distant_displays() {
+        let mut rng = SplitMix64::new(0xFA12_D159);
+        let mut engine = CascadeEngine::new();
+        for i in 0..MAX_CLUMPS {
+            engine.push_clump_scaled(
+                (2400.0 + (i % 12) as f32, 420.0),
+                12,
+                (0.0, 20.0),
+                1.0,
+                &mut rng,
+            );
+        }
+        assert_eq!(engine.clump_count(), MAX_CLUMPS);
+        let display_b_mass_before = engine.total_active_mass();
+
+        // Closed window on distant Display A (~2200px away) must not dump mass onto Display B.
+        let cells = vec![14u8; 60];
+        let closed_mass: u64 = cells.iter().map(|&h| u64::from(h)).sum();
+        engine.spawn_from_closed_pile_scaled(160, 140, &cells, 1.0, &mut rng);
+
+        assert_eq!(engine.total_active_mass(), display_b_mass_before);
+        assert_eq!(engine.culled_overflow_mass(), closed_mass);
     }
 }

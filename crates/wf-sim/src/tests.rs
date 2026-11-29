@@ -4025,8 +4025,156 @@ fn vertically_stacked_mixed_dpi_monitors_use_upper_monitor_scale_at_exact_seam()
 }
 
 #[test]
+fn stacked_seam_ambient_and_cascade_deposit_use_upper_monitor_scale() {
+    let top_1x = Rect::new(0, 0, 1920, 1080);
+    let bottom_2x = Rect::new(0, 1080, 3840, 3240);
+    let mut sim = Simulation::with_config(
+        0x57AC_DE90,
+        SimConfig {
+            auto_spawn: true,
+            flakes_per_megapixel: 0.0,
+            min_flakes: 0,
+            max_flakes: 0,
+            enable_monitor_bottom_fallback: false,
+            ..SimConfig::default()
+        },
+    );
+    sim.set_display_scale(1.0);
+    sim.set_monitor_scales(vec![(top_1x, 1.0), (bottom_2x, 2.0)]);
+
+    let win_id = WindowId(78);
+    sim.apply_scene(Scene {
+        monitors: vec![top_1x, bottom_2x],
+        surfaces: vec![WindowSurface::app(
+            win_id,
+            Rect::new(200, 1080, 700, 1480),
+            true,
+        )],
+        cursor: None,
+    });
+
+    // Inject an ambient flake directly above x=450 (col 250) on the y=1080 seam;
+    // 1x pillow radius is 11px [239..=261], whereas 2x scales to ~22px [228..=272].
+    sim.ambient.clear();
+    sim.ambient.push(AmbientFlake {
+        x: 450.2,
+        y: 1079.5,
+        vx: 0.0,
+        vy: 60.0,
+        sway_phase: 0.0,
+        sway_amp: 0.0,
+        radius: 2.5,
+        base_radius: Some(2.5),
+        sprite: 0,
+        alpha: 240,
+        pass_through: false,
+        depth: DepthLayer::Mid,
+        rotation_rad: 0.0,
+        rot_speed: 0.0,
+        flutter_phase: 0.0,
+    });
+    // Also seed a falling cascade clump at x~300 (col 100) right above y=1080.
+    let mut rng = SplitMix64::new(0xC0C0);
+    sim.cascade
+        .spawn_from_closed_pile_scaled(1072, 298, &[4u8; 4], 1.0, &mut rng);
+
+    for _ in 0..8 {
+        sim.step(1.0 / 30.0);
+    }
+    let owner = &sim.owners[&win_id];
+    assert!(owner.cells[250] > 0, "ambient seam hit must deposit");
+    assert_eq!(
+        owner.cells[234], 0,
+        "stacked-seam ambient deposit must use 1x upper-monitor width, not 2x"
+    );
+    assert!(owner.cells[100] > 0, "cascade clump seam hit must deposit");
+    let clump_half_span = owner.cells[70..131]
+        .iter()
+        .enumerate()
+        .filter(|&(_, &h)| h > 0)
+        .map(|(i, _)| (i as i32 - 30).abs())
+        .max()
+        .unwrap_or(0);
+    assert!(
+        clump_half_span <= 14,
+        "cascade clump footprint at y=1080 seam must use 1x width, got half-span {clump_half_span}"
+    );
+}
+
+#[test]
+fn ambient_flake_reaches_tapered_open_end_shoulder_before_settling() {
+    let screen = Rect::new(0, 0, 1920, 1080);
+    let mut sim = Simulation::with_config(
+        0x540B_1E75,
+        SimConfig {
+            auto_spawn: true,
+            flakes_per_megapixel: 0.0,
+            min_flakes: 0,
+            max_flakes: 0,
+            enable_monitor_bottom_fallback: false,
+            ..SimConfig::default()
+        },
+    );
+    let win = WindowId(88);
+    sim.apply_scene(Scene {
+        monitors: vec![screen],
+        surfaces: vec![WindowSurface::app(win, Rect::new(100, 300, 400, 600), true)],
+        cursor: None,
+    });
+    {
+        let owner = sim.owners.get_mut(&win).expect("window pile must exist");
+        for slot in &mut owner.cells[20..80] {
+            *slot = 24;
+        }
+    }
+    sim.rebuild_frame();
+
+    // Near open left edge col 20 (x = 120): raw height is 24 (crest at y = 276),
+    // but visual quarter-sine shoulder lowers the visible crest well below y = 276.
+    // Starting a flake at y = 274.5 and stepping across y = 276 -> 279.5 must NOT stop at raw 276!
+    sim.ambient.clear();
+    sim.ambient.push(AmbientFlake {
+        x: 120.2,
+        y: 274.5,
+        vx: 0.0,
+        vy: 150.0,
+        sway_phase: 0.0,
+        sway_amp: 0.0,
+        radius: 2.0,
+        base_radius: Some(2.0),
+        sprite: 0,
+        alpha: 230,
+        pass_through: false,
+        depth: DepthLayer::Mid,
+        rotation_rad: 0.0,
+        rot_speed: 0.0,
+        flutter_phase: 0.0,
+    });
+    sim.step(1.0 / 30.0);
+    assert_eq!(
+        sim.ambient.len(),
+        1,
+        "flake at open shoulder must descend past raw height before reaching tapered contour"
+    );
+    assert!(
+        sim.ambient[0].y > 276.5,
+        "expected flake to pass raw height y=276 toward tapered shoulder, got y={}",
+        sim.ambient[0].y
+    );
+}
+
+#[test]
 fn long_run_10000_step_deterministic_stability_with_toys_icicles_and_closes() {
-    fn run_soak(seed: u64) -> (Vec<DriftSegment>, Vec<Icicle>, usize, usize) {
+    #[derive(Debug, PartialEq)]
+    struct SoakCheckpoint {
+        drifts: Vec<DriftSegment>,
+        contour: Vec<u8>,
+        icicles: Vec<Icicle>,
+        flake_count: usize,
+        clump_count: usize,
+    }
+
+    fn run_soak(seed: u64) -> Vec<SoakCheckpoint> {
         let m_left = Rect::new(0, 0, 1920, 1080);
         let m_right = Rect::new(1920, 0, 5760, 2160);
         let mut sim = Simulation::new(seed);
@@ -4037,6 +4185,7 @@ fn long_run_10000_step_deterministic_stability_with_toys_icicles_and_closes() {
         let _ = sim.apply_command(Command::SetIciclesEnabled(true));
 
         let mut win1_closed = false;
+        let mut checkpoints = Vec::new();
         for tick in 0..10_000usize {
             if tick == 4_000 {
                 win1_closed = true;
@@ -4083,15 +4232,19 @@ fn long_run_10000_step_deterministic_stability_with_toys_icicles_and_closes() {
             } else if tick % 300 == 240 {
                 let _ = sim.apply_command(Command::TriggerSnowplow);
             }
-            if tick % 400 == 50 {
+            let phase = tick % 400;
+            if (50..66).contains(&phase) {
+                let step = (phase - 50) as i32;
                 sim.apply_cursor(
                     Some(CursorSample {
-                        x: 300 + ((tick % 50) as i32) * 8,
+                        x: 260 + step * 24,
                         y: 180,
                         active: true,
                     }),
                     1.0 / 60.0,
                 );
+            } else if phase == 66 {
+                sim.apply_cursor(None, 1.0 / 60.0);
             }
             sim.step(1.0 / 60.0);
             let frame = sim.frame();
@@ -4120,21 +4273,25 @@ fn long_run_10000_step_deterministic_stability_with_toys_icicles_and_closes() {
                     .iter()
                     .all(|m| m.x.is_finite() && m.baseline_y.is_finite())
             );
+            if tick % 2500 == 2499 {
+                checkpoints.push(SoakCheckpoint {
+                    drifts: frame.drifts.to_vec(),
+                    contour: frame.drift_contour.to_vec(),
+                    icicles: frame.icicles.to_vec(),
+                    flake_count: frame.flakes.len(),
+                    clump_count: frame.clumps.len(),
+                });
+            }
         }
-        let frame = sim.frame();
-        (
-            frame.drifts.to_vec(),
-            frame.icicles.to_vec(),
-            frame.flakes.len(),
-            frame.clumps.len(),
-        )
+        checkpoints
     }
 
     let run_a = run_soak(0xA10_10000);
     let run_b = run_soak(0xA10_10000);
+    assert_eq!(run_a.len(), 4);
     assert_eq!(
         run_a, run_b,
-        "10,000-step soak must remain bit-deterministic"
+        "10,000-step soak must remain bit-deterministic across periodic checkpoints and contours"
     );
 }
 
@@ -4146,7 +4303,7 @@ fn fifty_window_icicle_stress_respects_bounds_and_caps() {
     sim.set_monitor_scales(vec![(screen, 2.0)]);
     let _ = sim.apply_command(Command::SetIciclesEnabled(true));
 
-    let surfaces: Vec<WindowSurface> = (0..50usize)
+    let mut surfaces: Vec<WindowSurface> = (0..50usize)
         .map(|i| {
             let col = (i % 10) as i32;
             let row = (i / 10) as i32;
@@ -4159,6 +4316,11 @@ fn fifty_window_icicle_stress_respects_bounds_and_caps() {
             )
         })
         .collect();
+    // Place an overlapping foreground window covering the right half of window #0 (y=340, x=200..360).
+    surfaces.insert(
+        0,
+        WindowSurface::app(WindowId(999), Rect::new(200, 120, 420, 420), true),
+    );
     sim.apply_scene(Scene {
         monitors: vec![screen],
         surfaces: surfaces.clone(),
@@ -4167,10 +4329,34 @@ fn fifty_window_icicle_stress_respects_bounds_and_caps() {
     for _ in 0..400 {
         sim.step(1.0 / 30.0);
     }
-    assert!(!sim.frame().icicles.is_empty());
-    assert!(sim.frame().icicles.iter().all(|ic| {
+    let icicle_frame = sim.frame().icicles;
+    assert!(!icicle_frame.is_empty());
+    assert!(icicle_frame.len() <= icicles::MAX_ICICLES);
+    assert!(icicle_frame.iter().all(|ic| {
         ic.length.is_finite() && ic.length > 0.0 && screen.contains(ic.x.round() as i32, ic.root_y)
     }));
+    // Check per-window icicle cap (at most 12 per bottom edge) across the disjoint grid windows.
+    for i in 1..50usize {
+        let col = (i % 10) as i32;
+        let row = (i / 10) as i32;
+        let l = 40 + col * 360;
+        let y = 40 + row * 380 + 300;
+        let count = icicle_frame
+            .iter()
+            .filter(|ic| ic.root_y == y && ic.x >= l as f32 && ic.x < (l + 320) as f32)
+            .count();
+        assert!(
+            count <= 12,
+            "window {i} exceeded per-owner cap of 12 icicles: {count}"
+        );
+    }
+    // Verify no icicle roots appear along the foreground-occluded portion of window #0's bottom edge (y=340, x>=200).
+    assert!(
+        !icicle_frame
+            .iter()
+            .any(|ic| ic.root_y == 340 && ic.x >= 200.0 && ic.x <= 360.0),
+        "icicles must not root inside foreground-occluded portion of bottom edge"
+    );
 
     // Drop half the windows cleanly -> snapped icicles convert to finite shards without panic.
     sim.apply_scene(Scene {
@@ -4179,9 +4365,13 @@ fn fifty_window_icicle_stress_respects_bounds_and_caps() {
         cursor: None,
     });
     sim.step(1.0 / 30.0);
+    let shards = sim.frame().shards;
     assert!(
-        sim.frame()
-            .shards
+        !shards.is_empty(),
+        "removing populated windows must emit falling shards"
+    );
+    assert!(
+        shards
             .iter()
             .all(|s| s.x.is_finite() && s.y.is_finite() && s.length.is_finite())
     );
@@ -4190,36 +4380,48 @@ fn fifty_window_icicle_stress_respects_bounds_and_caps() {
 #[test]
 fn thousand_flake_blizzard_budget_maintains_bounds_and_invariants() {
     let m4k = Rect::new(0, 0, 3840, 2160);
-    let mut sim = Simulation::with_config(
-        0xB112_1000,
-        SimConfig {
-            flakes_per_megapixel: 480.0,
-            min_flakes: 220,
-            max_flakes: 1000,
-            ..SimConfig::default()
-        },
-    );
-    sim.apply_scene(Scene {
-        monitors: vec![m4k],
-        surfaces: vec![WindowSurface::app(
-            WindowId(1),
-            Rect::new(300, 300, 1200, 900),
-            true,
-        )],
-        cursor: None,
-    });
-    for _ in 0..300 {
+    let mut sim = Simulation::new(0xB112_1000);
+    let _ = sim.apply_command(Command::SetPreset(wf_core::WeatherPreset::Blizzard));
+    sim.set_display_scale(1.0);
+    sim.set_monitor_scales(vec![(m4k, 1.0)]);
+
+    let surfaces = vec![
+        WindowSurface::taskbar(WindowId(1), Rect::new(0, 2112, 3840, 2160), Edge::Top, true),
+        WindowSurface::app(WindowId(2), Rect::new(300, 300, 1200, 900), true),
+        WindowSurface::app(WindowId(3), Rect::new(1500, 420, 2600, 1180), true),
+    ];
+    for tick in 0..300usize {
+        let cx = 360 + ((tick as i32 * 18) % 800);
+        sim.apply_scene_with_dt(
+            Scene {
+                monitors: vec![m4k],
+                surfaces: surfaces.clone(),
+                cursor: Some(CursorSample {
+                    x: cx,
+                    y: 300,
+                    active: true,
+                }),
+            },
+            1.0 / 60.0,
+        );
         sim.step(1.0 / 60.0);
     }
     let ambient_count = sim.ambient_flake_count();
     assert!(
         (500..=1000).contains(&ambient_count),
-        "expected ~1000 ambient flakes on 4K blizzard budget, got {ambient_count}"
+        "expected ~500..=1000 ambient flakes under 4K Blizzard preset, got {ambient_count}"
     );
+    let frame = sim.frame();
     assert!(
-        sim.frame()
+        frame
             .flakes
             .iter()
             .all(|f| f.x.is_finite() && f.y.is_finite() && f.radius > 0.0 && f.radius.is_finite())
+    );
+    assert!(
+        frame
+            .icicles
+            .iter()
+            .all(|ic| ic.x.is_finite() && ic.length.is_finite() && ic.length > 0.0)
     );
 }

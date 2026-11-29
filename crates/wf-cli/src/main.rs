@@ -1128,7 +1128,7 @@ fn capture_toys_demo_sequence(
 
 fn run_cli(args: &[String]) -> Result<(), String> {
     let Some(cmd) = args.first().map(String::as_str) else {
-        return Err("usage: wf-cli <render|commands|bench> ...".to_string());
+        return Err("usage: wf-cli <render|capture-motion|commands|bench> ...".to_string());
     };
 
     match cmd {

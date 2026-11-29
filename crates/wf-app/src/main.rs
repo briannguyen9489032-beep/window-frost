@@ -751,16 +751,17 @@ impl CursorSamplerState {
     }
 }
 
-fn sample_and_apply_cursor<C: CursorSource>(
+fn sample_and_apply_cursor_with_clock<C: CursorSource, F: FnOnce() -> Instant>(
     source: &mut C,
     sim: &mut Simulation,
     sampler: &mut CursorSamplerState,
-    now: Instant,
+    now_fn: F,
 ) {
     let cfg = sim.config();
     let needs_cursor =
         cfg.cursor_brush_enabled || (cfg.toys_enabled && !sim.frame().snowmen.is_empty());
     if needs_cursor && let Ok(sample) = source.sample_cursor() {
+        let now = now_fn();
         match sampler.sample_dt_or_rebaseline(now) {
             Some(dt) => sim.apply_cursor(Some(sample), dt),
             None => {
@@ -773,6 +774,16 @@ fn sample_and_apply_cursor<C: CursorSource>(
     }
     sampler.reset();
     sim.apply_cursor(None, SIM_DT_SECS);
+}
+
+#[cfg(test)]
+fn sample_and_apply_cursor<C: CursorSource>(
+    source: &mut C,
+    sim: &mut Simulation,
+    sampler: &mut CursorSamplerState,
+    now: Instant,
+) {
+    sample_and_apply_cursor_with_clock(source, sim, sampler, || now);
 }
 
 fn initial_seed() -> u64 {
@@ -1021,11 +1032,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let mut sampled_cursor = false;
         while pacer.pop_sim_step() {
             if !sampled_cursor {
-                sample_and_apply_cursor(
+                sample_and_apply_cursor_with_clock(
                     &mut cursor_source,
                     &mut sim,
                     &mut cursor_sampler,
-                    loop_now,
+                    Instant::now,
                 );
                 sampled_cursor = true;
             }
@@ -2460,6 +2471,117 @@ mod tests {
             sim.frame().snowmen[0].visible_tiers,
             2,
             "brisk 16ms sweep must still knock snowman tier cleanly"
+        );
+    }
+
+    #[test]
+    fn cursor_sample_after_delayed_snapshot_rebaselines_without_knock() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use wf_core::{CursorSample, Edge};
+
+        struct DelayedClockCursorSource {
+            inner: ScriptedCursorSource,
+            clock: Rc<Cell<Instant>>,
+            delay_on_call_2: Duration,
+        }
+        impl CursorSource for DelayedClockCursorSource {
+            type Error = &'static str;
+
+            fn sample_cursor(&mut self) -> Result<CursorSample, Self::Error> {
+                let res = self.inner.sample_cursor();
+                if self.inner.calls == 2 {
+                    self.clock.set(self.clock.get() + self.delay_on_call_2);
+                }
+                res
+            }
+        }
+
+        let monitor = Rect::new(0, 0, 1920, 1080);
+        let mut sim = Simulation::with_config(
+            189,
+            SimConfig {
+                auto_spawn: false,
+                ..SimConfig::default()
+            },
+        );
+        sim.apply_scene(Scene {
+            monitors: vec![monitor],
+            surfaces: vec![WindowSurface::taskbar(
+                WindowId(1),
+                Rect::new(0, 1032, 1920, 1080),
+                Edge::Top,
+                true,
+            )],
+            cursor: None,
+        });
+        let _ = sim.apply_command(Command::SetCursorBrushEnabled(false));
+        let _ = sim.apply_command(Command::SetToysEnabled(true));
+        let _ = sim.apply_command(Command::TriggerSnowman);
+        for _ in 0..80 {
+            sim.step(0.05);
+        }
+        assert_eq!(sim.frame().snowmen.len(), 1);
+        let man = sim.frame().snowmen[0];
+        assert_eq!(man.visible_tiers, 3);
+        let mx = man.x.round() as i32;
+        let my = (man.baseline_y - 12.0).round() as i32;
+
+        // Iteration 1 sets baseline at t0. Iteration 2 begins 17ms later, then snapshot work delays 300ms
+        // before OS cursor read happens at t0 + 317ms with a 120px move (~378 px/s < 420 px/s, > 250ms stall):
+        // stamping at read time re-baselines instead of misclassifying as 17ms velocity.
+        let t0 = Instant::now();
+        let clock = Rc::new(Cell::new(t0));
+        let mut source = DelayedClockCursorSource {
+            inner: ScriptedCursorSource {
+                responses: VecDeque::from([
+                    Ok(CursorSample {
+                        x: mx - 60,
+                        y: my,
+                        active: true,
+                    }),
+                    Ok(CursorSample {
+                        x: mx + 60,
+                        y: my,
+                        active: true,
+                    }),
+                    Ok(CursorSample {
+                        x: mx - 30,
+                        y: my,
+                        active: true,
+                    }),
+                    Ok(CursorSample {
+                        x: mx + 30,
+                        y: my,
+                        active: true,
+                    }),
+                ]),
+                calls: 0,
+            },
+            clock: Rc::clone(&clock),
+            delay_on_call_2: Duration::from_millis(300),
+        };
+        let mut sampler = CursorSamplerState::default();
+        sample_and_apply_cursor_with_clock(&mut source, &mut sim, &mut sampler, || clock.get());
+
+        clock.set(t0 + Duration::from_millis(17));
+        sample_and_apply_cursor_with_clock(&mut source, &mut sim, &mut sampler, || clock.get());
+        assert_eq!(
+            sim.frame().snowmen[0].visible_tiers,
+            3,
+            "300ms snapshot delay before OS cursor read must re-baseline without false knock"
+        );
+
+        // Next legitimate continuous 16ms brisk swipe still knocks cleanly.
+        let t2 = clock.get() + Duration::from_millis(16);
+        clock.set(t2);
+        sample_and_apply_cursor_with_clock(&mut source, &mut sim, &mut sampler, || clock.get());
+        clock.set(t2 + Duration::from_millis(16));
+        sample_and_apply_cursor_with_clock(&mut source, &mut sim, &mut sampler, || clock.get());
+        assert_eq!(
+            sim.frame().snowmen[0].visible_tiers,
+            2,
+            "legitimate 60Hz brisk sweep after recovery must knock snowman tier"
         );
     }
 
