@@ -32,7 +32,7 @@ Run formatting, Clippy (`-D warnings`), per-crate debug and release `--locked` t
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify.ps1
 ```
 
-Run the PE & `RT_MANIFEST` verifier self-test suite (12 fixture assertions):
+Run the PE & `RT_MANIFEST` verifier self-test suite (17 fixture assertions):
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-verify.ps1
@@ -46,9 +46,9 @@ target\x86_64-pc-windows-msvc\release\window-frost.exe
 
 ## Updates & Verification
 
-Window Frost is offline-by-default and contains **zero background networking or telemetry** (enforced at build verification by rejecting imports of `winhttp`, `wininet`, `ws2_32`, `wsock32`, `dnsapi`, `mswsock`, and `urlmon`).
+Window Frost is offline-by-default and contains **zero background networking or telemetry** (enforced at build verification by rejecting standard and delay PE imports of `winhttp`, `wininet`, `ws2_32`, `wsock32`, `dnsapi`, `mswsock`, `urlmon`, `webio`, `iphlpapi`, and `cryptnet`).
 
-- **Check for updates manually:** Open **Tray -> Check for Updates...** or click **Check for Updates...** in Settings to open the public GitHub Releases page (`https://github.com/briannguyen9489032-beep/window-frost/releases/latest`) in your default browser.
+- **Check the releases page manually:** Open **Tray -> Releases Page...** or click **Releases Page...** in Settings to open the public GitHub Releases page (`https://github.com/briannguyen9489032-beep/window-frost/releases/latest`) in your default browser.
 - **Same-path portable upgrade:**
   1. Right-click the tray icon and choose **Quit Window Frost**.
   2. Verify the downloaded release checksum before replacing the binary:
