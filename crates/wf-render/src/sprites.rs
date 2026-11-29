@@ -25,6 +25,85 @@ pub fn build_sprites() -> [SpriteMask; SPRITE_COUNT] {
     ]
 }
 
+/// Builds smoothly dilated perimeter masks from the 8 procedural sprites for tiny far flakes.
+pub(crate) fn build_sprite_halos(
+    sprites: &[SpriteMask; SPRITE_COUNT],
+) -> [SpriteMask; SPRITE_COUNT] {
+    let mut halos = [[0u8; SPRITE_SIZE * SPRITE_SIZE]; SPRITE_COUNT];
+    let offsets: Vec<(isize, isize, f32)> = (-2isize..=2)
+        .flat_map(|dy| {
+            (-2isize..=2).filter_map(move |dx| {
+                let dist = ((dx * dx + dy * dy) as f32).sqrt();
+                if dist <= 2.2 {
+                    let weight = (1.0 - dist / 2.4).clamp(0.0, 1.0);
+                    Some((dx, dy, weight))
+                } else {
+                    None
+                }
+            })
+        })
+        .collect();
+
+    for (sprite_idx, sprite) in sprites.iter().enumerate() {
+        let halo = &mut halos[sprite_idx];
+        for y in 0..SPRITE_SIZE {
+            for x in 0..SPRITE_SIZE {
+                let mut best = 0.0f32;
+                for &(dx, dy, weight) in &offsets {
+                    let sx = x as isize + dx;
+                    let sy = y as isize + dy;
+                    if sx < 0 || sy < 0 || sx >= SPRITE_SIZE as isize || sy >= SPRITE_SIZE as isize
+                    {
+                        continue;
+                    }
+                    let sample = f32::from(sprite[(sy as usize) * SPRITE_SIZE + (sx as usize)]);
+                    best = best.max(sample * weight);
+                }
+                halo[y * SPRITE_SIZE + x] = best.clamp(0.0, 255.0).round() as u8;
+            }
+        }
+        // Keep exact corner pixels transparent for clean bilinear clamping.
+        halo[0] = 0;
+        halo[SPRITE_SIZE - 1] = 0;
+        halo[(SPRITE_SIZE - 1) * SPRITE_SIZE] = 0;
+        halo[SPRITE_SIZE * SPRITE_SIZE - 1] = 0;
+    }
+
+    halos
+}
+
+/// Returns soft 3D bottom-right snow-belly `(B, G, R)` shading per theme and depth layer.
+#[inline]
+pub(crate) fn flake_shade_bgr(theme: WinterTheme, depth: DepthLayer) -> (u8, u8, u8) {
+    match theme {
+        WinterTheme::ClassicFrost | WinterTheme::MoonlitSilver | WinterTheme::HolidaySparkle => {
+            match depth {
+                DepthLayer::Near => (238, 206, 174),
+                DepthLayer::Mid => (232, 198, 164),
+                DepthLayer::Far => (228, 194, 160),
+            }
+        }
+        WinterTheme::ArcticAurora => (226, 224, 168),
+        WinterTheme::CozyHearth => (186, 206, 226),
+    }
+}
+
+/// Returns a theme- and depth-tuned cool winter-slate directional shadow `(B, G, R)` color.
+#[inline]
+pub(crate) fn flake_halo_bgr(theme: WinterTheme, depth: DepthLayer) -> (u8, u8, u8) {
+    match theme {
+        WinterTheme::ClassicFrost | WinterTheme::MoonlitSilver | WinterTheme::HolidaySparkle => {
+            match depth {
+                DepthLayer::Near => (172, 130, 92),
+                DepthLayer::Mid => (164, 122, 86),
+                DepthLayer::Far => (166, 124, 88),
+            }
+        }
+        WinterTheme::ArcticAurora => (162, 142, 92),
+        WinterTheme::CozyHearth => (128, 142, 162),
+    }
+}
+
 /// Returns a lazily initialized shared sprite atlas for stateless draw helpers.
 pub(crate) fn shared_sprites() -> &'static [SpriteMask; SPRITE_COUNT] {
     SHARED_SPRITES.get_or_init(build_sprites)

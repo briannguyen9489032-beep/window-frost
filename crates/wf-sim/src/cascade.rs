@@ -383,16 +383,12 @@ impl CascadeEngine {
         let flush = |engine: &mut Self, mass: &mut u32, wx: &mut f32, rng: &mut SplitMix64| {
             if *mass > 0 && engine.clumps.len() < MAX_CLUMPS {
                 let center_x = left_x as f32 + (*wx / *mass as f32) + 0.5;
-                let spawn_x = center_x + rng.range_f32(-3.5, 3.5);
-                let spawn_y = top_y as f32 + rng.range_f32(-10.0, 4.0);
-                engine.push_clump(
-                    spawn_x,
-                    spawn_y,
-                    *mass,
-                    rng.range_f32(-54.0, 54.0),
-                    rng.range_f32(4.0, 128.0),
-                    rng,
-                );
+                let mass_factor = (*mass as f32 / CLOSED_CLUMP_MASS as f32).clamp(0.4, 2.0);
+                let spawn_x = center_x + rng.range_f32(-5.0, 5.0);
+                let spawn_y = top_y as f32 + rng.range_f32(-12.0, 5.0);
+                let vy =
+                    (10.0 + mass_factor * 26.0 + rng.range_f32(-16.0, 82.0)).clamp(-6.0, 145.0);
+                engine.push_clump(spawn_x, spawn_y, *mass, rng.range_f32(-58.0, 58.0), vy, rng);
             }
             *mass = 0;
             *wx = 0.0;
@@ -623,10 +619,10 @@ impl CascadeEngine {
                     if a == 0 || b == 0 {
                         continue;
                     }
-                    if a > b + 1 {
+                    if a > b.saturating_add(1) {
                         cells[idx] = a - 1;
                         cells[idx + 1] = b + 1;
-                    } else if b > a + 1 {
+                    } else if b > a.saturating_add(1) {
                         cells[idx + 1] = b - 1;
                         cells[idx] = a + 1;
                     }
@@ -637,10 +633,10 @@ impl CascadeEngine {
                     if a == 0 || b == 0 {
                         continue;
                     }
-                    if a > b + 1 {
+                    if a > b.saturating_add(1) {
                         cells[idx] = a - 1;
                         cells[idx + 1] = b + 1;
-                    } else if b > a + 1 {
+                    } else if b > a.saturating_add(1) {
                         cells[idx + 1] = b - 1;
                         cells[idx] = a + 1;
                     }
@@ -1245,5 +1241,15 @@ mod tests {
             2.0,
         );
         assert_eq!(follow.reversal_impulse, 0.0);
+    }
+
+    #[test]
+    fn spawn_from_shake_handles_u8_max_cells_without_overflow() {
+        let mut rng = SplitMix64::new(0xFA57_0255);
+        let mut engine = CascadeEngine::new();
+        let mut cells = vec![u8::MAX; 80];
+        let spawned = engine.spawn_from_shake(120, 40, &mut cells, 1.2, (700.0, 20.0), &mut rng);
+        assert!(spawned > 0);
+        assert!(cells.iter().any(|&h| h < u8::MAX));
     }
 }

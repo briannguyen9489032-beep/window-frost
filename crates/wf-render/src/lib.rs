@@ -7,7 +7,10 @@ pub mod icicle;
 mod sprites;
 pub mod toy;
 
-use sprites::{SPRITE_COUNT, SPRITE_SIZE, SpriteMask, build_sprites, flake_tint_bgr};
+use sprites::{
+    SPRITE_COUNT, SPRITE_SIZE, SpriteMask, build_sprite_halos, build_sprites, flake_halo_bgr,
+    flake_shade_bgr, flake_tint_bgr,
+};
 use wf_core::{
     BgraTarget, DepthLayer, DirtyRegionState, Flake, Frame, Rasterizer, Rect, WinterTheme,
 };
@@ -20,6 +23,7 @@ pub type DirtyTracker = DirtyRegionState;
 #[derive(Debug, Clone)]
 pub struct SoftwareRasterizer {
     sprites: [SpriteMask; SPRITE_COUNT],
+    halos: [SpriteMask; SPRITE_COUNT],
     frost_cache: frost::CornerFrostCache,
 }
 
@@ -32,8 +36,11 @@ impl Default for SoftwareRasterizer {
 impl SoftwareRasterizer {
     /// Creates a new rasterizer with precomputed procedural snowflake sprites.
     pub fn new() -> Self {
+        let sprites = build_sprites();
+        let halos = build_sprite_halos(&sprites);
         Self {
-            sprites: build_sprites(),
+            sprites,
+            halos,
             frost_cache: frost::CornerFrostCache::default(),
         }
     }
@@ -53,18 +60,24 @@ impl SoftwareRasterizer {
         let local_cx = f64::from(flake.x) - f64::from(target.screen.left);
         let local_cy = f64::from(flake.y) - f64::from(target.screen.top);
         let r = f64::from(flake.radius).max(0.5);
+        let r_outer = r + 1.0;
 
-        let cx0 = (local_cx - r).floor().clamp(0.0, f64::from(target_w)) as i32;
-        let cy0 = (local_cy - r).floor().clamp(0.0, f64::from(target_h)) as i32;
-        let cx1 = (local_cx + r).ceil().clamp(0.0, f64::from(target_w)) as i32;
-        let cy1 = (local_cy + r).ceil().clamp(0.0, f64::from(target_h)) as i32;
+        let cx0 = (local_cx - r_outer).floor().clamp(0.0, f64::from(target_w)) as i32;
+        let cy0 = (local_cy - r_outer).floor().clamp(0.0, f64::from(target_h)) as i32;
+        let cx1 = (local_cx + r_outer).ceil().clamp(0.0, f64::from(target_w)) as i32;
+        let cy1 = (local_cy + r_outer).ceil().clamp(0.0, f64::from(target_h)) as i32;
         if cx1 <= cx0 || cy1 <= cy0 {
             return;
         }
 
-        let sprite = &self.sprites[(flake.sprite as usize) % SPRITE_COUNT];
+        let sprite_idx = (flake.sprite as usize) % SPRITE_COUNT;
+        let sprite = &self.sprites[sprite_idx];
+        let halo_sprite = &self.halos[sprite_idx];
         let inv_diam = 1.0 / (2.0 * r);
+        let inv_outer_diam = 1.0 / (2.0 * r_outer);
         let (tint_b, tint_g, tint_r) = flake_tint_bgr(theme, flake.depth, flake.sprite);
+        let (shade_b, shade_g, shade_r) = flake_shade_bgr(theme, flake.depth);
+        let (hb, hg, hr) = flake_halo_bgr(theme, flake.depth);
         let effective_alpha = if flake.depth == DepthLayer::Mid
             && matches!(flake.sprite % 8, 1 | 2 | 3 | 4 | 5 | 7)
             && flake.flutter_phase_rad.is_finite()
@@ -75,75 +88,107 @@ impl SoftwareRasterizer {
         } else {
             flake.alpha
         };
-        let (shadow_weight, sb, sg, sr) = match flake.depth {
-            DepthLayer::Near => (84u16, 174u8, 138u8, 106u8),
-            DepthLayer::Mid => (108u16, 162u8, 124u8, 92u8),
-            DepthLayer::Far => (84u16, 170u8, 134u8, 102u8),
+        let shadow_weight: u16 = match flake.depth {
+            DepthLayer::Near => 124,
+            DepthLayer::Mid => 136,
+            DepthLayer::Far => 168,
         };
-        let has_shadow = r >= 1.2;
+        let shadow_dx = (r * 0.22).clamp(0.55, 0.95);
+        let shadow_dy = (r * 0.28).clamp(0.65, 1.0);
         let rot = if flake.rotation_rad.is_finite() && flake.rotation_rad.abs() > 1e-4 {
             let (s, c) = flake.rotation_rad.sin_cos();
             Some((s, c))
         } else {
             None
         };
+        let sample_rot = |mask: &SpriteMask, u: f64, v: f64| -> u8 {
+            if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+                return 0;
+            }
+            let (su, sv) = if let Some((sin_a, cos_a)) = rot {
+                let du = u as f32 - 0.5;
+                let dv = v as f32 - 0.5;
+                (du * cos_a - dv * sin_a + 0.5, du * sin_a + dv * cos_a + 0.5)
+            } else {
+                (u as f32, v as f32)
+            };
+            if (0.0..1.0).contains(&su) && (0.0..1.0).contains(&sv) {
+                sample_sprite_bilinear(mask, su, sv)
+            } else {
+                0
+            }
+        };
+        let lerp_u8 = |a: u8, b: u8, t: f32| -> u8 {
+            (f32::from(a) + (f32::from(b) - f32::from(a)) * t)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
 
         for ly in cy0..cy1 {
-            let v = ((f64::from(ly) + 0.5) - (local_cy - r)) * inv_diam;
-            if !(0.0..1.0).contains(&v) {
+            let py = f64::from(ly) + 0.5;
+            let v_outer = (py - (local_cy - r_outer)) * inv_outer_diam;
+            if !(0.0..1.0).contains(&v_outer) {
                 continue;
             }
+            let v_fill = (py - (local_cy - r)) * inv_diam;
+            let v_sh = if r >= 2.0 {
+                ((py - shadow_dy) - (local_cy - r)) * inv_diam
+            } else {
+                ((py - shadow_dy) - (local_cy - r_outer)) * inv_outer_diam
+            };
             let row_offset = (ly as usize) * target.stride;
 
             for lx in cx0..cx1 {
-                let u = ((f64::from(lx) + 0.5) - (local_cx - r)) * inv_diam;
-                if !(0.0..1.0).contains(&u) {
+                let px = f64::from(lx) + 0.5;
+                let u_outer = (px - (local_cx - r_outer)) * inv_outer_diam;
+                if !(0.0..1.0).contains(&u_outer) {
                     continue;
                 }
-                let (su, sv) = if let Some((sin_a, cos_a)) = rot {
-                    let du = u as f32 - 0.5;
-                    let dv = v as f32 - 0.5;
-                    (du * cos_a - dv * sin_a + 0.5, du * sin_a + dv * cos_a + 0.5)
+                let u_fill = (px - (local_cx - r)) * inv_diam;
+                let fill_mask = sample_rot(sprite, u_fill, v_fill);
+
+                let shadow_mask = if r >= 2.0 {
+                    let u_sh = ((px - shadow_dx) - (local_cx - r)) * inv_diam;
+                    sample_rot(sprite, u_sh, v_sh)
                 } else {
-                    (u as f32, v as f32)
+                    let u_sh = ((px - shadow_dx) - (local_cx - r_outer)) * inv_outer_diam;
+                    sample_rot(halo_sprite, u_sh, v_sh)
                 };
-                if !(0.0..1.0).contains(&su) || !(0.0..1.0).contains(&sv) {
-                    continue;
-                }
-                let mask_alpha = sample_sprite_bilinear(sprite, su, sv);
-                if mask_alpha == 0 {
+
+                if shadow_mask == 0 && fill_mask == 0 {
                     continue;
                 }
 
-                let src_a =
-                    ((u16::from(mask_alpha) * u16::from(effective_alpha) + 127) / 255) as u8;
-                if src_a == 0 {
-                    continue;
-                }
+                let fill_f = f32::from(fill_mask) / 255.0;
+                let shadow_f = f32::from(shadow_mask) / 255.0;
+                let shadow_a = ((shadow_f
+                    * (1.0 - fill_f * 0.85).clamp(0.0, 1.0)
+                    * f32::from(effective_alpha)
+                    * f32::from(shadow_weight)
+                    / 255.0)
+                    .round()
+                    .clamp(0.0, 255.0)) as u8;
+                let fill_a =
+                    ((u16::from(fill_mask) * u16::from(effective_alpha) + 127) / 255) as u8;
 
-                if has_shadow && lx + 1 < target_w && ly + 1 < target_h {
-                    let shadow_a = ((u16::from(src_a) * shadow_weight + 127) / 255) as u8;
-                    if shadow_a > 0 {
-                        let shadow_offset =
-                            (ly as usize + 1) * target.stride + (lx as usize + 1) * 4;
-                        blend_premul_bgra(
-                            &mut target.bytes[shadow_offset..shadow_offset + 4],
-                            sb,
-                            sg,
-                            sr,
-                            shadow_a,
-                        );
-                    }
+                if shadow_a == 0 && fill_a == 0 {
+                    continue;
                 }
 
                 let offset = row_offset + (lx as usize) * 4;
-                blend_premul_bgra(
-                    &mut target.bytes[offset..offset + 4],
-                    tint_b,
-                    tint_g,
-                    tint_r,
-                    src_a,
-                );
+                if shadow_a > 0 {
+                    blend_premul_bgra(&mut target.bytes[offset..offset + 4], hb, hg, hr, shadow_a);
+                }
+                if fill_a > 0 {
+                    let dir_t = (((u_fill as f32 - 0.5) * 0.65 + (v_fill as f32 - 0.5) * 0.95)
+                        + 0.5)
+                        .clamp(0.0, 1.0);
+                    let shade_t = dir_t * dir_t * (3.0 - 2.0 * dir_t);
+                    let fb = lerp_u8(tint_b, shade_b, shade_t);
+                    let fg = lerp_u8(tint_g, shade_g, shade_t);
+                    let fr = lerp_u8(tint_r, shade_r, shade_t);
+                    blend_premul_bgra(&mut target.bytes[offset..offset + 4], fb, fg, fr, fill_a);
+                }
             }
         }
     }
@@ -2263,5 +2308,156 @@ mod tests {
             min_r_over_white < 225,
             "expected readable winter-slate shadow edge over pure #FFFFFF, got min_r={min_r_over_white}"
         );
+    }
+
+    #[test]
+    fn all_sprites_and_small_far_flakes_have_light_mode_perimeter_contrast_and_bright_dark_cores() {
+        use wf_core::DepthLayer;
+
+        let screen = Rect::new(0, 0, 32, 32);
+        let stride = 32 * 4;
+        let mut bytes = vec![0u8; 32 * stride];
+        let mut raster = SoftwareRasterizer::new();
+
+        let min_r_over_bg = |buf: &[u8], bg_rgb: [u8; 3]| -> u8 {
+            buf.as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[3] > 0)
+                .map(|px| {
+                    let r_pre = u16::from(px[2]);
+                    let a = px[3];
+                    let bg =
+                        (u16::from(bg_rgb[0]) * u16::from(255u8.saturating_sub(a)) + 127) / 255;
+                    r_pre.saturating_add(bg).min(255) as u8
+                })
+                .min()
+                .unwrap_or(bg_rgb[0])
+        };
+
+        let max_luma_over_dark = |buf: &[u8]| -> u8 {
+            buf.as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[3] > 0)
+                .map(|px| {
+                    let inv_a = 255.0 / f32::from(px[3]);
+                    let b = (f32::from(px[0]) * inv_a).min(255.0);
+                    let g = (f32::from(px[1]) * inv_a).min(255.0);
+                    let r = (f32::from(px[2]) * inv_a).min(255.0);
+                    (0.2126 * r + 0.7152 * g + 0.0722 * b)
+                        .round()
+                        .clamp(0.0, 255.0) as u8
+                })
+                .max()
+                .unwrap_or(0)
+        };
+
+        for sprite in 0u8..8 {
+            for (label, depth, radius, alpha) in [
+                ("near", DepthLayer::Near, 5.5f32, 200u8),
+                ("mid", DepthLayer::Mid, 3.5f32, 220u8),
+                ("far", DepthLayer::Far, 1.0f32, 140u8),
+            ] {
+                bytes.fill(0);
+                let flake = Flake {
+                    x: 16.0,
+                    y: 16.0,
+                    radius,
+                    alpha,
+                    depth,
+                    sprite,
+                    rotation_rad: 0.0,
+                    flutter_phase_rad: 0.0,
+                };
+                raster.draw(
+                    Frame {
+                        flakes: &[flake],
+                        ..Frame::empty()
+                    },
+                    BgraTarget {
+                        screen,
+                        stride,
+                        bytes: &mut bytes,
+                    },
+                );
+                assert_premul_invariant(&bytes);
+
+                let min_r = min_r_over_bg(&bytes, [255, 255, 255]);
+                assert!(
+                    min_r <= 218,
+                    "sprite {sprite} ({label}, r={radius}, a={alpha}) lacks perimeter contrast over #FFFFFF: min_r={min_r}"
+                );
+
+                if depth != DepthLayer::Far {
+                    let peak_luma = max_luma_over_dark(&bytes);
+                    assert!(
+                        peak_luma >= 238,
+                        "sprite {sprite} ({label}) core too dim over dark background: luma={peak_luma}"
+                    );
+                }
+            }
+        }
+
+        // Verify >= 90% of seeded Mid flakes across sprites, subpixel positions, and rotations
+        // produce adjacent-pixel luma contrast >= 12 over both #FFFFFF and #F3F3F3.
+        for &(bg_name, bg_luma) in &[("#FFFFFF", 255u8), ("#F3F3F3", 243u8)] {
+            let mut legible_count = 0usize;
+            for seed in 0..20usize {
+                bytes.fill(0);
+                let sub = ((seed % 5) as f32) * 0.2;
+                let flake = Flake {
+                    x: 16.0 + sub,
+                    y: 16.0 + sub * 0.7,
+                    radius: 3.0 + ((seed % 3) as f32) * 0.5,
+                    alpha: 215,
+                    depth: DepthLayer::Mid,
+                    sprite: (seed % 8) as u8,
+                    rotation_rad: (seed as f32) * 0.43,
+                    flutter_phase_rad: (seed as f32) * 0.3,
+                };
+                raster.draw(
+                    Frame {
+                        flakes: &[flake],
+                        ..Frame::empty()
+                    },
+                    BgraTarget {
+                        screen,
+                        stride,
+                        bytes: &mut bytes,
+                    },
+                );
+
+                let luma_at = |x: usize, y: usize| -> i16 {
+                    let px = &bytes[y * stride + x * 4..y * stride + x * 4 + 4];
+                    let inv = u16::from(255u8.saturating_sub(px[3]));
+                    let bg = (u16::from(bg_luma) * inv + 127) / 255;
+                    let b = u16::from(px[0]).saturating_add(bg).min(255) as f32;
+                    let g = u16::from(px[1]).saturating_add(bg).min(255) as f32;
+                    let r = u16::from(px[2]).saturating_add(bg).min(255) as f32;
+                    (0.2126 * r + 0.7152 * g + 0.0722 * b).round() as i16
+                };
+
+                let mut max_delta = 0i16;
+                for y in 0..32usize {
+                    for x in 0..32usize {
+                        let here = luma_at(x, y);
+                        if x + 1 < 32 {
+                            max_delta = max_delta.max((here - luma_at(x + 1, y)).abs());
+                        }
+                        if y + 1 < 32 {
+                            max_delta = max_delta.max((here - luma_at(x, y + 1)).abs());
+                        }
+                    }
+                }
+                if max_delta >= 12 {
+                    legible_count += 1;
+                }
+            }
+            assert!(
+                legible_count >= 18,
+                "expected >= 90% of seeded Mid flakes to have >= 12 adjacent luma delta on {bg_name}, got {legible_count}/20"
+            );
+        }
     }
 }

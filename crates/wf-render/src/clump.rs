@@ -7,6 +7,7 @@ use wf_core::{BgraTarget, CascadeClump};
 const COLOR_CENTER: [f64; 3] = [255.0, 255.0, 255.0];
 const COLOR_UPPER_ICE: [f64; 3] = [222.0, 236.0, 252.0];
 const COLOR_UNDERSIDE_ICE: [f64; 3] = [138.0, 176.0, 220.0];
+const COLOR_OUTER_SLATE: [f64; 3] = [88.0, 122.0, 166.0];
 
 #[inline]
 fn lerp_rgb(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
@@ -120,15 +121,22 @@ pub fn draw_cascade_clump(clump: &CascadeClump, target: &mut BgraTarget<'_>) {
                 ((sprite_f * 0.65 + radial_puff * 0.55).min(1.0) * edge_feather * radial_lobe)
                     .clamp(0.0, 1.0);
 
-            let src_a = (mask_f * clump_alpha).round().clamp(0.0, 255.0) as u8;
+            let d = d2.sqrt().clamp(0.0, 1.0);
+            let rim_band = (1.0 - ((d - 0.80).abs() / 0.20).clamp(0.0, 1.0))
+                * (0.22 + 0.34 * underside)
+                * radial_lobe;
+            let combined_f = mask_f.max(rim_band).clamp(0.0, 1.0);
+
+            let src_a = (combined_f * clump_alpha).round().clamp(0.0, 255.0) as u8;
             if src_a == 0 {
                 continue;
             }
 
-            let d = d2.sqrt().clamp(0.0, 1.0);
             let rim_t = d * d * (3.0 - 2.0 * d);
             let rim_rgb = lerp_rgb(COLOR_UPPER_ICE, COLOR_UNDERSIDE_ICE, underside);
-            let rgb = lerp_rgb(COLOR_CENTER, rim_rgb, rim_t);
+            let outer_t = ((d - 0.66) / 0.34).clamp(0.0, 1.0) * (0.35 + 0.65 * underside);
+            let edge_rgb = lerp_rgb(rim_rgb, COLOR_OUTER_SLATE, outer_t);
+            let rgb = lerp_rgb(COLOR_CENTER, edge_rgb, rim_t);
 
             let r_u8 = rgb[0].round().clamp(0.0, 255.0) as u8;
             let g_u8 = rgb[1].round().clamp(0.0, 255.0) as u8;
@@ -366,5 +374,57 @@ mod tests {
             assert_premul_invariant(&bytes[y * stride..pad_start]);
         }
         assert!(bytes[16 * stride + 3] > 0);
+    }
+
+    #[test]
+    fn cascade_clump_remains_legible_when_composited_over_pure_white() {
+        let screen = Rect::new(0, 0, 64, 64);
+        let stride = 64 * 4;
+        let mut bytes = vec![0u8; 64 * stride];
+
+        let clump = CascadeClump {
+            x: 32.0,
+            y: 32.0,
+            radius: 10.0,
+            angle_rad: 0.25,
+            stretch: 1.5,
+            alpha: 220,
+            sprite: 6,
+        };
+        draw_cascade_clump(
+            &clump,
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut bytes,
+            },
+        );
+        assert_premul_invariant(&bytes);
+
+        let center = &bytes[32 * stride + 32 * 4..32 * stride + 32 * 4 + 4];
+        assert!(center[3] > 200);
+        // Center remains near-white (premultiplied R >= A - 10).
+        assert!(
+            center[2] >= center[3].saturating_sub(10),
+            "expected near-white clump center, got BGRA={:?}",
+            center
+        );
+
+        let min_r_over_white = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] > 0)
+            .map(|px| {
+                let r_pre = u16::from(px[2]);
+                let bg = (255u16 * u16::from(255u8.saturating_sub(px[3])) + 127) / 255;
+                r_pre.saturating_add(bg).min(255) as u8
+            })
+            .min()
+            .unwrap_or(255);
+        assert!(
+            min_r_over_white <= 218,
+            "expected readable perimeter contrast over #FFFFFF for CascadeClump, got min_r={min_r_over_white}"
+        );
     }
 }

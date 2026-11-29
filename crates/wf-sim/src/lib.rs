@@ -135,6 +135,7 @@ pub struct Simulation {
     toys: ToysEngine,
     last_cursor: Option<CursorSample>,
     taskbar_spans: Vec<TaskbarSurfaceSpan>,
+    scratch_owner_ids: Vec<WindowId>,
     scratch_span_masses: Vec<u32>,
     scratch_brush_spray: Vec<BrushedParticle>,
     scratch_toy_spray: Vec<ToySprayParticle>,
@@ -192,6 +193,7 @@ impl Simulation {
             toys: ToysEngine::new(),
             last_cursor: None,
             taskbar_spans: Vec::new(),
+            scratch_owner_ids: Vec::new(),
             scratch_span_masses: Vec::new(),
             scratch_brush_spray: Vec::new(),
             scratch_toy_spray: Vec::new(),
@@ -426,23 +428,33 @@ impl Simulation {
 
     /// Applies a physical cursor sample for snow brushing and snowman knock-down.
     pub fn apply_cursor(&mut self, sample: Option<CursorSample>, dt_secs: f32) {
+        if self.apply_cursor_inner(sample, dt_secs) {
+            self.rebuild_frame();
+        }
+    }
+
+    fn apply_cursor_inner(&mut self, sample: Option<CursorSample>, dt_secs: f32) -> bool {
         let prev_cursor = self.last_cursor;
         self.cursor_brush.update_sample(sample, dt_secs);
         self.last_cursor = sample;
         if self.paused {
-            return;
+            return false;
         }
 
+        let mut changed = false;
+
         if self.app_config.cursor_brush_enabled && self.app_config.accumulation_enabled {
-            let mut owner_ids: Vec<WindowId> = self.owners.keys().copied().collect();
-            owner_ids.sort_unstable();
+            self.scratch_owner_ids.clear();
+            self.scratch_owner_ids.extend(self.owners.keys().copied());
+            self.scratch_owner_ids.sort_unstable();
             self.scratch_brush_spray.clear();
-            for owner_id in owner_ids {
+            for idx in 0..self.scratch_owner_ids.len() {
+                let owner_id = self.scratch_owner_ids[idx];
                 if let Some(owner) = self.owners.get_mut(&owner_id) {
                     if owner.moving {
                         continue;
                     }
-                    let _ = self.cursor_brush.brush_drift_columns_with_caps(
+                    let removed = self.cursor_brush.brush_drift_columns_with_caps(
                         owner.rect.left,
                         owner.rect.top,
                         &mut owner.cells,
@@ -450,47 +462,58 @@ impl Simulation {
                         &mut self.rng,
                         &mut self.scratch_brush_spray,
                     );
+                    if removed > 0 {
+                        changed = true;
+                    }
                 }
             }
-            for p in self.scratch_brush_spray.drain(..) {
-                self.detached.push(DetachedFlake {
-                    x: p.x,
-                    y: p.y,
-                    vx: p.vx,
-                    vy: p.vy,
-                    radius: p.radius,
-                    sprite: p.sprite,
-                    alpha: p.alpha,
-                    ttl: p.ttl,
-                    max_ttl: p.max_ttl,
-                });
+            if !self.scratch_brush_spray.is_empty() {
+                changed = true;
+                for p in self.scratch_brush_spray.drain(..) {
+                    self.detached.push(DetachedFlake {
+                        x: p.x,
+                        y: p.y,
+                        vx: p.vx,
+                        vy: p.vy,
+                        radius: p.radius,
+                        sprite: p.sprite,
+                        alpha: p.alpha,
+                        ttl: p.ttl,
+                        max_ttl: p.max_ttl,
+                    });
+                }
             }
         }
 
         if self.app_config.toys_enabled {
             self.scratch_toy_spray.clear();
-            let _ = self.toys.apply_cursor_knock(
+            if self.toys.apply_cursor_knock(
                 sample,
                 prev_cursor,
                 &mut self.rng,
                 &mut self.scratch_toy_spray,
-            );
-            for p in self.scratch_toy_spray.drain(..) {
-                self.detached.push(DetachedFlake {
-                    x: p.x,
-                    y: p.y,
-                    vx: p.vx,
-                    vy: p.vy,
-                    radius: p.radius,
-                    sprite: p.sprite,
-                    alpha: p.alpha,
-                    ttl: p.ttl,
-                    max_ttl: p.max_ttl,
-                });
+            ) {
+                changed = true;
+            }
+            if !self.scratch_toy_spray.is_empty() {
+                changed = true;
+                for p in self.scratch_toy_spray.drain(..) {
+                    self.detached.push(DetachedFlake {
+                        x: p.x,
+                        y: p.y,
+                        vx: p.vx,
+                        vy: p.vy,
+                        radius: p.radius,
+                        sprite: p.sprite,
+                        alpha: p.alpha,
+                        ttl: p.ttl,
+                        max_ttl: p.max_ttl,
+                    });
+                }
             }
         }
 
-        self.rebuild_frame();
+        changed
     }
 
     /// Pauses or resumes the simulation.
@@ -1119,7 +1142,7 @@ impl Simulation {
         let cursor = effective_scene.cursor;
         self.last_effective_scene = Some(effective_scene);
         if let Some(cursor) = cursor {
-            self.apply_cursor(Some(cursor), dt);
+            let _ = self.apply_cursor_inner(Some(cursor), dt);
         }
         if !self.paused && self.config.auto_spawn {
             self.sync_ambient_population();
@@ -1199,22 +1222,12 @@ impl Simulation {
             for (owner_id, hit_x, mass) in landed_hits {
                 if let Some(owner) = self.owners.get_mut(&owner_id) {
                     let ledge_y = owner.rect.top;
-                    let left = owner.rect.left;
-                    let max_x = owner.rect.right.saturating_sub(1).max(left);
-                    let deposits = usize::from((mass / 6).clamp(2, 14));
-                    for dep_idx in 0..deposits {
-                        if self.config.auto_spawn {
-                            let jitter = if dep_idx == 0 {
-                                0
-                            } else {
-                                (self.rng.range_usize(9) as i32) - 4
-                            };
-                            let dep_x = hit_x.saturating_add(jitter).clamp(left, max_x);
-                            deposit_live_snow_pillow(owner, dep_x);
-                        } else {
-                            deposit_and_relax(owner, hit_x);
-                        }
-                    }
+                    deposit_clump_mass_and_relax(
+                        owner,
+                        hit_x,
+                        u32::from(mass),
+                        self.config.auto_spawn,
+                    );
                     if self.detached.len() < 400 {
                         let splash_count = if mass >= 10 { 3 } else { 2 };
                         for s_idx in 0..splash_count {
@@ -2206,61 +2219,58 @@ fn reconcile_jitter_stash_on_resize(
     pruned
 }
 
+const STATIC_PUFF: [(isize, u8); 5] = [(0, 3), (-1, 2), (1, 2), (-2, 1), (2, 1)];
+const PILLOW_PUFF: [(isize, u8); 23] = [
+    (0, 3),
+    (-1, 3),
+    (1, 3),
+    (-2, 3),
+    (2, 3),
+    (-3, 2),
+    (3, 2),
+    (-4, 2),
+    (4, 2),
+    (-5, 2),
+    (5, 2),
+    (-6, 1),
+    (6, 1),
+    (-7, 1),
+    (7, 1),
+    (-8, 1),
+    (8, 1),
+    (-9, 1),
+    (9, 1),
+    (-10, 1),
+    (10, 1),
+    (-11, 1),
+    (11, 1),
+];
+
 fn deposit_and_relax(owner: &mut OwnerPile, hit_x: i32) {
-    const STATIC_PUFF: [(isize, u8); 5] = [(0, 3), (-1, 2), (1, 2), (-2, 1), (2, 1)];
     deposit_profile_and_relax(owner, hit_x, &STATIC_PUFF, 10, 3, false);
 }
 
 fn deposit_live_snow_pillow(owner: &mut OwnerPile, hit_x: i32) {
-    const PILLOW_PUFF: [(isize, u8); 23] = [
-        (0, 3),
-        (-1, 3),
-        (1, 3),
-        (-2, 3),
-        (2, 3),
-        (-3, 2),
-        (3, 2),
-        (-4, 2),
-        (4, 2),
-        (-5, 2),
-        (5, 2),
-        (-6, 1),
-        (6, 1),
-        (-7, 1),
-        (7, 1),
-        (-8, 1),
-        (8, 1),
-        (-9, 1),
-        (9, 1),
-        (-10, 1),
-        (10, 1),
-        (-11, 1),
-        (11, 1),
-    ];
     deposit_profile_and_relax(owner, hit_x, &PILLOW_PUFF, 34, 8, true);
 }
 
-fn deposit_profile_and_relax(
-    owner: &mut OwnerPile,
+fn find_contiguous_exposed_run(
+    owner: &OwnerPile,
     hit_x: i32,
-    profile: &[(isize, u8)],
     relax_radius: usize,
-    relax_passes: usize,
-    smooth_curvature: bool,
-) {
+) -> Option<(usize, usize, usize)> {
     if owner.cells.is_empty() || owner.cells.len() != owner.caps.len() {
-        return;
+        return None;
     }
     let hit_rel = i64::from(hit_x) - i64::from(owner.rect.left);
     if hit_rel < 0 || hit_rel >= owner.cells.len() as i64 {
-        return;
+        return None;
     }
     let center = hit_rel as usize;
     if owner.caps[center] == 0 {
-        return;
+        return None;
     }
 
-    // Relax only across contiguous exposed columns within the relaxation window.
     let min_scan = center.saturating_sub(relax_radius);
     let max_scan = (center + relax_radius + 1).min(owner.caps.len());
     let mut run_start = center;
@@ -2271,16 +2281,18 @@ fn deposit_profile_and_relax(
     while run_end < max_scan && owner.caps[run_end] > 0 {
         run_end += 1;
     }
+    Some((center, run_start, run_end))
+}
 
-    for &(offset, amount) in profile {
-        let pos = center as isize + offset;
-        if pos >= run_start as isize && pos < run_end as isize {
-            let idx = pos as usize;
-            let cap = owner.caps[idx];
-            owner.cells[idx] = owner.cells[idx].saturating_add(amount).min(cap);
-        }
-    }
-
+fn relax_exposed_window(
+    owner: &mut OwnerPile,
+    center: usize,
+    run_start: usize,
+    run_end: usize,
+    relax_radius: usize,
+    relax_passes: usize,
+    smooth_curvature: bool,
+) {
     let relax_start = center.saturating_sub(relax_radius).max(run_start);
     let relax_end = (center + relax_radius + 1).min(run_end);
     if relax_end.saturating_sub(relax_start) < 2 {
@@ -2294,6 +2306,99 @@ fn deposit_profile_and_relax(
             relax_repose_pass(&mut owner.cells, &owner.caps, relax_start, relax_end);
         }
     }
+}
+
+fn deposit_clump_mass_and_relax(
+    owner: &mut OwnerPile,
+    hit_x: i32,
+    mass: u32,
+    smooth_curvature: bool,
+) {
+    if mass == 0 {
+        return;
+    }
+    let (profile, relax_radius, relax_passes): (&[(isize, u8)], usize, usize) = if smooth_curvature
+    {
+        (&PILLOW_PUFF, 28, 5)
+    } else {
+        (&STATIC_PUFF, 10, 3)
+    };
+    let Some((center, run_start, run_end)) =
+        find_contiguous_exposed_run(owner, hit_x, relax_radius)
+    else {
+        return;
+    };
+
+    let mut remaining = mass;
+    while remaining > 0 {
+        let mut added_any = false;
+        for &(offset, step_weight) in profile {
+            if remaining == 0 {
+                break;
+            }
+            let pos = center as isize + offset;
+            if pos >= run_start as isize && pos < run_end as isize {
+                let idx = pos as usize;
+                let cap = owner.caps[idx];
+                let room = cap.saturating_sub(owner.cells[idx]);
+                if room > 0 {
+                    let want = u32::from(step_weight).min(remaining).min(u32::from(room)) as u8;
+                    if want > 0 {
+                        owner.cells[idx] += want;
+                        remaining -= u32::from(want);
+                        added_any = true;
+                    }
+                }
+            }
+        }
+        if !added_any {
+            break;
+        }
+    }
+
+    relax_exposed_window(
+        owner,
+        center,
+        run_start,
+        run_end,
+        relax_radius,
+        relax_passes,
+        smooth_curvature,
+    );
+}
+
+fn deposit_profile_and_relax(
+    owner: &mut OwnerPile,
+    hit_x: i32,
+    profile: &[(isize, u8)],
+    relax_radius: usize,
+    relax_passes: usize,
+    smooth_curvature: bool,
+) {
+    let Some((center, run_start, run_end)) =
+        find_contiguous_exposed_run(owner, hit_x, relax_radius)
+    else {
+        return;
+    };
+
+    for &(offset, amount) in profile {
+        let pos = center as isize + offset;
+        if pos >= run_start as isize && pos < run_end as isize {
+            let idx = pos as usize;
+            let cap = owner.caps[idx];
+            owner.cells[idx] = owner.cells[idx].saturating_add(amount).min(cap);
+        }
+    }
+
+    relax_exposed_window(
+        owner,
+        center,
+        run_start,
+        run_end,
+        relax_radius,
+        relax_passes,
+        smooth_curvature,
+    );
 }
 
 fn relax_repose_pass(cells: &mut [u8], caps: &[u8], start: usize, end: usize) {
@@ -5938,6 +6043,82 @@ mod tests {
                 .last()
                 .is_some_and(|d| d.x < 625.0 && d.vx < -25.0),
             "expected detached snow to drift strongly with -0.9 wind"
+        );
+    }
+
+    #[test]
+    fn closed_pile_cascade_landing_conserves_released_mass_without_amplification() {
+        let cfg = AppConfig {
+            accumulation_enabled: true,
+            melt_speed: 0.0,
+            wind: 0.0,
+            snow_depth: 2.0,
+            ..AppConfig::default()
+        };
+
+        let mut sim = Simulation::with_config(
+            0xCA5C_ADEC,
+            SimConfig {
+                auto_spawn: false,
+                ..SimConfig::default()
+            },
+        );
+        sim.apply_config(cfg);
+
+        let upper = WindowId(101);
+        let lower = WindowId(102);
+        let scene_both = Scene {
+            monitors: vec![Rect::new(0, 0, 1280, 720)],
+            surfaces: vec![
+                WindowSurface::app(upper, Rect::new(360, 180, 760, 320), true),
+                WindowSurface::app(lower, Rect::new(160, 480, 1120, 660), true),
+            ],
+            cursor: None,
+        };
+        sim.apply_scene_with_dt(scene_both, 1.0 / 30.0);
+
+        let upper_owner = sim.owners.get_mut(&upper).expect("upper owner present");
+        let released_mass: u32 = 400 * 10;
+        upper_owner.cells.fill(10);
+        assert_eq!(
+            upper_owner.cells.iter().map(|&h| u32::from(h)).sum::<u32>(),
+            released_mass
+        );
+
+        let scene_closed = Scene {
+            monitors: vec![Rect::new(0, 0, 1280, 720)],
+            surfaces: vec![WindowSurface::app(
+                lower,
+                Rect::new(160, 480, 1120, 660),
+                true,
+            )],
+            cursor: None,
+        };
+        sim.apply_scene_with_dt(scene_closed, 1.0 / 30.0);
+        assert!(sim.clump_count() >= 4);
+
+        let mut landings_observed = Vec::new();
+        for tick in 0..180 {
+            let prev_mass: u32 = sim.owners[&lower].cells.iter().map(|&h| u32::from(h)).sum();
+            sim.step(1.0 / 30.0);
+            let next_mass: u32 = sim.owners[&lower].cells.iter().map(|&h| u32::from(h)).sum();
+            if next_mass > prev_mass {
+                landings_observed.push(tick);
+            }
+            if sim.clump_count() == 0 {
+                break;
+            }
+        }
+        assert_eq!(sim.clump_count(), 0, "all clumps should finish falling");
+
+        let landed_mass: u32 = sim.owners[&lower].cells.iter().map(|&h| u32::from(h)).sum();
+        assert!(
+            landed_mass > 0 && landed_mass <= released_mass,
+            "expected conserved mass (0 < landed <= {released_mass}), got landed={landed_mass}"
+        );
+        assert!(
+            landings_observed.len() >= 2,
+            "expected staggered clump impact ticks onto lower ledge, got {landings_observed:?}"
         );
     }
 }
