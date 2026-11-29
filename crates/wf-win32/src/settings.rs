@@ -3,7 +3,7 @@
 use wf_core::config::{
     DEFAULT_FLAKE_SIZE, DEFAULT_FROST_VIGNETTE, DEFAULT_MELT_SPEED, DEFAULT_SNOW_DEPTH,
 };
-use wf_core::{BatteryMode, Rect, WeatherPreset, WinterTheme};
+use wf_core::{BatteryMode, Rect, WeatherPreset, WindMode, WinterTheme};
 
 const BATTERY_MODES: [BatteryMode; 3] = [
     BatteryMode::AutoThrottle,
@@ -145,6 +145,16 @@ pub fn theme_from_combo_index(idx: usize) -> Option<WinterTheme> {
     WinterTheme::ALL.get(idx).copied()
 }
 
+/// Returns the combo-box index for `mode` within [`WindMode::ALL`].
+pub fn combo_index_for_wind_mode(mode: WindMode) -> usize {
+    WindMode::ALL.iter().position(|&m| m == mode).unwrap_or(2)
+}
+
+/// Resolves a [`WindMode`] from a combo-box selection index.
+pub fn wind_mode_from_combo_index(idx: usize) -> Option<WindMode> {
+    WindMode::ALL.get(idx).copied()
+}
+
 /// Returns the combo-box index for `mode`.
 pub fn combo_index_for_battery_mode(mode: BatteryMode) -> usize {
     match mode {
@@ -237,7 +247,7 @@ mod imp {
     use std::ffi::c_void;
     use std::sync::Once;
 
-    use wf_core::{AppConfig, BatteryMode, Command, Rect, WeatherPreset, WinterTheme};
+    use wf_core::{AppConfig, BatteryMode, Command, Rect, WeatherPreset, WindMode, WinterTheme};
     use windows::Win32::Foundation::{
         COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WIN32_ERROR, WPARAM,
     };
@@ -277,18 +287,19 @@ mod imp {
     use super::{
         BATTERY_MODES, battery_mode_from_combo_index, clamp_window_rect_to_work_area,
         combo_index_for_battery_mode, combo_index_for_preset, combo_index_for_theme,
-        fit_layout_dpi_to_work_area, flake_size_to_slider, format_intensity_percent,
-        format_percent_clamped, format_wind_percent, frost_vignette_to_slider, intensity_to_slider,
-        is_dark_theme_reg_value, melt_speed_to_slider, preset_from_combo_index, scale_dpi,
-        slider_to_flake_size, slider_to_frost_vignette, slider_to_intensity, slider_to_melt_speed,
-        slider_to_snow_depth, slider_to_wind, snow_depth_to_slider, theme_from_combo_index,
+        combo_index_for_wind_mode, fit_layout_dpi_to_work_area, flake_size_to_slider,
+        format_intensity_percent, format_percent_clamped, format_wind_percent,
+        frost_vignette_to_slider, intensity_to_slider, is_dark_theme_reg_value,
+        melt_speed_to_slider, preset_from_combo_index, scale_dpi, slider_to_flake_size,
+        slider_to_frost_vignette, slider_to_intensity, slider_to_melt_speed, slider_to_snow_depth,
+        slider_to_wind, snow_depth_to_slider, theme_from_combo_index, wind_mode_from_combo_index,
         wind_to_slider,
     };
     use crate::error::Win32Error;
 
     const SETTINGS_CLASS_NAME: PCWSTR = w!("WindowFrostSettingsClass");
     const CLIENT_WIDTH_96: i32 = 500;
-    const CLIENT_HEIGHT_96: i32 = 472;
+    const CLIENT_HEIGHT_96: i32 = 490;
 
     const ID_PRESET_COMBO: u16 = 101;
     const ID_THEME_COMBO: u16 = 102;
@@ -317,6 +328,7 @@ mod imp {
     const ID_BTN_CLEAR: u16 = 125;
     const ID_BTN_PAUSE: u16 = 126;
     const ID_BTN_CLOSE: u16 = 127;
+    const ID_WIND_MODE_COMBO: u16 = 128;
     /// Dialog cancel command ID (`IDCANCEL`), sent by `IsDialogMessageW` on Escape.
     const ID_DIALOG_CANCEL: u16 = 2;
 
@@ -333,6 +345,7 @@ mod imp {
     const ID_LBL_MELT_SPEED: u16 = 211;
     const ID_LBL_FROST_VIGNETTE: u16 = 212;
     const ID_LBL_BATTERY: u16 = 213;
+    const ID_LBL_WIND_MODE: u16 = 214;
 
     const BST_UNCHECKED_VAL: usize = 0;
     const BST_CHECKED_VAL: usize = 1;
@@ -485,6 +498,7 @@ mod imp {
         let combo_controls = [
             controls.preset_combo,
             controls.theme_combo,
+            controls.wind_mode_combo,
             controls.battery_combo,
         ];
         set_theme_for_controls(&combo_controls, combo_theme, PCWSTR::null());
@@ -515,6 +529,8 @@ mod imp {
         preset_combo: HWND,
         lbl_theme: HWND,
         theme_combo: HWND,
+        lbl_wind_mode: HWND,
+        wind_mode_combo: HWND,
         hdr_snow: HWND,
         lbl_intensity: HWND,
         intensity_slider: HWND,
@@ -566,12 +582,14 @@ mod imp {
             !hwnd.0.is_null() && self.section_headings().contains(&hwnd)
         }
 
-        fn regular_hwnds(self) -> [HWND; 36] {
+        fn regular_hwnds(self) -> [HWND; 38] {
             [
                 self.lbl_preset,
                 self.preset_combo,
                 self.lbl_theme,
                 self.theme_combo,
+                self.lbl_wind_mode,
+                self.wind_mode_combo,
                 self.lbl_intensity,
                 self.intensity_slider,
                 self.intensity_value,
@@ -722,70 +740,72 @@ mod imp {
         set_control_rect(controls.preset_combo, 152, 30, 332, 160, dpi);
         set_control_rect(controls.lbl_theme, 16, 61, 128, 18, dpi);
         set_control_rect(controls.theme_combo, 152, 58, 332, 160, dpi);
+        set_control_rect(controls.lbl_wind_mode, 16, 89, 128, 18, dpi);
+        set_control_rect(controls.wind_mode_combo, 152, 86, 332, 160, dpi);
 
-        set_control_rect(controls.hdr_snow, 16, 88, 468, 16, dpi);
+        set_control_rect(controls.hdr_snow, 16, 114, 468, 16, dpi);
         layout_slider_row(
             controls.lbl_intensity,
             controls.intensity_slider,
             controls.intensity_value,
-            108,
+            132,
             dpi,
         );
         layout_slider_row(
             controls.lbl_wind,
             controls.wind_slider,
             controls.wind_value,
-            133,
+            156,
             dpi,
         );
         layout_slider_row(
             controls.lbl_flake_size,
             controls.flake_size_slider,
             controls.flake_size_value,
-            158,
+            180,
             dpi,
         );
         layout_slider_row(
             controls.lbl_snow_depth,
             controls.snow_depth_slider,
             controls.snow_depth_value,
-            183,
+            204,
             dpi,
         );
         layout_slider_row(
             controls.lbl_melt_speed,
             controls.melt_speed_slider,
             controls.melt_speed_value,
-            208,
+            228,
             dpi,
         );
         layout_slider_row(
             controls.lbl_frost_vignette,
             controls.frost_vignette_slider,
             controls.frost_vignette_value,
-            233,
+            252,
             dpi,
         );
 
-        set_control_rect(controls.hdr_features, 16, 264, 468, 16, dpi);
-        set_control_rect(controls.chk_accumulation, 16, 284, 228, 20, dpi);
-        set_control_rect(controls.chk_taskbar_snow, 256, 284, 228, 20, dpi);
-        set_control_rect(controls.chk_cursor_brush, 16, 307, 228, 20, dpi);
-        set_control_rect(controls.chk_icicles, 256, 307, 228, 20, dpi);
-        set_control_rect(controls.chk_toys, 16, 330, 228, 20, dpi);
-        set_control_rect(controls.chk_startup, 256, 330, 228, 20, dpi);
+        set_control_rect(controls.hdr_features, 16, 282, 468, 16, dpi);
+        set_control_rect(controls.chk_accumulation, 16, 301, 228, 20, dpi);
+        set_control_rect(controls.chk_taskbar_snow, 256, 301, 228, 20, dpi);
+        set_control_rect(controls.chk_cursor_brush, 16, 323, 228, 20, dpi);
+        set_control_rect(controls.chk_icicles, 256, 323, 228, 20, dpi);
+        set_control_rect(controls.chk_toys, 16, 345, 228, 20, dpi);
+        set_control_rect(controls.chk_startup, 256, 345, 228, 20, dpi);
 
-        set_control_rect(controls.hdr_actions, 16, 358, 468, 16, dpi);
-        set_control_rect(controls.lbl_battery, 16, 381, 128, 18, dpi);
-        set_control_rect(controls.battery_combo, 152, 378, 332, 140, dpi);
+        set_control_rect(controls.hdr_actions, 16, 371, 468, 16, dpi);
+        set_control_rect(controls.lbl_battery, 16, 393, 128, 18, dpi);
+        set_control_rect(controls.battery_combo, 152, 390, 332, 140, dpi);
 
-        set_control_rect(controls.btn_snowplow, 16, 408, 148, 26, dpi);
-        set_control_rect(controls.btn_snowman, 174, 408, 148, 26, dpi);
-        set_control_rect(controls.btn_shake, 332, 408, 152, 26, dpi);
+        set_control_rect(controls.btn_snowplow, 16, 420, 148, 26, dpi);
+        set_control_rect(controls.btn_snowman, 174, 420, 148, 26, dpi);
+        set_control_rect(controls.btn_shake, 332, 420, 152, 26, dpi);
 
-        set_control_rect(controls.btn_clear, 16, 438, 120, 26, dpi);
-        set_control_rect(controls.btn_pause, 146, 438, 152, 26, dpi);
-        set_control_rect(controls.btn_close, 392, 438, 92, 26, dpi);
+        set_control_rect(controls.btn_clear, 16, 452, 120, 26, dpi);
+        set_control_rect(controls.btn_pause, 146, 452, 152, 26, dpi);
+        set_control_rect(controls.btn_close, 392, 452, 92, 26, dpi);
     }
 
     fn set_window_text_str(hwnd: HWND, text: &str) {
@@ -988,6 +1008,26 @@ mod imp {
         )?;
         for theme in WinterTheme::ALL {
             add_combo_item(theme_combo, theme.label());
+        }
+
+        let lbl_wind_mode = create_child(
+            parent,
+            hinstance,
+            w!("STATIC"),
+            w!("Wind Mode:"),
+            0,
+            ID_LBL_WIND_MODE,
+        )?;
+        let wind_mode_combo = create_child(
+            parent,
+            hinstance,
+            w!("COMBOBOX"),
+            w!(""),
+            CBS_DROPDOWNLIST as u32 | WS_TABSTOP.0 | WS_VSCROLL.0,
+            ID_WIND_MODE_COMBO,
+        )?;
+        for mode in WindMode::ALL {
+            add_combo_item(wind_mode_combo, mode.label());
         }
 
         let hdr_snow = create_child(
@@ -1226,6 +1266,8 @@ mod imp {
             preset_combo,
             lbl_theme,
             theme_combo,
+            lbl_wind_mode,
+            wind_mode_combo,
             hdr_snow,
             lbl_intensity,
             intensity_slider,
@@ -1275,6 +1317,10 @@ mod imp {
 
         set_combo_selection(controls.preset_combo, combo_index_for_preset(cfg.preset));
         set_combo_selection(controls.theme_combo, combo_index_for_theme(cfg.theme));
+        set_combo_selection(
+            controls.wind_mode_combo,
+            combo_index_for_wind_mode(cfg.wind_mode),
+        );
 
         let intensity_pos = intensity_to_slider(cfg.intensity);
         set_trackbar_pos(controls.intensity_slider, intensity_pos);
@@ -1370,6 +1416,11 @@ mod imp {
                 read_combo_cursel(controls.theme_combo)
                     .and_then(theme_from_combo_index)
                     .map(Command::SetTheme)
+            }
+            ID_WIND_MODE_COMBO if notif == CBN_SELCHANGE as u16 => {
+                read_combo_cursel(controls.wind_mode_combo)
+                    .and_then(wind_mode_from_combo_index)
+                    .map(Command::SetWindMode)
             }
             ID_BATTERY_COMBO if notif == CBN_SELCHANGE as u16 => {
                 read_combo_cursel(controls.battery_combo)
@@ -2142,7 +2193,7 @@ impl SettingsWindow {
 
 #[cfg(test)]
 mod tests {
-    use wf_core::{BatteryMode, Rect, WeatherPreset, WinterTheme};
+    use wf_core::{BatteryMode, Rect, WeatherPreset, WindMode, WinterTheme};
 
     use super::{
         SettingsWindow, battery_mode_from_combo_index, clamp_window_rect_to_work_area,
@@ -2264,6 +2315,19 @@ mod tests {
         }
         assert_eq!(theme_from_combo_index(WinterTheme::ALL.len()), None);
         assert_eq!(theme_from_combo_index(usize::MAX), None);
+    }
+
+    #[test]
+    fn wind_mode_combo_mapping_round_trips_all_modes() {
+        use super::{combo_index_for_wind_mode, wind_mode_from_combo_index};
+
+        for (expected_idx, &mode) in WindMode::ALL.iter().enumerate() {
+            let idx = combo_index_for_wind_mode(mode);
+            assert_eq!(idx, expected_idx);
+            assert_eq!(wind_mode_from_combo_index(idx), Some(mode));
+        }
+        assert_eq!(wind_mode_from_combo_index(WindMode::ALL.len()), None);
+        assert_eq!(wind_mode_from_combo_index(usize::MAX), None);
     }
 
     #[test]

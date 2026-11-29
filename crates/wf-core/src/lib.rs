@@ -6,7 +6,9 @@ pub mod frame;
 pub mod scene;
 
 pub use command::{COMMAND_CATALOG, Command, CommandMeta, CommandOutcome, HostAction};
-pub use config::{AppConfig, BatteryMode, CONFIG_SCHEMA_VERSION, WeatherPreset, WinterTheme};
+pub use config::{
+    AppConfig, BatteryMode, CONFIG_SCHEMA_VERSION, WeatherPreset, WindMode, WinterTheme,
+};
 pub use frame::{
     CascadeClump, DepthLayer, DirtyRegionState, DriftSegment, Facing, FallingShard, Flake, Frame,
     Icicle, SnowmanPose, SnowmanState, SnowplowPose, SnowplowState,

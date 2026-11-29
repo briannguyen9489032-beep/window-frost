@@ -1,6 +1,6 @@
 //! Unified command enum and metadata connecting GUI, config, CLI, and simulation.
 
-use crate::config::{AppConfig, BatteryMode, WeatherPreset, WinterTheme};
+use crate::config::{AppConfig, BatteryMode, WeatherPreset, WindMode, WinterTheme};
 
 /// Canonical user and automation commands for Window Frost.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -9,6 +9,7 @@ pub enum Command {
     SetTheme(WinterTheme),
     SetIntensity(f32),
     SetWind(f32),
+    SetWindMode(WindMode),
     SetFlakeSize(f32),
     SetSnowDepth(f32),
     SetMeltSpeed(f32),
@@ -73,6 +74,11 @@ pub const COMMAND_CATALOG: &[CommandMeta] = &[
     CommandMeta {
         id: "snow.wind",
         label: "Set Wind Strength",
+        persistent: true,
+    },
+    CommandMeta {
+        id: "snow.wind_mode",
+        label: "Set Wind Mode",
         persistent: true,
     },
     CommandMeta {
@@ -175,24 +181,25 @@ impl Command {
             Self::SetTheme(_) => 1,
             Self::SetIntensity(_) => 2,
             Self::SetWind(_) => 3,
-            Self::SetFlakeSize(_) => 4,
-            Self::SetSnowDepth(_) => 5,
-            Self::SetMeltSpeed(_) => 6,
-            Self::SetFrostVignette(_) => 7,
-            Self::SetAccumulationEnabled(_) => 8,
-            Self::SetIciclesEnabled(_) => 9,
-            Self::SetCursorBrushEnabled(_) => 10,
-            Self::SetTaskbarSnowEnabled(_) => 11,
-            Self::SetToysEnabled(_) => 12,
-            Self::SetBatteryMode(_) => 13,
-            Self::TriggerSnowplow => 14,
-            Self::TriggerSnowman => 15,
-            Self::ShakeAllSnow => 16,
-            Self::ClearSnow => 17,
-            Self::TogglePause => 18,
-            Self::SetStartupEnabled(_) => 19,
-            Self::OpenSettings => 20,
-            Self::Quit => 21,
+            Self::SetWindMode(_) => 4,
+            Self::SetFlakeSize(_) => 5,
+            Self::SetSnowDepth(_) => 6,
+            Self::SetMeltSpeed(_) => 7,
+            Self::SetFrostVignette(_) => 8,
+            Self::SetAccumulationEnabled(_) => 9,
+            Self::SetIciclesEnabled(_) => 10,
+            Self::SetCursorBrushEnabled(_) => 11,
+            Self::SetTaskbarSnowEnabled(_) => 12,
+            Self::SetToysEnabled(_) => 13,
+            Self::SetBatteryMode(_) => 14,
+            Self::TriggerSnowplow => 15,
+            Self::TriggerSnowman => 16,
+            Self::ShakeAllSnow => 17,
+            Self::ClearSnow => 18,
+            Self::TogglePause => 19,
+            Self::SetStartupEnabled(_) => 20,
+            Self::OpenSettings => 21,
+            Self::Quit => 22,
         };
         &COMMAND_CATALOG[idx]
     }
@@ -205,12 +212,15 @@ impl AppConfig {
             Command::SetPreset(preset) => {
                 let next_intensity = preset.default_intensity();
                 let next_wind = preset.default_wind();
+                let next_wind_mode = preset.default_wind_mode();
                 let changed = self.preset != preset
                     || (self.intensity - next_intensity).abs() > f32::EPSILON
-                    || (self.wind - next_wind).abs() > f32::EPSILON;
+                    || (self.wind - next_wind).abs() > f32::EPSILON
+                    || self.wind_mode != next_wind_mode;
                 self.preset = preset;
                 self.intensity = next_intensity;
                 self.wind = next_wind;
+                self.wind_mode = next_wind_mode;
                 CommandOutcome {
                     config_changed: changed,
                     host_action: changed.then_some(HostAction::PersistConfig),
@@ -243,6 +253,14 @@ impl AppConfig {
                 let clamped = value.clamp(-1.0, 1.0);
                 let changed = (self.wind - clamped).abs() > f32::EPSILON;
                 self.wind = clamped;
+                CommandOutcome {
+                    config_changed: changed,
+                    host_action: changed.then_some(HostAction::PersistConfig),
+                }
+            }
+            Command::SetWindMode(mode) => {
+                let changed = self.wind_mode != mode;
+                self.wind_mode = mode;
                 CommandOutcome {
                     config_changed: changed,
                     host_action: changed.then_some(HostAction::PersistConfig),
@@ -372,7 +390,7 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::{COMMAND_CATALOG, Command, HostAction};
-    use crate::config::{AppConfig, BatteryMode, WeatherPreset, WinterTheme};
+    use crate::config::{AppConfig, BatteryMode, WeatherPreset, WindMode, WinterTheme};
 
     #[test]
     fn command_catalog_covers_all_variants() {
@@ -381,6 +399,7 @@ mod tests {
             Command::SetTheme(WinterTheme::ArcticAurora),
             Command::SetIntensity(0.7),
             Command::SetWind(-0.2),
+            Command::SetWindMode(WindMode::Swirling),
             Command::SetFlakeSize(1.5),
             Command::SetSnowDepth(1.6),
             Command::SetMeltSpeed(0.5),
@@ -415,6 +434,12 @@ mod tests {
         assert_eq!(preset_out.host_action, Some(HostAction::PersistConfig));
         assert_eq!(cfg.intensity, WeatherPreset::Blizzard.default_intensity());
         assert_eq!(cfg.wind, WeatherPreset::Blizzard.default_wind());
+        assert_eq!(cfg.wind_mode, WindMode::Swirling);
+
+        let calm_mode = cfg.apply_command(Command::SetWindMode(WindMode::Calm));
+        assert!(calm_mode.config_changed);
+        assert_eq!(calm_mode.host_action, Some(HostAction::PersistConfig));
+        assert_eq!(cfg.wind_mode, WindMode::Calm);
 
         let nan_out = cfg.apply_command(Command::SetIntensity(f32::NAN));
         assert!(!nan_out.config_changed);

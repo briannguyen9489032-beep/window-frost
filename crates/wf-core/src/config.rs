@@ -74,6 +74,67 @@ impl WeatherPreset {
             Self::Blizzard => 0.80,
         }
     }
+
+    /// Default [`WindMode`] paired with this weather preset.
+    pub const fn default_wind_mode(self) -> WindMode {
+        match self {
+            Self::LightFlurry => WindMode::Calm,
+            Self::GentleSnow => WindMode::Steady,
+            Self::WinterStorm => WindMode::Gusty,
+            Self::Blizzard => WindMode::Swirling,
+        }
+    }
+}
+
+/// Qualitative wind turbulence and gust behavior mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum WindMode {
+    Calm,
+    Steady,
+    #[default]
+    Gusty,
+    Swirling,
+}
+
+impl WindMode {
+    /// All wind modes in menu/UI display order.
+    pub const ALL: [WindMode; 4] = [
+        WindMode::Calm,
+        WindMode::Steady,
+        WindMode::Gusty,
+        WindMode::Swirling,
+    ];
+
+    /// Stable machine identifier used in JSON persistence and CLI arguments.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Calm => "calm",
+            Self::Steady => "steady",
+            Self::Gusty => "gusty",
+            Self::Swirling => "swirling",
+        }
+    }
+
+    /// Human-readable English label for UI controls.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Calm => "Calm",
+            Self::Steady => "Steady Breeze",
+            Self::Gusty => "Gusty Squall",
+            Self::Swirling => "Swirling Blizzard",
+        }
+    }
+
+    /// Parses a wind mode identifier, returning `None` for unknown values.
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "calm" => Some(Self::Calm),
+            "steady" => Some(Self::Steady),
+            "gusty" => Some(Self::Gusty),
+            "swirling" => Some(Self::Swirling),
+            _ => None,
+        }
+    }
 }
 
 /// Power-saving policy when running on battery power.
@@ -179,6 +240,7 @@ pub struct AppConfig {
     pub theme: WinterTheme,
     pub intensity: f32,
     pub wind: f32,
+    pub wind_mode: WindMode,
     pub flake_size: f32,
     pub snow_depth: f32,
     pub melt_speed: f32,
@@ -201,6 +263,7 @@ impl Default for AppConfig {
             theme: WinterTheme::default(),
             intensity: preset.default_intensity(),
             wind: preset.default_wind(),
+            wind_mode: preset.default_wind_mode(),
             flake_size: DEFAULT_FLAKE_SIZE,
             snow_depth: DEFAULT_SNOW_DEPTH,
             melt_speed: DEFAULT_MELT_SPEED,
@@ -264,6 +327,7 @@ impl AppConfig {
                 "  \"theme\": \"{}\",\n",
                 "  \"intensity\": {:.4},\n",
                 "  \"wind\": {:.4},\n",
+                "  \"wind_mode\": \"{}\",\n",
                 "  \"flake_size\": {:.4},\n",
                 "  \"snow_depth\": {:.4},\n",
                 "  \"melt_speed\": {:.4},\n",
@@ -282,6 +346,7 @@ impl AppConfig {
             cfg.theme.id(),
             cfg.intensity,
             cfg.wind,
+            cfg.wind_mode.id(),
             cfg.flake_size,
             cfg.snow_depth,
             cfg.melt_speed,
@@ -304,6 +369,7 @@ impl AppConfig {
 
         let mut cfg = Self::default();
         let mut saw_version = false;
+        let mut saw_wind_mode = false;
 
         for (key, val) in entries {
             match (key.as_ref(), val) {
@@ -320,6 +386,9 @@ impl AppConfig {
                 ("preset", JsonVal::Str(s)) => {
                     if let Some(p) = WeatherPreset::from_id(s.as_ref()) {
                         cfg.preset = p;
+                        if !saw_wind_mode {
+                            cfg.wind_mode = p.default_wind_mode();
+                        }
                     }
                 }
                 ("theme", JsonVal::Str(s)) => {
@@ -335,6 +404,12 @@ impl AppConfig {
                 ("wind", JsonVal::Num(n)) => {
                     if n.is_finite() {
                         cfg.wind = n;
+                    }
+                }
+                ("wind_mode", JsonVal::Str(s)) => {
+                    if let Some(m) = WindMode::from_id(s.as_ref()) {
+                        cfg.wind_mode = m;
+                        saw_wind_mode = true;
                     }
                 }
                 ("flake_size", JsonVal::Num(n)) => {
@@ -594,7 +669,7 @@ mod tests {
     fn json_round_trip_and_invalid_fallbacks() {
         use super::{
             DEFAULT_FLAKE_SIZE, DEFAULT_FROST_VIGNETTE, DEFAULT_MELT_SPEED, DEFAULT_SNOW_DEPTH,
-            WinterTheme,
+            WindMode, WinterTheme,
         };
 
         let cfg = AppConfig {
@@ -603,6 +678,7 @@ mod tests {
             theme: WinterTheme::ArcticAurora,
             intensity: 0.92,
             wind: -0.35,
+            wind_mode: WindMode::Swirling,
             flake_size: 1.65,
             snow_depth: 1.80,
             melt_speed: 0.75,
@@ -621,6 +697,7 @@ mod tests {
         assert_eq!(decoded.theme, cfg.theme);
         assert!((decoded.intensity - cfg.intensity).abs() < 0.001);
         assert!((decoded.wind - cfg.wind).abs() < 0.001);
+        assert_eq!(decoded.wind_mode, cfg.wind_mode);
         assert!((decoded.flake_size - cfg.flake_size).abs() < 0.001);
         assert!((decoded.snow_depth - cfg.snow_depth).abs() < 0.001);
         assert!((decoded.melt_speed - cfg.melt_speed).abs() < 0.001);

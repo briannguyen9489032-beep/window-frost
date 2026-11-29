@@ -1,10 +1,11 @@
-//! Layered wind field, multi-harmonic gusts, and depth-layer profiles.
+//! Layered wind field, multi-harmonic gusts, vertical turbulence, and depth-layer profiles.
 
-use wf_core::DepthLayer;
+use wf_core::{DepthLayer, WindMode};
 
+const CALM_WIND_PX_PER_SEC: f32 = 55.0;
 const BASE_WIND_PX_PER_SEC: f32 = 140.0;
-const GUST_BASE_PX_PER_SEC: f32 = 6.0;
-const GUST_WIND_SCALE_PX_PER_SEC: f32 = 38.0;
+const SWIRLING_WIND_PX_PER_SEC: f32 = 170.0;
+const WIND_EASE_TAU_SECS: f32 = 0.65;
 
 /// Visual and physical snowfall parameters associated with a [`DepthLayer`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -90,10 +91,13 @@ pub fn pick_depth_layer(unit_sample: f32) -> DepthLayer {
     }
 }
 
-/// Spatial and temporal wind field combining steady base wind with multi-harmonic gusts.
+/// Spatial and temporal wind field combining smoothed steady flow, mode-specific gusts,
+/// and vertical eddy turbulence.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WindField {
-    wind: f32,
+    target_wind: f32,
+    current_wind: f32,
+    mode: WindMode,
 }
 
 impl Default for WindField {
@@ -103,39 +107,140 @@ impl Default for WindField {
 }
 
 impl WindField {
-    /// Creates a new wind field with `wind` clamped to `[-1.0, 1.0]`.
+    /// Creates a new wind field with `wind` clamped to `[-1.0, 1.0]` and [`WindMode::Gusty`].
     pub fn new(wind: f32) -> Self {
+        let sanitized = sanitize_wind(wind);
         Self {
-            wind: sanitize_wind(wind),
+            target_wind: sanitized,
+            current_wind: sanitized,
+            mode: WindMode::Gusty,
         }
     }
 
-    /// Returns the normalized base wind in `[-1.0, 1.0]`.
+    /// Returns the target normalized base wind in `[-1.0, 1.0]`.
     pub fn wind(&self) -> f32 {
-        self.wind
+        self.target_wind
     }
 
-    /// Updates the normalized base wind, clamping to `[-1.0, 1.0]`.
+    /// Returns the smoothly eased active base wind in `[-1.0, 1.0]`.
+    pub fn effective_wind(&self) -> f32 {
+        self.current_wind
+    }
+
+    /// Returns the active [`WindMode`].
+    pub fn mode(&self) -> WindMode {
+        self.mode
+    }
+
+    /// Updates both target and current normalized base wind immediately, clamping to `[-1.0, 1.0]`.
     pub fn set_wind(&mut self, wind: f32) {
-        self.wind = sanitize_wind(wind);
+        let sanitized = sanitize_wind(wind);
+        self.target_wind = sanitized;
+        self.current_wind = sanitized;
+    }
+
+    /// Sets the target normalized base wind for smooth easing via [`Self::advance`].
+    pub fn set_target_wind(&mut self, wind: f32) {
+        self.target_wind = sanitize_wind(wind);
+    }
+
+    /// Sets the qualitative [`WindMode`].
+    pub fn set_mode(&mut self, mode: WindMode) {
+        self.mode = mode;
+    }
+
+    /// Advances smooth wind inertia toward `target_wind` over elapsed `dt` seconds.
+    pub fn advance(&mut self, dt: f32) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        let diff = self.target_wind - self.current_wind;
+        if diff.abs() <= 1e-4 {
+            self.current_wind = self.target_wind;
+            return;
+        }
+        let alpha = (1.0 - (-dt / WIND_EASE_TAU_SECS).exp()).clamp(0.0, 1.0);
+        self.current_wind += diff * alpha;
+    }
+
+    /// Returns expected representative horizontal drift speed in pixels/second for `depth`.
+    pub fn representative_vx(&self, depth: DepthLayer) -> f32 {
+        let sensitivity = profile_for_layer(depth).wind_sensitivity;
+        let speed = match self.mode {
+            WindMode::Calm => self.current_wind * CALM_WIND_PX_PER_SEC,
+            WindMode::Steady => self.current_wind * BASE_WIND_PX_PER_SEC,
+            WindMode::Gusty => self.current_wind * 165.0,
+            WindMode::Swirling => self.current_wind * 175.0,
+        };
+        speed * sensitivity
     }
 
     /// Evaluates horizontal wind velocity in pixels/second at `(sim_time, x, y)` for `depth`.
     pub fn sample_vx(&self, sim_time: f32, x: f32, y: f32, depth: DepthLayer) -> f32 {
         let sensitivity = profile_for_layer(depth).wind_sensitivity;
-        let base_vx = self.wind * BASE_WIND_PX_PER_SEC;
+        let w = self.current_wind;
+        let abs_w = w.abs();
+        let steady_base = match self.mode {
+            WindMode::Calm => w * CALM_WIND_PX_PER_SEC,
+            WindMode::Steady | WindMode::Gusty => w * BASE_WIND_PX_PER_SEC,
+            WindMode::Swirling => w * SWIRLING_WIND_PX_PER_SEC,
+        };
         if !sim_time.is_finite() || !x.is_finite() || !y.is_finite() {
-            return base_vx * sensitivity;
+            return steady_base * sensitivity;
         }
 
-        // Three incommensurate spatial-temporal harmonics create organic eddies without grid seams.
         let h1 = (sim_time * 0.43 + x * 0.0021 + y * 0.0013).sin();
         let h2 = (sim_time * 1.17 - x * 0.0047 + y * 0.0031).sin();
         let h3 = (sim_time * 2.31 + x * 0.0083 - y * 0.0067).cos();
-        let gust_norm = 0.55 * h1 + 0.30 * h2 + 0.15 * h3;
+        let harmonic = 0.55 * h1 + 0.30 * h2 + 0.15 * h3;
 
-        let gust_amp = GUST_BASE_PX_PER_SEC + self.wind.abs() * GUST_WIND_SCALE_PX_PER_SEC;
-        (base_vx + gust_norm * gust_amp) * sensitivity
+        let flow = match self.mode {
+            WindMode::Calm => {
+                let soft_eddy = (sim_time * 0.28 + x * 0.0015 + y * 0.0011).sin();
+                let gust_amp = 5.0 + abs_w * 8.0;
+                steady_base + (0.65 * soft_eddy + 0.35 * harmonic) * gust_amp
+            }
+            WindMode::Steady => {
+                let gust_amp = 6.0 + abs_w * 14.0;
+                steady_base + harmonic * gust_amp
+            }
+            WindMode::Gusty => {
+                let swell = (0.5 + 0.5 * (sim_time * 0.55 + y * 0.0008).sin()).powf(2.2);
+                let dir_sign = if abs_w > 0.02 {
+                    w.signum()
+                } else {
+                    (sim_time * 0.23).sin()
+                };
+                let surge = dir_sign * swell * (18.0 + abs_w * 95.0);
+                let gust_amp = 10.0 + abs_w * 48.0;
+                steady_base + surge + harmonic * gust_amp
+            }
+            WindMode::Swirling => {
+                let swirl = (sim_time * 0.85 + y * 0.0055 - x * 0.0022).sin();
+                let eddy = 0.62 * swirl + 0.38 * harmonic;
+                let gust_amp = 26.0 + abs_w * 68.0;
+                steady_base + eddy * gust_amp
+            }
+        };
+        flow * sensitivity
+    }
+
+    /// Evaluates vertical wind eddy turbulence in pixels/second at `(sim_time, x, y)` for `depth`.
+    pub fn sample_vy(&self, sim_time: f32, x: f32, y: f32, depth: DepthLayer) -> f32 {
+        if !sim_time.is_finite() || !x.is_finite() || !y.is_finite() {
+            return 0.0;
+        }
+        let sensitivity = profile_for_layer(depth).wind_sensitivity;
+        let phase_a = (sim_time * 0.85 + y * 0.0055 - x * 0.0022).cos();
+        let phase_b = (sim_time * 1.63 + x * 0.0049 + y * 0.0037).sin();
+        let wave = 0.62 * phase_a + 0.38 * phase_b;
+        let amp = match self.mode {
+            WindMode::Calm => 3.5,
+            WindMode::Steady => 5.5,
+            WindMode::Gusty => 15.0,
+            WindMode::Swirling => 32.0,
+        };
+        wave * amp * sensitivity
     }
 }
 
@@ -251,5 +356,86 @@ mod tests {
         assert_eq!(mid, 450);
         assert_eq!(near, 250);
         assert_eq!(pick_depth_layer(f32::NAN), DepthLayer::Mid);
+    }
+
+    #[test]
+    fn wind_modes_produce_distinct_gust_and_vertical_turbulence_profiles() {
+        let mut calm = WindField::new(0.6);
+        calm.set_mode(WindMode::Calm);
+        let mut steady = WindField::new(0.6);
+        steady.set_mode(WindMode::Steady);
+        let mut gusty = WindField::new(0.6);
+        gusty.set_mode(WindMode::Gusty);
+        let mut swirling = WindField::new(0.6);
+        swirling.set_mode(WindMode::Swirling);
+
+        let vx_span = |field: &WindField| -> (f32, f32, f32) {
+            let mut min_vx = f32::INFINITY;
+            let mut max_vx = f32::NEG_INFINITY;
+            let mut max_abs_vy = 0.0_f32;
+            for ti in 0..24 {
+                let t = ti as f32 * 0.35;
+                for xi in 0..4 {
+                    let x = xi as f32 * 320.0;
+                    for yi in 0..3 {
+                        let y = yi as f32 * 240.0;
+                        let vx = field.sample_vx(t, x, y, DepthLayer::Mid);
+                        let vy = field.sample_vy(t, x, y, DepthLayer::Mid);
+                        min_vx = min_vx.min(vx);
+                        max_vx = max_vx.max(vx);
+                        max_abs_vy = max_abs_vy.max(vy.abs());
+                    }
+                }
+            }
+            (min_vx, max_vx, max_abs_vy)
+        };
+
+        let (_, calm_max_vx, calm_vy) = vx_span(&calm);
+        let (steady_min_vx, steady_max_vx, steady_vy) = vx_span(&steady);
+        let (gusty_min_vx, gusty_max_vx, gusty_vy) = vx_span(&gusty);
+        let (swirl_min_vx, swirl_max_vx, swirl_vy) = vx_span(&swirling);
+
+        let steady_spread = steady_max_vx - steady_min_vx;
+        let gusty_spread = gusty_max_vx - gusty_min_vx;
+        let swirl_spread = swirl_max_vx - swirl_min_vx;
+
+        assert!(steady_max_vx > calm_max_vx);
+        assert!(gusty_spread > steady_spread * 2.0);
+        assert!(swirl_spread > steady_spread * 2.0);
+        assert!(swirl_vy > gusty_vy && gusty_vy > steady_vy && steady_vy > calm_vy);
+        assert!(swirl_vy > 20.0);
+    }
+
+    #[test]
+    fn smooth_wind_transition_eases_toward_target_without_overshoot() {
+        let mut field = WindField::new(0.8);
+        field.set_target_wind(-0.8);
+        assert!((field.wind() - (-0.8)).abs() <= f32::EPSILON);
+        assert!((field.effective_wind() - 0.8).abs() <= f32::EPSILON);
+
+        let mut prev = field.effective_wind();
+        for _ in 0..60 {
+            field.advance(1.0 / 30.0);
+            let cur = field.effective_wind();
+            assert!(
+                cur <= prev,
+                "wind should decrease monotonically: prev={prev}, cur={cur}"
+            );
+            assert!(
+                cur >= -0.8 - 1e-5,
+                "wind must not overshoot target: cur={cur}"
+            );
+            prev = cur;
+        }
+        assert!(
+            field.effective_wind() < -0.65,
+            "wind should settle close to -0.8 after 2s, got {}",
+            field.effective_wind()
+        );
+
+        for _ in 0..180 {
+            field.advance(1.0 / 30.0);
+        }
+        assert!((field.effective_wind() - (-0.8)).abs() <= 1e-4);
     }
 }

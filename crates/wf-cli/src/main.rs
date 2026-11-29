@@ -13,7 +13,7 @@ use png::{composite_premul_bgra_over_backdrop, encode_rgba_png};
 use wf_core::config::DEFAULT_FROST_VIGNETTE;
 use wf_core::{
     BgraTarget, COMMAND_CATALOG, Command, CursorSample, Edge, Rasterizer, Rect, Scene,
-    WeatherPreset, WindowId, WindowSurface, WinterTheme,
+    WeatherPreset, WindMode, WindowId, WindowSurface, WinterTheme,
 };
 use wf_render::{DirtyTracker, SoftwareRasterizer};
 use wf_sim::Simulation;
@@ -55,6 +55,7 @@ struct RenderOptions {
     melt_speed: Option<f32>,
     intensity: Option<f32>,
     wind: Option<f32>,
+    wind_mode: Option<WindMode>,
     frames: usize,
 }
 
@@ -72,6 +73,7 @@ impl Default for RenderOptions {
             melt_speed: None,
             intensity: None,
             wind: None,
+            wind_mode: None,
             frames: 600,
         }
     }
@@ -133,6 +135,12 @@ fn translate_rect_clamped(rect: Rect, dx: i32, dy: i32, bounds: Rect) -> Rect {
 fn apply_cli_commands(sim: &mut Simulation, options: RenderOptions) {
     sim.set_display_scale(options.scale);
     let _ = sim.apply_command(Command::SetPreset(options.preset));
+    if let Some(wind) = options.wind {
+        let _ = sim.apply_command(Command::SetWind(wind));
+    }
+    if let Some(wind_mode) = options.wind_mode {
+        let _ = sim.apply_command(Command::SetWindMode(wind_mode));
+    }
     let _ = sim.apply_command(Command::SetTheme(options.winter_theme));
     let _ = sim.apply_command(Command::SetFrostVignette(options.frost));
     if let Some(flake_size) = options.flake_size {
@@ -149,6 +157,9 @@ fn apply_cli_commands(sim: &mut Simulation, options: RenderOptions) {
     }
     if let Some(wind) = options.wind {
         let _ = sim.apply_command(Command::SetWind(wind));
+    }
+    if let Some(wind_mode) = options.wind_mode {
+        let _ = sim.apply_command(Command::SetWindMode(wind_mode));
     }
 }
 
@@ -421,6 +432,15 @@ fn parse_render_args(args: &[String]) -> Result<(RenderOptions, PathBuf), String
             "--wind" => {
                 options.wind = Some(parse_finite_f32_arg(args, &mut idx, "--wind")?);
             }
+            "--wind-mode" => {
+                idx += 1;
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| "--wind-mode requires a value".to_string())?;
+                options.wind_mode = Some(
+                    WindMode::from_id(val).ok_or_else(|| format!("unknown wind mode '{val}'"))?,
+                );
+            }
             "--frames" => {
                 idx += 1;
                 let val = args
@@ -451,6 +471,8 @@ struct CaptureMotionOptions {
     theme: Theme,
     winter_theme: WinterTheme,
     preset: WeatherPreset,
+    wind: Option<f32>,
+    wind_mode: Option<WindMode>,
     frost: f32,
     scale: f32,
     shake_hz: f32,
@@ -466,6 +488,8 @@ impl Default for CaptureMotionOptions {
             theme: Theme::Dark,
             winter_theme: WinterTheme::ClassicFrost,
             preset: WeatherPreset::WinterStorm,
+            wind: None,
+            wind_mode: None,
             frost: DEFAULT_FROST_VIGNETTE,
             scale: 1.0,
             shake_hz: 2.2,
@@ -504,6 +528,18 @@ fn parse_capture_motion_args(args: &[String]) -> Result<CaptureMotionOptions, St
                     .ok_or_else(|| "--preset requires a value".to_string())?;
                 options.preset =
                     WeatherPreset::from_id(val).ok_or_else(|| format!("unknown preset '{val}'"))?;
+            }
+            "--wind" => {
+                options.wind = Some(parse_finite_f32_arg(args, &mut idx, "--wind")?);
+            }
+            "--wind-mode" => {
+                idx += 1;
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| "--wind-mode requires a value".to_string())?;
+                options.wind_mode = Some(
+                    WindMode::from_id(val).ok_or_else(|| format!("unknown wind mode '{val}'"))?,
+                );
             }
             "--frost" => {
                 options.frost = parse_finite_f32_arg(args, &mut idx, "--frost")?;
@@ -632,6 +668,12 @@ fn capture_motion_sequence(
     sim.set_display_scale(options.scale);
     sim.set_monitor_scales(vec![(screen, options.scale)]);
     let _ = sim.apply_command(Command::SetPreset(options.preset));
+    if let Some(wind) = options.wind {
+        let _ = sim.apply_command(Command::SetWind(wind));
+    }
+    if let Some(wind_mode) = options.wind_mode {
+        let _ = sim.apply_command(Command::SetWindMode(wind_mode));
+    }
     let _ = sim.apply_command(Command::SetTheme(options.winter_theme));
     let _ = sim.apply_command(Command::SetFrostVignette(options.frost));
 
@@ -1009,7 +1051,7 @@ mod tests {
         run_benchmark,
     };
     use std::path::PathBuf;
-    use wf_core::{WeatherPreset, WinterTheme};
+    use wf_core::{WeatherPreset, WindMode, WinterTheme};
     use wf_sim::Simulation;
 
     #[test]
@@ -1159,6 +1201,7 @@ mod tests {
                 melt_speed: Some(0.25),
                 intensity: Some(0.45),
                 wind: Some(-0.8),
+                wind_mode: Some(WindMode::Swirling),
                 ..RenderOptions::default()
             },
         );
@@ -1171,6 +1214,7 @@ mod tests {
         assert!((cfg.melt_speed - 0.25).abs() <= 1e-6);
         assert!((cfg.intensity - 0.45).abs() <= 1e-6);
         assert!((cfg.wind - (-0.8)).abs() <= 1e-6);
+        assert_eq!(cfg.wind_mode, WindMode::Swirling);
     }
 
     #[test]
@@ -1255,6 +1299,10 @@ mod tests {
             "arctic_aurora",
             "--preset",
             "blizzard",
+            "--wind",
+            "-0.75",
+            "--wind-mode",
+            "gusty",
             "--frost",
             "0.45",
             "--scale",
@@ -1277,6 +1325,8 @@ mod tests {
         assert_eq!(parsed.theme, Theme::Light);
         assert_eq!(parsed.winter_theme, WinterTheme::ArcticAurora);
         assert_eq!(parsed.preset, WeatherPreset::Blizzard);
+        assert_eq!(parsed.wind, Some(-0.75));
+        assert_eq!(parsed.wind_mode, Some(WindMode::Gusty));
         assert!((parsed.frost - 0.45).abs() <= f32::EPSILON);
         assert!((parsed.scale - 2.0).abs() <= f32::EPSILON);
         assert!((parsed.shake_hz - 3.0).abs() <= f32::EPSILON);

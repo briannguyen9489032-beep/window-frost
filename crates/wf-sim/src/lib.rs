@@ -164,8 +164,10 @@ impl Simulation {
         let app_config = AppConfig::default();
         let mut icicles = IcicleEngine::new();
         icicles.set_melt_speed(app_config.melt_speed);
+        let mut wind_field = WindField::new(app_config.wind);
+        wind_field.set_mode(app_config.wind_mode);
         Self {
-            wind_field: WindField::new(app_config.wind),
+            wind_field,
             config,
             app_config,
             display_scale: 1.0,
@@ -292,6 +294,10 @@ impl Simulation {
 
     /// Applies an [`AppConfig`] snapshot to simulation density, wind, and feature flags.
     pub fn apply_config(&mut self, cfg: AppConfig) {
+        self.apply_config_inner(cfg, true);
+    }
+
+    fn apply_config_inner(&mut self, cfg: AppConfig, snap_wind: bool) {
         let cfg = cfg.sanitized();
         self.app_config = cfg;
         let prev_max_drift = self.config.max_drift_height;
@@ -302,7 +308,12 @@ impl Simulation {
         self.config.flakes_per_megapixel = 80.0 + cfg.intensity * 440.0;
         self.config.min_flakes = (40.0 + cfg.intensity * 180.0).round() as usize;
         self.config.max_flakes = (180.0 + cfg.intensity * 720.0).round() as usize;
-        self.wind_field.set_wind(cfg.wind);
+        if snap_wind {
+            self.wind_field.set_wind(cfg.wind);
+        } else {
+            self.wind_field.set_target_wind(cfg.wind);
+        }
+        self.wind_field.set_mode(cfg.wind_mode);
         self.toys.set_enabled(cfg.toys_enabled);
         self.icicles.set_enabled(cfg.icicles_enabled);
         self.icicles.set_melt_speed(cfg.melt_speed);
@@ -389,7 +400,7 @@ impl Simulation {
                 self.set_paused(!self.paused);
             }
             _ => {
-                self.apply_config(self.app_config);
+                self.apply_config_inner(self.app_config, false);
             }
         }
         outcome
@@ -1124,6 +1135,7 @@ impl Simulation {
 
         let dt = dt_secs.min(0.1);
         self.sim_time += dt;
+        self.wind_field.advance(dt);
 
         if self.config.auto_spawn && self.ambient.len() < self.target_flake_count() {
             self.sync_ambient_population();
@@ -1384,8 +1396,15 @@ impl Simulation {
 
     fn step_detached(&mut self, dt: f32) {
         let gravity = self.config.detach_gravity_px_per_sec;
+        let auto_spawn = self.config.auto_spawn;
+        let sim_time = self.sim_time;
+        let wind_field = self.wind_field;
         let monitors = &self.monitors;
         self.detached.retain_mut(|flake| {
+            if auto_spawn {
+                let target_vx = wind_field.sample_vx(sim_time, flake.x, flake.y, DepthLayer::Mid);
+                flake.vx += (target_vx - flake.vx) * (2.6 * dt).min(1.0);
+            }
             flake.vy += gravity * dt;
             flake.x += flake.vx * dt;
             flake.y += flake.vy * dt;
@@ -1435,8 +1454,15 @@ impl Simulation {
             } else {
                 1.0
             };
+            let wind_vy = if auto_spawn {
+                self.wind_field
+                    .sample_vy(self.sim_time, prev_x, prev_y, flake.depth)
+            } else {
+                0.0
+            };
+            let eff_vy = (flake.vy * flutter_y_scale + wind_vy).max(flake.vy * 0.25);
             let next_x = prev_x + (flake.vx + sway + flutter_vx + wind_vx + wake_vx) * dt;
-            let next_y = prev_y + (flake.vy * flutter_y_scale + wake_vy) * dt;
+            let next_y = prev_y + (eff_vy + wake_vy) * dt;
             flake.rotation_rad =
                 (flake.rotation_rad + flake.rot_speed * dt).rem_euclid(std::f32::consts::TAU);
             flake.flutter_phase =
@@ -1487,7 +1513,15 @@ impl Simulation {
 
             if let Some((_, _, ledge_idx, cross_x)) = best_hit {
                 let ledge = self.exposed_ledges[ledge_idx];
-                let hit_x = (cross_x.floor() as i32).clamp(ledge.x0, ledge.x1 - 1);
+                let raw_hit_x = (cross_x.floor() as i32).clamp(ledge.x0, ledge.x1 - 1);
+                let wind_bias = if auto_spawn && self.wind_field.effective_wind().abs() >= 0.35 {
+                    (self.wind_field.effective_wind() * 1.8).round() as i32
+                } else {
+                    0
+                };
+                let hit_x = raw_hit_x
+                    .saturating_add(wind_bias)
+                    .clamp(ledge.x0, ledge.x1 - 1);
                 hits.push((ledge.owner, hit_x));
                 if auto_spawn {
                     respawns.push(idx);
@@ -1613,23 +1647,52 @@ impl Simulation {
             .map(|&(m, _)| m)
             .unwrap_or(weighted[0].0);
 
-        let x = self
-            .rng
-            .range_f32(monitor.left as f32, monitor.right as f32);
-        let y = if random_y {
-            self.rng
-                .range_f32(monitor.top as f32, monitor.bottom as f32)
-        } else {
-            monitor.top as f32 - self.rng.range_f32(2.0, 24.0)
-        };
         let depth = pick_depth_layer(self.rng.next_f32());
         let profile = profile_for_layer(depth);
         let speed_jitter = self.rng.range_f32(0.85, 1.15);
         let vy = self.config.gravity_px_per_sec * profile.speed_scale * speed_jitter;
+
+        let (x, y) = if random_y {
+            (
+                self.rng
+                    .range_f32(monitor.left as f32, monitor.right as f32),
+                self.rng
+                    .range_f32(monitor.top as f32, monitor.bottom as f32),
+            )
+        } else {
+            let approx_vx = self.wind_field.representative_vx(depth);
+            let top_flux = (monitor.width().max(1) as f32) * vy.max(10.0);
+            let side_flux = (monitor.height().max(1) as f32) * approx_vx.abs();
+            let side_prob = (side_flux / (top_flux + side_flux)).clamp(0.0, 0.85);
+            if self.wind_field.effective_wind().abs() >= 0.22
+                && approx_vx.abs() >= 28.0
+                && self.rng.next_f32() < side_prob
+            {
+                let side_x = if approx_vx > 0.0 {
+                    monitor.left as f32 - self.rng.range_f32(1.0, 5.5)
+                } else {
+                    monitor.right as f32 + self.rng.range_f32(1.0, 5.5)
+                };
+                let side_y = self
+                    .rng
+                    .range_f32(monitor.top as f32, monitor.bottom as f32);
+                (side_x, side_y)
+            } else {
+                (
+                    self.rng
+                        .range_f32(monitor.left as f32, monitor.right as f32),
+                    monitor.top as f32 - self.rng.range_f32(2.0, 24.0),
+                )
+            }
+        };
         let vx = self.rng.range_f32(-10.0, 10.0);
         let sway_phase = self.rng.range_f32(0.0, std::f32::consts::TAU);
         let sway_amp = self.rng.range_f32(6.0, 18.0) * profile.wind_sensitivity;
-        let mon_scale = self.scale_for_point(x, monitor.top as f32);
+        let sample_y = y.clamp(
+            monitor.top as f32,
+            (monitor.bottom - 1).max(monitor.top) as f32,
+        );
+        let mon_scale = self.scale_for_point(x, sample_y);
         let size_scale = (self.app_config.flake_size * mon_scale).clamp(0.5, 3.0);
         let base_radius = profile.sample_radius(self.rng.next_f32());
         let radius = base_radius * size_scale;
@@ -5761,5 +5824,120 @@ mod tests {
                 &owner.cells[idx..=idx + 3]
             );
         }
+    }
+
+    #[test]
+    fn strong_wind_and_wind_mode_changes_maintain_full_screen_and_upwind_snow_coverage() {
+        let mut sim = Simulation::new(0x5749_4E44);
+        let screen = Rect::new(0, 0, 1280, 720);
+        let taskbar_id = WindowId(10);
+        let win_id = WindowId(11);
+        sim.apply_scene(Scene {
+            monitors: vec![screen],
+            surfaces: vec![
+                WindowSurface::taskbar(taskbar_id, Rect::new(0, 672, 1280, 720), Edge::Top, true),
+                WindowSurface::app(win_id, Rect::new(80, 260, 1200, 560), true),
+            ],
+            cursor: None,
+        });
+
+        let _ = sim.apply_command(Command::SetPreset(wf_core::WeatherPreset::Blizzard));
+        let _ = sim.apply_command(Command::SetWind(0.9));
+        let _ = sim.apply_command(Command::SetWindMode(wf_core::WindMode::Swirling));
+
+        for _ in 0..480 {
+            sim.step(1.0 / 30.0);
+        }
+
+        let left_flakes = sim.ambient.iter().filter(|f| f.x < 426.0).count();
+        let right_flakes = sim.ambient.iter().filter(|f| f.x >= 853.0).count();
+        assert!(
+            left_flakes >= 12 && right_flakes >= 12,
+            "expected full-screen ambient coverage under +0.9 swirling wind: left={left_flakes}, right={right_flakes}"
+        );
+
+        let win_cells = &sim.owners[&win_id].cells;
+        let left_mass: u32 = win_cells[..win_cells.len() / 3]
+            .iter()
+            .map(|&h| u32::from(h))
+            .sum();
+        let right_mass: u32 = win_cells[(win_cells.len() * 2) / 3..]
+            .iter()
+            .map(|&h| u32::from(h))
+            .sum();
+        assert!(
+            left_mass > 200 && right_mass > 200,
+            "upwind/downwind ledge thirds must both accumulate under strong right wind: left={left_mass}, right={right_mass}"
+        );
+
+        // Switch wind direction & mode via live commands and clear snow so accumulation must rebuild across thirds.
+        let _ = sim.apply_command(Command::ClearSnow);
+        let _ = sim.apply_command(Command::SetWind(-0.9));
+        let _ = sim.apply_command(Command::SetWindMode(wf_core::WindMode::Gusty));
+
+        // Detached spray particle must also be carried downwind under live auto_spawn wind.
+        sim.detached.push(DetachedFlake {
+            x: 640.0,
+            y: 120.0,
+            vx: 0.0,
+            vy: 20.0,
+            radius: 3.0,
+            sprite: 0,
+            alpha: 220,
+            ttl: 2.0,
+            max_ttl: 2.0,
+        });
+
+        for _ in 0..480 {
+            sim.step(1.0 / 30.0);
+        }
+
+        assert!(
+            sim.wind_field.effective_wind() < -0.85,
+            "wind should finish smoothing to -0.9, got {}",
+            sim.wind_field.effective_wind()
+        );
+        let rev_left_flakes = sim.ambient.iter().filter(|f| f.x < 426.0).count();
+        let rev_right_flakes = sim.ambient.iter().filter(|f| f.x >= 853.0).count();
+        assert!(
+            rev_left_flakes >= 12 && rev_right_flakes >= 12,
+            "expected full-screen ambient coverage after switching to -0.9 gusty wind: left={rev_left_flakes}, right={rev_right_flakes}"
+        );
+
+        let rev_win_cells = &sim.owners[&win_id].cells;
+        let rev_left_mass: u32 = rev_win_cells[..rev_win_cells.len() / 3]
+            .iter()
+            .map(|&h| u32::from(h))
+            .sum();
+        let rev_right_mass: u32 = rev_win_cells[(rev_win_cells.len() * 2) / 3..]
+            .iter()
+            .map(|&h| u32::from(h))
+            .sum();
+        assert!(
+            rev_left_mass > 200 && rev_right_mass > 200,
+            "upwind right side and downwind left side must both rebuild after wind reversal: left={rev_left_mass}, right={rev_right_mass}"
+        );
+
+        // Verify a newly spawned detached particle accelerates in the negative wind direction.
+        sim.detached.push(DetachedFlake {
+            x: 640.0,
+            y: 120.0,
+            vx: 0.0,
+            vy: 20.0,
+            radius: 3.0,
+            sprite: 0,
+            alpha: 220,
+            ttl: 1.5,
+            max_ttl: 1.5,
+        });
+        for _ in 0..15 {
+            sim.step(1.0 / 30.0);
+        }
+        assert!(
+            sim.detached
+                .last()
+                .is_some_and(|d| d.x < 625.0 && d.vx < -25.0),
+            "expected detached snow to drift strongly with -0.9 wind"
+        );
     }
 }
