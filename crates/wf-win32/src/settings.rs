@@ -202,25 +202,33 @@ pub(crate) fn clamp_window_rect_to_work_area(window: Rect, work_area: Rect) -> (
     (x, y)
 }
 
-/// Computes a layout DPI (`96..=window_dpi`) so the settings window never overflows short displays.
+/// Computes a layout DPI (`96..=window_dpi`) so the settings window fits both width and height of `work_area`.
 pub(crate) fn fit_layout_dpi_to_work_area(
     window_dpi: u32,
+    work_area_width: i32,
     work_area_height: i32,
+    client_width_96: i32,
     client_height_96: i32,
+    non_client_width_px: i32,
     non_client_height_px: i32,
 ) -> u32 {
     let base_dpi = if window_dpi < 96 { 96 } else { window_dpi };
-    if work_area_height <= 0 || client_height_96 <= 0 {
-        return base_dpi;
-    }
-    let nc = non_client_height_px.max(0);
-    let max_client_px = (work_area_height - nc - 16).max(client_height_96);
-    let current_client_px = scale_dpi(client_height_96, base_dpi);
-    if current_client_px <= max_client_px {
-        return base_dpi;
-    }
-    let scaled_dpi = ((i64::from(max_client_px) * 96) / i64::from(client_height_96)) as i32;
-    (scaled_dpi as u32).clamp(96, base_dpi)
+    let fit_axis = |work_area: i32, client_96: i32, nc: i32| -> u32 {
+        if work_area <= 0 || client_96 <= 0 {
+            return base_dpi;
+        }
+        let max_client = (work_area - nc.max(0) - 8).max(client_96);
+        let current_client = scale_dpi(client_96, base_dpi);
+        if current_client <= max_client {
+            base_dpi
+        } else {
+            let scaled = ((i64::from(max_client) * 96) / i64::from(client_96)) as i32;
+            (scaled as u32).clamp(96, base_dpi)
+        }
+    };
+    let dpi_w = fit_axis(work_area_width, client_width_96, non_client_width_px);
+    let dpi_h = fit_axis(work_area_height, client_height_96, non_client_height_px);
+    dpi_w.min(dpi_h).clamp(96, base_dpi)
 }
 
 fn format_percent_clamped(slider_pos: i32, min: i32, max: i32) -> String {
@@ -246,6 +254,32 @@ fn format_preset_label(is_custom: bool) -> &'static str {
         "Preset (Custom):"
     } else {
         "Weather Preset:"
+    }
+}
+
+pub(crate) fn should_emit_preset_command(
+    notif: u16,
+    selchange_code: u16,
+    selendok_code: u16,
+    selendcancel_code: u16,
+    is_custom: bool,
+    selchange_pending: &mut bool,
+) -> bool {
+    if notif == selchange_code {
+        *selchange_pending = true;
+        true
+    } else if notif == selendok_code {
+        if *selchange_pending {
+            *selchange_pending = false;
+            false
+        } else {
+            is_custom
+        }
+    } else if notif == selendcancel_code {
+        *selchange_pending = false;
+        false
+    } else {
+        false
     }
 }
 
@@ -279,16 +313,17 @@ mod imp {
     use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
     use windows::Win32::UI::WindowsAndMessaging::{
         BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CB_ADDSTRING,
-        CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, CREATESTRUCTW, CW_USEDEFAULT,
-        CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, GWLP_USERDATA, GetClientRect,
-        GetWindowLongPtrW, GetWindowRect, HICON, HMENU, ICON_BIG, ICON_SMALL, IDC_ARROW, IsIconic,
-        IsWindowVisible, LoadCursorW, RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
-        SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
-        WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
-        WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_ERASEBKGND, WM_HSCROLL, WM_NCCREATE, WM_SETFONT,
-        WM_SETICON, WM_SETTINGCHANGE, WM_USER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX,
-        WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+        CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBN_SELENDCANCEL, CBN_SELENDOK,
+        CBS_DROPDOWNLIST, CREATESTRUCTW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
+        DestroyIcon, DestroyWindow, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, GetWindowRect,
+        HICON, HMENU, ICON_BIG, ICON_SMALL, IDC_ARROW, IsIconic, IsWindowVisible, LoadCursorW,
+        RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+        SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
+        WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DPICHANGED,
+        WM_ERASEBKGND, WM_HSCROLL, WM_NCCREATE, WM_SETFONT, WM_SETICON, WM_SETTINGCHANGE, WM_USER,
+        WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
+        WS_VISIBLE, WS_VSCROLL,
     };
     use windows::core::{PCWSTR, w};
 
@@ -298,16 +333,16 @@ mod imp {
         combo_index_for_wind_mode, fit_layout_dpi_to_work_area, flake_size_to_slider,
         format_intensity_percent, format_percent_clamped, format_preset_label, format_wind_percent,
         frost_vignette_to_slider, intensity_to_slider, is_dark_theme_reg_value,
-        melt_speed_to_slider, preset_from_combo_index, scale_dpi, slider_to_flake_size,
-        slider_to_frost_vignette, slider_to_intensity, slider_to_melt_speed, slider_to_snow_depth,
-        slider_to_wind, snow_depth_to_slider, theme_from_combo_index, wind_mode_from_combo_index,
-        wind_to_slider,
+        melt_speed_to_slider, preset_from_combo_index, scale_dpi, should_emit_preset_command,
+        slider_to_flake_size, slider_to_frost_vignette, slider_to_intensity, slider_to_melt_speed,
+        slider_to_snow_depth, slider_to_wind, snow_depth_to_slider, theme_from_combo_index,
+        wind_mode_from_combo_index, wind_to_slider,
     };
     use crate::error::Win32Error;
 
     const SETTINGS_CLASS_NAME: PCWSTR = w!("WindowFrostSettingsClass");
     const CLIENT_WIDTH_96: i32 = 500;
-    const CLIENT_HEIGHT_96: i32 = 518;
+    const CLIENT_HEIGHT_96: i32 = 458;
 
     const ID_PRESET_COMBO: u16 = 101;
     const ID_THEME_COMBO: u16 = 102;
@@ -651,6 +686,7 @@ mod imp {
         syncing: bool,
         last_paused: Option<bool>,
         last_preset_custom: Option<bool>,
+        preset_selchange_pending: bool,
     }
 
     struct SyncGuard<'a>(&'a RefCell<SettingsState>);
@@ -745,86 +781,85 @@ mod imp {
     }
 
     fn layout_slider_row(lbl: HWND, slider: HWND, val: HWND, y: i32, dpi: u32) {
-        set_control_rect(lbl, 16, y + 3, 128, 18, dpi);
-        set_control_rect(slider, 152, y, 270, 24, dpi);
-        set_control_rect(val, 428, y + 3, 56, 18, dpi);
+        set_control_rect(lbl, 16, y + 2, 128, 18, dpi);
+        set_control_rect(slider, 152, y, 270, 22, dpi);
+        set_control_rect(val, 428, y + 2, 56, 18, dpi);
     }
 
     fn layout_children(controls: &ChildControls, dpi: u32) {
-        set_control_rect(controls.hdr_atmosphere, 16, 10, 468, 16, dpi);
-        set_control_rect(controls.lbl_preset, 16, 33, 128, 18, dpi);
-        set_control_rect(controls.preset_combo, 152, 30, 332, 160, dpi);
-        set_control_rect(controls.lbl_theme, 16, 61, 128, 18, dpi);
-        set_control_rect(controls.theme_combo, 152, 58, 332, 160, dpi);
-        set_control_rect(controls.lbl_wind_mode, 16, 89, 128, 18, dpi);
-        set_control_rect(controls.wind_mode_combo, 152, 86, 332, 160, dpi);
+        set_control_rect(controls.hdr_atmosphere, 16, 8, 220, 16, dpi);
+        set_control_rect(controls.lbl_version, 244, 8, 240, 16, dpi);
+        set_control_rect(controls.lbl_preset, 16, 29, 128, 18, dpi);
+        set_control_rect(controls.preset_combo, 152, 26, 332, 160, dpi);
+        set_control_rect(controls.lbl_theme, 16, 55, 128, 18, dpi);
+        set_control_rect(controls.theme_combo, 152, 52, 332, 160, dpi);
+        set_control_rect(controls.lbl_wind_mode, 16, 81, 128, 18, dpi);
+        set_control_rect(controls.wind_mode_combo, 152, 78, 332, 160, dpi);
 
-        set_control_rect(controls.hdr_snow, 16, 114, 468, 16, dpi);
+        set_control_rect(controls.hdr_snow, 16, 106, 468, 15, dpi);
         layout_slider_row(
             controls.lbl_intensity,
             controls.intensity_slider,
             controls.intensity_value,
-            132,
+            123,
             dpi,
         );
         layout_slider_row(
             controls.lbl_wind,
             controls.wind_slider,
             controls.wind_value,
-            156,
+            145,
             dpi,
         );
         layout_slider_row(
             controls.lbl_flake_size,
             controls.flake_size_slider,
             controls.flake_size_value,
-            180,
+            167,
             dpi,
         );
         layout_slider_row(
             controls.lbl_snow_depth,
             controls.snow_depth_slider,
             controls.snow_depth_value,
-            204,
+            189,
             dpi,
         );
         layout_slider_row(
             controls.lbl_melt_speed,
             controls.melt_speed_slider,
             controls.melt_speed_value,
-            228,
+            211,
             dpi,
         );
         layout_slider_row(
             controls.lbl_frost_vignette,
             controls.frost_vignette_slider,
             controls.frost_vignette_value,
-            252,
+            233,
             dpi,
         );
 
-        set_control_rect(controls.hdr_features, 16, 282, 468, 16, dpi);
-        set_control_rect(controls.chk_accumulation, 16, 301, 228, 20, dpi);
-        set_control_rect(controls.chk_taskbar_snow, 256, 301, 228, 20, dpi);
-        set_control_rect(controls.chk_cursor_brush, 16, 323, 228, 20, dpi);
-        set_control_rect(controls.chk_icicles, 256, 323, 228, 20, dpi);
-        set_control_rect(controls.chk_toys, 16, 345, 228, 20, dpi);
-        set_control_rect(controls.chk_startup, 256, 345, 228, 20, dpi);
+        set_control_rect(controls.hdr_features, 16, 261, 468, 15, dpi);
+        set_control_rect(controls.chk_accumulation, 16, 279, 228, 19, dpi);
+        set_control_rect(controls.chk_taskbar_snow, 256, 279, 228, 19, dpi);
+        set_control_rect(controls.chk_cursor_brush, 16, 299, 228, 19, dpi);
+        set_control_rect(controls.chk_icicles, 256, 299, 228, 19, dpi);
+        set_control_rect(controls.chk_toys, 16, 319, 228, 19, dpi);
+        set_control_rect(controls.chk_startup, 256, 319, 228, 19, dpi);
 
-        set_control_rect(controls.hdr_actions, 16, 371, 468, 16, dpi);
-        set_control_rect(controls.lbl_battery, 16, 393, 128, 18, dpi);
-        set_control_rect(controls.battery_combo, 152, 390, 332, 140, dpi);
+        set_control_rect(controls.hdr_actions, 16, 344, 468, 15, dpi);
+        set_control_rect(controls.lbl_battery, 16, 365, 128, 18, dpi);
+        set_control_rect(controls.battery_combo, 152, 362, 332, 140, dpi);
 
-        set_control_rect(controls.btn_snowplow, 16, 420, 148, 26, dpi);
-        set_control_rect(controls.btn_snowman, 174, 420, 148, 26, dpi);
-        set_control_rect(controls.btn_shake, 332, 420, 152, 26, dpi);
+        set_control_rect(controls.btn_snowplow, 16, 390, 148, 24, dpi);
+        set_control_rect(controls.btn_snowman, 174, 390, 148, 24, dpi);
+        set_control_rect(controls.btn_shake, 332, 390, 152, 24, dpi);
 
-        set_control_rect(controls.btn_clear, 16, 452, 120, 26, dpi);
-        set_control_rect(controls.btn_pause, 146, 452, 152, 26, dpi);
-        set_control_rect(controls.btn_close, 392, 452, 92, 26, dpi);
-
-        set_control_rect(controls.lbl_version, 16, 489, 280, 18, dpi);
-        set_control_rect(controls.btn_updates, 332, 484, 152, 26, dpi);
+        set_control_rect(controls.btn_clear, 16, 420, 104, 24, dpi);
+        set_control_rect(controls.btn_pause, 128, 420, 126, 24, dpi);
+        set_control_rect(controls.btn_updates, 262, 420, 130, 24, dpi);
+        set_control_rect(controls.btn_close, 400, 420, 84, 24, dpi);
     }
 
     fn set_window_text_str(hwnd: HWND, text: &str) {
@@ -989,6 +1024,18 @@ mod imp {
             0,
             ID_HDR_ATMOSPHERE,
         )?;
+        let lbl_version = create_child(
+            parent,
+            hinstance,
+            w!("STATIC"),
+            w!(""),
+            SS_RIGHT_STYLE,
+            ID_LBL_VERSION,
+        )?;
+        set_window_text_str(
+            lbl_version,
+            &format!("Window Frost v{} — Offline", env!("CARGO_PKG_VERSION")),
+        );
         let lbl_preset = create_child(
             parent,
             hinstance,
@@ -1270,6 +1317,14 @@ mod imp {
             btn_style,
             ID_BTN_PAUSE,
         )?;
+        let btn_updates = create_child(
+            parent,
+            hinstance,
+            w!("BUTTON"),
+            w!("Releases Page..."),
+            btn_style,
+            ID_BTN_UPDATES,
+        )?;
         let btn_close = create_child(
             parent,
             hinstance,
@@ -1277,19 +1332,6 @@ mod imp {
             w!("Close"),
             btn_style,
             ID_BTN_CLOSE,
-        )?;
-        let lbl_version = create_child(parent, hinstance, w!("STATIC"), w!(""), 0, ID_LBL_VERSION)?;
-        set_window_text_str(
-            lbl_version,
-            &format!("Window Frost v{} — Offline", env!("CARGO_PKG_VERSION")),
-        );
-        let btn_updates = create_child(
-            parent,
-            hinstance,
-            w!("BUTTON"),
-            w!("Check for Updates..."),
-            btn_style,
-            ID_BTN_UPDATES,
         )?;
 
         Ok(ChildControls {
@@ -1345,6 +1387,7 @@ mod imp {
         let (controls, prev_paused, prev_custom) = {
             let mut st = cell.borrow_mut();
             st.syncing = true;
+            st.preset_selchange_pending = false;
             (st.controls, st.last_paused, st.last_preset_custom)
         };
         let _guard = SyncGuard(cell);
@@ -1437,19 +1480,37 @@ mod imp {
         let ctrl_id = (wparam.0 & 0xFFFF) as u16;
         let notif = ((wparam.0 >> 16) & 0xFFFF) as u16;
 
-        let (syncing, controls) = {
+        let (syncing, controls, is_custom, mut selchange_pending) = {
             let st = cell.borrow();
-            (st.syncing, st.controls)
+            (
+                st.syncing,
+                st.controls,
+                st.last_preset_custom.unwrap_or(false),
+                st.preset_selchange_pending,
+            )
         };
         if syncing {
             return;
         }
 
         let cmd = match ctrl_id {
-            ID_PRESET_COMBO if notif == CBN_SELCHANGE as u16 => {
-                read_combo_cursel(controls.preset_combo)
-                    .and_then(preset_from_combo_index)
-                    .map(Command::SetPreset)
+            ID_PRESET_COMBO => {
+                let emit = should_emit_preset_command(
+                    notif,
+                    CBN_SELCHANGE as u16,
+                    CBN_SELENDOK as u16,
+                    CBN_SELENDCANCEL as u16,
+                    is_custom,
+                    &mut selchange_pending,
+                );
+                cell.borrow_mut().preset_selchange_pending = selchange_pending;
+                if emit {
+                    read_combo_cursel(controls.preset_combo)
+                        .and_then(preset_from_combo_index)
+                        .map(Command::SetPreset)
+                } else {
+                    None
+                }
             }
             ID_THEME_COMBO if notif == CBN_SELCHANGE as u16 => {
                 read_combo_cursel(controls.theme_combo)
@@ -1856,13 +1917,24 @@ mod imp {
         // SAFETY: `rect` is a valid mutable `RECT` passed to `AdjustWindowRectExForDpi`.
         let adjusted =
             unsafe { AdjustWindowRectExForDpi(&mut rect, style, false, ex_style, window_dpi) };
-        let non_client_h = if adjusted.is_ok() {
-            (rect.bottom - rect.top) - scale_dpi(CLIENT_HEIGHT_96, window_dpi)
+        let (non_client_w, non_client_h) = if adjusted.is_ok() {
+            (
+                (rect.right - rect.left) - scale_dpi(CLIENT_WIDTH_96, window_dpi),
+                (rect.bottom - rect.top) - scale_dpi(CLIENT_HEIGHT_96, window_dpi),
+            )
         } else {
-            scale_dpi(40, window_dpi)
+            (scale_dpi(16, window_dpi), scale_dpi(40, window_dpi))
         };
-        let work_h = nearest_work_area(hwnd).map_or(0, |r| r.height());
-        let dpi = fit_layout_dpi_to_work_area(window_dpi, work_h, CLIENT_HEIGHT_96, non_client_h);
+        let (work_w, work_h) = nearest_work_area(hwnd).map_or((0, 0), |r| (r.width(), r.height()));
+        let dpi = fit_layout_dpi_to_work_area(
+            window_dpi,
+            work_w,
+            work_h,
+            CLIENT_WIDTH_96,
+            CLIENT_HEIGHT_96,
+            non_client_w,
+            non_client_h,
+        );
 
         let mut fit_rect = RECT {
             left: 0,
@@ -1974,6 +2046,7 @@ mod imp {
                     syncing: false,
                     last_paused: None,
                     last_preset_custom: None,
+                    preset_selchange_pending: false,
                 })));
 
             let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
@@ -2475,12 +2548,90 @@ mod tests {
 
     #[test]
     fn fit_layout_dpi_keeps_fitting_monitors_and_compacts_short_work_areas() {
-        // 1080p @ 200% DPI (192 DPI) with 472px logical client fits cleanly inside ~1032px work area.
-        assert_eq!(fit_layout_dpi_to_work_area(192, 1032, 472, 48), 192);
-        // 720p @ 150% DPI (144 DPI): 144 DPI would need 708 + 48 = 756 > 672 -> compacts below 144.
-        let fitted_720 = fit_layout_dpi_to_work_area(144, 672, 472, 48);
+        // 1080p @ 200% DPI (192 DPI) with 500x458 logical client fits cleanly inside 1920x984 work area.
+        assert_eq!(
+            fit_layout_dpi_to_work_area(192, 1920, 984, 500, 458, 16, 60),
+            192
+        );
+        // Portrait 768x1318 @ 200% DPI compacts width so client + non-client stays <= 768px.
+        let fitted_portrait = fit_layout_dpi_to_work_area(192, 768, 1318, 500, 458, 16, 60);
+        assert!((96..192).contains(&fitted_portrait));
+        assert!(scale_dpi(500, fitted_portrait) + 16 <= 768);
+        // 720p @ 150% DPI (144 DPI) short work area compacts height so client + non-client stays <= 672px.
+        let fitted_720 = fit_layout_dpi_to_work_area(144, 1280, 672, 500, 458, 16, 48);
         assert!((96..144).contains(&fitted_720));
-        assert!(scale_dpi(472, fitted_720) + 48 <= 672);
+        assert!(scale_dpi(458, fitted_720) + 48 <= 672);
+    }
+
+    #[test]
+    fn preset_combo_selendok_resets_custom_without_double_firing_on_selchange() {
+        use super::should_emit_preset_command;
+
+        const SELCHANGE: u16 = 1;
+        const SELENDOK: u16 = 9;
+        const SELENDCANCEL: u16 = 10;
+
+        // 1) Normal new-preset selection sends SELCHANGE followed by SELENDOK: fires once.
+        let mut pending = false;
+        assert!(should_emit_preset_command(
+            SELCHANGE,
+            SELCHANGE,
+            SELENDOK,
+            SELENDCANCEL,
+            true,
+            &mut pending
+        ));
+        assert!(pending);
+        assert!(!should_emit_preset_command(
+            SELENDOK,
+            SELCHANGE,
+            SELENDOK,
+            SELENDCANCEL,
+            true,
+            &mut pending
+        ));
+        assert!(!pending);
+
+        // 2) Re-selecting already-active preset while Custom sends SELENDOK only: must fire!
+        assert!(should_emit_preset_command(
+            SELENDOK,
+            SELCHANGE,
+            SELENDOK,
+            SELENDCANCEL,
+            true,
+            &mut pending
+        ));
+        assert!(!pending);
+
+        // 3) Re-selecting already-active preset when NOT Custom: no-op.
+        assert!(!should_emit_preset_command(
+            SELENDOK,
+            SELCHANGE,
+            SELENDOK,
+            SELENDCANCEL,
+            false,
+            &mut pending
+        ));
+
+        // 4) Canceling dropdown clears pending flag cleanly.
+        assert!(should_emit_preset_command(
+            SELCHANGE,
+            SELCHANGE,
+            SELENDOK,
+            SELENDCANCEL,
+            true,
+            &mut pending
+        ));
+        assert!(pending);
+        assert!(!should_emit_preset_command(
+            SELENDCANCEL,
+            SELCHANGE,
+            SELENDOK,
+            SELENDCANCEL,
+            true,
+            &mut pending
+        ));
+        assert!(!pending);
     }
 
     #[cfg(windows)]
@@ -2489,9 +2640,11 @@ mod tests {
         use std::ffi::c_void;
         use std::time::Instant;
 
-        use wf_core::AppConfig;
+        use wf_core::{AppConfig, Command};
         use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_CLOSE};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CBN_SELENDOK, SendMessageW, WM_CLOSE, WM_COMMAND,
+        };
 
         let _ = crate::init_dpi_awareness();
         let mut win = SettingsWindow::new(AppConfig::default())
@@ -2514,6 +2667,7 @@ mod tests {
             battery_mode: BatteryMode::PauseOnBattery,
             ..AppConfig::default()
         };
+        assert!(!updated.matches_active_preset());
         win.sync_config(updated, true);
         assert!(win.take_commands().is_empty());
 
@@ -2522,6 +2676,21 @@ mod tests {
         let raw_hwnd = win
             .dialog_hwnd_raw()
             .expect("visible settings window should expose dialog HWND");
+
+        // Re-selecting active preset while Custom (CBN_SELENDOK) emits Command::SetPreset.
+        // SAFETY: `raw_hwnd` is the live settings window HWND for this test scope.
+        unsafe {
+            let _ = SendMessageW(
+                HWND(raw_hwnd as *mut c_void),
+                WM_COMMAND,
+                Some(WPARAM(((CBN_SELENDOK as usize) << 16) | 101)),
+                Some(LPARAM(0)),
+            );
+        }
+        assert_eq!(
+            win.take_commands(),
+            vec![Command::SetPreset(WeatherPreset::WinterStorm)]
+        );
 
         // Closing via WM_CLOSE must hide without destroying or posting WM_QUIT.
         // SAFETY: `raw_hwnd` is the live window handle owned by `win` for the test scope.

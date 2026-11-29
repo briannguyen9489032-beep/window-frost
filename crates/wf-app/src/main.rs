@@ -547,6 +547,7 @@ trait CommandHost {
     fn sync_settings(&mut self, cfg: AppConfig, paused: bool);
     fn show_settings(&mut self);
     fn open_release_page(&mut self) -> Result<(), String>;
+    fn notify_release_page_error(&mut self, err: &str);
     fn set_startup_enabled(&mut self, enabled: bool) -> Result<(), String>;
     fn sample_power(&mut self) -> PowerState;
 }
@@ -576,6 +577,10 @@ impl CommandHost for Win32CommandHost<'_> {
 
     fn open_release_page(&mut self) -> Result<(), String> {
         wf_win32::open_release_page().map_err(|e| e.to_string())
+    }
+
+    fn notify_release_page_error(&mut self, err: &str) {
+        wf_win32::show_release_page_error(wf_core::config::RELEASES_LATEST_URL, err);
     }
 
     fn set_startup_enabled(&mut self, enabled: bool) -> Result<(), String> {
@@ -657,6 +662,7 @@ fn dispatch_user_command<O: OverlaySurface, H: CommandHost>(
         Command::OpenReleasePage => {
             if let Err(err) = ctx.host.open_release_page() {
                 eprintln!("window-frost: failed to open release page: {err}");
+                ctx.host.notify_release_page_error(&err);
             }
         }
         Command::TogglePause => {
@@ -710,16 +716,45 @@ fn dispatch_user_command<O: OverlaySurface, H: CommandHost>(
     ControlFlow::Continue(())
 }
 
-fn sample_and_apply_cursor<C: CursorSource>(source: &mut C, sim: &mut Simulation, dt: f32) {
+#[derive(Debug, Default, Clone, Copy)]
+struct CursorSamplerState {
+    last_sample_at: Option<Instant>,
+}
+
+impl CursorSamplerState {
+    fn reset(&mut self) {
+        self.last_sample_at = None;
+    }
+
+    fn elapsed_dt_secs(&mut self, now: Instant) -> f32 {
+        let dt = match self.last_sample_at {
+            Some(prev) => now
+                .saturating_duration_since(prev)
+                .as_secs_f32()
+                .clamp(SIM_DT_SECS, 0.5),
+            None => SIM_DT_SECS,
+        };
+        self.last_sample_at = Some(now);
+        dt
+    }
+}
+
+fn sample_and_apply_cursor<C: CursorSource>(
+    source: &mut C,
+    sim: &mut Simulation,
+    sampler: &mut CursorSamplerState,
+    now: Instant,
+) {
     let cfg = sim.config();
     let needs_cursor =
         cfg.cursor_brush_enabled || (cfg.toys_enabled && !sim.frame().snowmen.is_empty());
-    let sample = if needs_cursor {
-        source.sample_cursor().ok()
-    } else {
-        None
-    };
-    sim.apply_cursor(sample, dt);
+    if needs_cursor && let Ok(sample) = source.sample_cursor() {
+        let dt = sampler.elapsed_dt_secs(now);
+        sim.apply_cursor(Some(sample), dt);
+        return;
+    }
+    sampler.reset();
+    sim.apply_cursor(None, SIM_DT_SECS);
 }
 
 fn initial_seed() -> u64 {
@@ -756,6 +791,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     tray.sync_config(active_config);
     let mut settings = SettingsWindow::new(active_config)?;
     let mut cursor_source = Win32CursorSource::new();
+    let mut cursor_sampler = CursorSamplerState::default();
     let exe_path = std::env::current_exe().ok();
     let mut rasterizer = SoftwareRasterizer::new();
 
@@ -900,6 +936,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
         match state.mode {
             RunMode::Paused => {
+                cursor_sampler.reset();
                 let dialog_hwnd = settings.dialog_hwnd_raw();
                 let wait_until =
                     config_saver.next_flush_deadline(Instant::now() + PAUSED_WAIT_INTERVAL);
@@ -910,6 +947,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
             RunMode::Resuming => {
+                cursor_sampler.reset();
                 let completed = {
                     let mut surface = Win32Surface {
                         presenter: &mut presenter,
@@ -959,8 +997,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let sim_dt = pacer.sim_dt_secs();
+        let mut sampled_cursor = false;
         while pacer.pop_sim_step() {
-            sample_and_apply_cursor(&mut cursor_source, &mut sim, sim_dt);
+            if !sampled_cursor {
+                sample_and_apply_cursor(
+                    &mut cursor_source,
+                    &mut sim,
+                    &mut cursor_sampler,
+                    loop_now,
+                );
+                sampled_cursor = true;
+            }
             sim.step(sim_dt);
         }
 
@@ -1494,6 +1541,8 @@ mod tests {
         synced_settings: Vec<(AppConfig, bool)>,
         show_settings_calls: usize,
         release_page_opens: u32,
+        release_page_error: Option<&'static str>,
+        release_page_errors: Vec<String>,
         startup_calls: Vec<bool>,
         startup_error: Option<&'static str>,
         power_state: PowerState,
@@ -1507,6 +1556,8 @@ mod tests {
                 synced_settings: Vec::new(),
                 show_settings_calls: 0,
                 release_page_opens: 0,
+                release_page_error: None,
+                release_page_errors: Vec::new(),
                 startup_calls: Vec::new(),
                 startup_error: None,
                 power_state: PowerState::default(),
@@ -1533,7 +1584,14 @@ mod tests {
 
         fn open_release_page(&mut self) -> Result<(), String> {
             self.release_page_opens += 1;
-            Ok(())
+            match self.release_page_error {
+                Some(err) => Err(err.to_string()),
+                None => Ok(()),
+            }
+        }
+
+        fn notify_release_page_error(&mut self, err: &str) {
+            self.release_page_errors.push(err.to_string());
         }
 
         fn set_startup_enabled(&mut self, enabled: bool) -> Result<(), String> {
@@ -1764,6 +1822,23 @@ mod tests {
         );
         assert!(matches!(flow, ControlFlow::Continue(())));
         assert_eq!(ctx.host.release_page_opens, 1);
+        assert!(ctx.host.release_page_errors.is_empty());
+        assert!(!ctx.config_saver.is_dirty());
+        assert!(!ctx.state.user_paused);
+        assert_eq!(ctx.state.mode, RunMode::Running);
+
+        ctx.host.release_page_error = Some("ShellExecuteW returned code 5");
+        let flow_err = dispatch_user_command(
+            Command::OpenReleasePage,
+            t0 + Duration::from_millis(20),
+            &mut ctx,
+        );
+        assert!(matches!(flow_err, ControlFlow::Continue(())));
+        assert_eq!(ctx.host.release_page_opens, 2);
+        assert_eq!(
+            ctx.host.release_page_errors,
+            vec!["ShellExecuteW returned code 5".to_string()]
+        );
         assert!(!ctx.config_saver.is_dirty());
         assert!(!ctx.state.user_paused);
         assert_eq!(ctx.state.mode, RunMode::Running);
@@ -2109,6 +2184,9 @@ mod tests {
         let initial_mass = sim.owner_drift_mass(WindowId(3));
         assert!(initial_mass > 0);
 
+        let t0 = Instant::now();
+        let mut sampler = CursorSamplerState::default();
+
         // When disabled, source is not sampled and drift mass stays intact.
         let _ = sim.apply_command(Command::SetCursorBrushEnabled(false));
         let mut disabled_source = ScriptedCursorSource {
@@ -2119,7 +2197,7 @@ mod tests {
             })]),
             calls: 0,
         };
-        sample_and_apply_cursor(&mut disabled_source, &mut sim, SIM_DT_SECS);
+        sample_and_apply_cursor(&mut disabled_source, &mut sim, &mut sampler, t0);
         assert_eq!(disabled_source.calls, 0);
         assert_eq!(sim.owner_drift_mass(WindowId(3)), initial_mass);
 
@@ -2129,7 +2207,12 @@ mod tests {
             responses: VecDeque::from([Err("cursor query denied")]),
             calls: 0,
         };
-        sample_and_apply_cursor(&mut err_source, &mut sim, SIM_DT_SECS);
+        sample_and_apply_cursor(
+            &mut err_source,
+            &mut sim,
+            &mut sampler,
+            t0 + SIM_TICK_INTERVAL,
+        );
         assert_eq!(err_source.calls, 1);
         assert_eq!(sim.owner_drift_mass(WindowId(3)), initial_mass);
 
@@ -2149,8 +2232,14 @@ mod tests {
             ]),
             calls: 0,
         };
-        sample_and_apply_cursor(&mut sweep_source, &mut sim, SIM_DT_SECS);
-        sample_and_apply_cursor(&mut sweep_source, &mut sim, SIM_DT_SECS);
+        let t1 = t0 + SIM_TICK_INTERVAL * 2;
+        sample_and_apply_cursor(&mut sweep_source, &mut sim, &mut sampler, t1);
+        sample_and_apply_cursor(
+            &mut sweep_source,
+            &mut sim,
+            &mut sampler,
+            t1 + SIM_TICK_INTERVAL,
+        );
         assert_eq!(sweep_source.calls, 2);
         assert!(
             sim.owner_drift_mass(WindowId(3)) < initial_mass,
@@ -2208,12 +2297,110 @@ mod tests {
             ]),
             calls: 0,
         };
-        sample_and_apply_cursor(&mut source, &mut sim, SIM_DT_SECS);
-        sample_and_apply_cursor(&mut source, &mut sim, SIM_DT_SECS);
+        let t0 = Instant::now();
+        let mut sampler = CursorSamplerState::default();
+        sample_and_apply_cursor(&mut source, &mut sim, &mut sampler, t0);
+        sample_and_apply_cursor(&mut source, &mut sim, &mut sampler, t0 + SIM_TICK_INTERVAL);
 
         assert_eq!(source.calls, 2);
         assert_eq!(sim.frame().snowmen.len(), 1);
         assert_eq!(sim.frame().snowmen[0].visible_tiers, 2);
+    }
+
+    #[test]
+    fn cursor_sample_after_frame_stall_uses_real_elapsed_dt_and_avoids_false_knock() {
+        use wf_core::{CursorSample, Edge};
+
+        let monitor = Rect::new(0, 0, 1920, 1080);
+        let mut sim = Simulation::with_config(
+            188,
+            SimConfig {
+                auto_spawn: false,
+                ..SimConfig::default()
+            },
+        );
+        sim.apply_scene(Scene {
+            monitors: vec![monitor],
+            surfaces: vec![WindowSurface::taskbar(
+                WindowId(1),
+                Rect::new(0, 1032, 1920, 1080),
+                Edge::Top,
+                true,
+            )],
+            cursor: None,
+        });
+        let _ = sim.apply_command(Command::SetCursorBrushEnabled(false));
+        let _ = sim.apply_command(Command::SetToysEnabled(true));
+        let _ = sim.apply_command(Command::TriggerSnowman);
+
+        for _ in 0..80 {
+            sim.step(0.05);
+        }
+        assert_eq!(sim.frame().snowmen.len(), 1);
+        let man = sim.frame().snowmen[0];
+        assert_eq!(man.visible_tiers, 3);
+        let mx = man.x.round() as i32;
+        let my = (man.baseline_y - 12.0).round() as i32;
+
+        // 60px over 150ms = 400 px/s (< 720 px/s threshold): must NOT knock a tier after a stall.
+        // Then 60px over 16ms = 3750 px/s (> 720 px/s threshold): MUST knock 1 tier.
+        let mut source = ScriptedCursorSource {
+            responses: VecDeque::from([
+                Ok(CursorSample {
+                    x: mx - 30,
+                    y: my,
+                    active: true,
+                }),
+                Ok(CursorSample {
+                    x: mx + 30,
+                    y: my,
+                    active: true,
+                }),
+                Ok(CursorSample {
+                    x: mx - 30,
+                    y: my,
+                    active: true,
+                }),
+                Ok(CursorSample {
+                    x: mx + 30,
+                    y: my,
+                    active: true,
+                }),
+            ]),
+            calls: 0,
+        };
+        let t0 = Instant::now();
+        let mut sampler = CursorSamplerState::default();
+        sample_and_apply_cursor(&mut source, &mut sim, &mut sampler, t0);
+        sample_and_apply_cursor(
+            &mut source,
+            &mut sim,
+            &mut sampler,
+            t0 + Duration::from_millis(150),
+        );
+        assert_eq!(
+            sim.frame().snowmen[0].visible_tiers,
+            3,
+            "slow sweep after 150ms stall must not trigger false snowman knock"
+        );
+
+        sample_and_apply_cursor(
+            &mut source,
+            &mut sim,
+            &mut sampler,
+            t0 + Duration::from_millis(250),
+        );
+        sample_and_apply_cursor(
+            &mut source,
+            &mut sim,
+            &mut sampler,
+            t0 + Duration::from_millis(266),
+        );
+        assert_eq!(
+            sim.frame().snowmen[0].visible_tiers,
+            2,
+            "brisk 16ms sweep must still knock snowman tier cleanly"
+        );
     }
 
     #[test]

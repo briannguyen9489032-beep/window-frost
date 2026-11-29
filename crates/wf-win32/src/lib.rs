@@ -108,10 +108,36 @@ pub fn pump_messages_until(deadline: Instant) -> bool {
     pump_messages_until_with_dialog(deadline, None)
 }
 
-/// Validates that a manually launched release URL uses HTTPS without control characters.
+/// Validates that a manually launched release URL targets the repository GitHub releases HTTPS URL without control or whitespace characters.
 pub fn is_allowed_release_url(url: &str) -> bool {
-    url.starts_with("https://") && !url.chars().any(char::is_control)
+    const PREFIX: &str = "https://github.com/";
+    url.starts_with(PREFIX)
+        && url.len() > PREFIX.len()
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
 }
+
+/// Shows a native informational warning dialog if opening the manual releases page fails.
+#[cfg(windows)]
+pub fn show_release_page_error(url: &str, details: &str) {
+    let body = format!(
+        "Could not open the Window Frost releases page in your default browser.\n\nURL: {url}\nDetails: {details}"
+    );
+    let wide_body: Vec<u16> = body.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide_body` is a live null-terminated UTF-16 buffer and caption is a static UTF-16 literal.
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
+            None,
+            windows::core::PCWSTR(wide_body.as_ptr()),
+            windows::core::w!("Window Frost — Releases Page"),
+            windows::Win32::UI::WindowsAndMessaging::MB_OK
+                | windows::Win32::UI::WindowsAndMessaging::MB_ICONWARNING,
+        );
+    }
+}
+
+/// No-op on non-Windows hosts when opening the manual releases page fails.
+#[cfg(not(windows))]
+pub fn show_release_page_error(_url: &str, _details: &str) {}
 
 /// Opens the public Window Frost release page in the user's default browser when explicitly requested.
 #[cfg(windows)]
@@ -508,6 +534,14 @@ mod tests {
     fn release_url_validation_allows_https_and_rejects_unsafe_schemes() {
         assert!(crate::is_allowed_release_url(
             wf_core::config::RELEASES_LATEST_URL
+        ));
+        assert!(!crate::is_allowed_release_url("https://"));
+        assert!(!crate::is_allowed_release_url("https://github.com/"));
+        assert!(!crate::is_allowed_release_url(
+            "https://example.com/releases"
+        ));
+        assert!(!crate::is_allowed_release_url(
+            "https://github.com/user/repo with space"
         ));
         assert!(!crate::is_allowed_release_url("http://example.com"));
         assert!(!crate::is_allowed_release_url("file:///C:/Windows/cmd.exe"));

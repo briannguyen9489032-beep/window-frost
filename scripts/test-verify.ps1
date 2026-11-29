@@ -337,7 +337,22 @@ try {
     New-PeFixture -Path $delayNetExe -StandardDlls @('KERNEL32.dll') -DelayDlls @('ws2_32.dll')
     Assert-VerifyFailure $delayNetExe 'Network DLL dependency.*ws2_32\.dll' 'delay-loaded ws2_32.dll'
 
-    Write-Host "==> test-verify.ps1 passed (14/14 PE fixture assertions)"
+    # 15. Lower-level Win11 HTTP transport DLL import rejected
+    $webioExe = Join-Path $tempDir 'std_webio.exe'
+    New-PeFixture -Path $webioExe -StandardDlls @('KERNEL32.dll', 'webio.dll')
+    Assert-VerifyFailure $webioExe 'Network DLL dependency.*webio\.dll' 'standard webio.dll'
+
+    # 16. Delay-loaded IP helper probing DLL import rejected
+    $iphlpapiExe = Join-Path $tempDir 'delay_iphlpapi.exe'
+    New-PeFixture -Path $iphlpapiExe -StandardDlls @('KERNEL32.dll') -DelayDlls @('iphlpapi.dll')
+    Assert-VerifyFailure $iphlpapiExe 'Network DLL dependency.*iphlpapi\.dll' 'delay-loaded iphlpapi.dll'
+
+    # 17. Standard CryptNet URL retrieval DLL import rejected
+    $cryptnetExe = Join-Path $tempDir 'std_cryptnet.exe'
+    New-PeFixture -Path $cryptnetExe -StandardDlls @('KERNEL32.dll', 'cryptnet.dll')
+    Assert-VerifyFailure $cryptnetExe 'Network DLL dependency.*cryptnet\.dll' 'standard cryptnet.dll'
+
+    Write-Host "==> test-verify.ps1 passed (17/17 PE fixture assertions)"
 }
 finally {
     if (Test-Path -LiteralPath $tempDir) {

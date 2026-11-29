@@ -443,7 +443,7 @@ mod imp {
                     menu,
                     MF_STRING,
                     MENU_OPEN_RELEASE_PAGE as usize,
-                    w!("Check for Updates..."),
+                    w!("Releases Page..."),
                 );
                 let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE_PAUSE as usize, toggle_label);
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
