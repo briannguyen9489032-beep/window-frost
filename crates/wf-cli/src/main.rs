@@ -249,6 +249,7 @@ pub(crate) struct BenchReport {
     pub full_p50_ms: f64,
     pub full_p95_ms: f64,
     pub full_max_ms: f64,
+    pub cold_dirty_ms: f64,
     pub dirty_p50_ms: f64,
     pub dirty_p95_ms: f64,
     pub dirty_max_ms: f64,
@@ -289,40 +290,36 @@ fn run_benchmark(
         .ok_or_else(|| "buffer size overflow".to_string())?;
 
     let screen = Rect::new(0, 0, width, height);
-    let mut sim = Simulation::new(0x0057_4631);
-    sim.set_monitor_bottom_fallback(true);
-    sim.set_display_scale(clamped_scale);
-    sim.set_monitor_scales(vec![(screen, clamped_scale)]);
-    let _ = sim.apply_command(Command::SetPreset(preset));
     let scene = build_scenario_scene(Scenario::FullShowcase, screen);
-    sim.apply_scene(scene);
-
     let plow_at = warmup_frames / 2;
+
+    // Pass 1: independent simulation + full-frame rasterizer (isolated working set).
+    let mut sim_full = Simulation::new(0x0057_4631);
+    sim_full.set_monitor_bottom_fallback(true);
+    sim_full.set_display_scale(clamped_scale);
+    sim_full.set_monitor_scales(vec![(screen, clamped_scale)]);
+    let _ = sim_full.apply_command(Command::SetPreset(preset));
+    sim_full.apply_scene(scene.clone());
     for step_idx in 0..warmup_frames {
         if step_idx == plow_at {
-            sim.trigger_snowplow_for_test();
+            sim_full.trigger_snowplow_for_test();
         }
-        sim.step(1.0 / 60.0);
+        sim_full.step(1.0 / 60.0);
     }
 
     let mut full_buf = vec![0u8; buf_len];
-    let mut dirty_buf = vec![0u8; buf_len];
-    let mut raster = SoftwareRasterizer::new();
-    let mut dirty = DirtyTracker::default();
-
+    let mut full_raster = SoftwareRasterizer::new();
     let mut sim_samples = Vec::with_capacity(frames);
     let mut full_samples = Vec::with_capacity(frames);
-    let mut dirty_samples = Vec::with_capacity(frames);
 
     for _ in 0..frames {
         let t_sim = Instant::now();
-        sim.step(1.0 / 60.0);
+        sim_full.step(1.0 / 60.0);
         sim_samples.push(t_sim.elapsed().as_secs_f64() * 1000.0);
 
-        let frame = sim.frame();
-
+        let frame = sim_full.frame();
         let t_full = Instant::now();
-        raster.draw(
+        full_raster.draw(
             frame,
             BgraTarget {
                 screen,
@@ -331,9 +328,44 @@ fn run_benchmark(
             },
         );
         full_samples.push(t_full.elapsed().as_secs_f64() * 1000.0);
+    }
+    drop(full_buf);
 
+    // Pass 2: independent simulation + dirty-tracker rasterizer (no L3 eviction from full_buf).
+    let mut sim_dirty = Simulation::new(0x0057_4631);
+    sim_dirty.set_monitor_bottom_fallback(true);
+    sim_dirty.set_display_scale(clamped_scale);
+    sim_dirty.set_monitor_scales(vec![(screen, clamped_scale)]);
+    let _ = sim_dirty.apply_command(Command::SetPreset(preset));
+    sim_dirty.apply_scene(scene);
+    for step_idx in 0..warmup_frames {
+        if step_idx == plow_at {
+            sim_dirty.trigger_snowplow_for_test();
+        }
+        sim_dirty.step(1.0 / 60.0);
+    }
+
+    let mut dirty_buf = vec![0u8; buf_len];
+    let mut dirty_raster = SoftwareRasterizer::new();
+    let mut dirty = DirtyTracker::default();
+    let t_cold = Instant::now();
+    let _ = dirty_raster.draw_dirty(
+        sim_dirty.frame(),
+        BgraTarget {
+            screen,
+            stride,
+            bytes: &mut dirty_buf,
+        },
+        &mut dirty,
+    );
+    let cold_dirty_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+
+    let mut dirty_samples = Vec::with_capacity(frames);
+    for _ in 0..frames {
+        sim_dirty.step(1.0 / 60.0);
+        let frame = sim_dirty.frame();
         let t_dirty = Instant::now();
-        let _ = raster.draw_dirty(
+        let _ = dirty_raster.draw_dirty(
             frame,
             BgraTarget {
                 screen,
@@ -359,6 +391,7 @@ fn run_benchmark(
         full_p50_ms,
         full_p95_ms,
         full_max_ms,
+        cold_dirty_ms,
         dirty_p50_ms,
         dirty_p95_ms,
         dirty_max_ms,
@@ -1220,7 +1253,7 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             let scale = scale_arg.unwrap_or(if width >= 3000 { 2.0 } else { 1.0 });
             let report = run_benchmark(width, height, frames, preset, scale, 180)?;
             println!(
-                "bench {}x{} ({} frames, preset={}, scale={:.2}):\n  sim:   p50={:.3}ms  p95={:.3}ms\n  full:  p50={:.3}ms  p95={:.3}ms  max={:.3}ms\n  dirty: p50={:.3}ms  p95={:.3}ms  max={:.3}ms",
+                "bench {}x{} ({} frames, preset={}, scale={:.2}):\n  sim:   p50={:.3}ms  p95={:.3}ms\n  full:  p50={:.3}ms  p95={:.3}ms  max={:.3}ms\n  dirty: cold={:.3}ms  p50={:.3}ms  p95={:.3}ms  max={:.3}ms",
                 report.width,
                 report.height,
                 report.frames,
@@ -1231,6 +1264,7 @@ fn run_cli(args: &[String]) -> Result<(), String> {
                 report.full_p50_ms,
                 report.full_p95_ms,
                 report.full_max_ms,
+                report.cold_dirty_ms,
                 report.dirty_p50_ms,
                 report.dirty_p95_ms,
                 report.dirty_max_ms,
@@ -1485,6 +1519,7 @@ mod tests {
             report.full_p50_ms,
             report.full_p95_ms,
             report.full_max_ms,
+            report.cold_dirty_ms,
             report.dirty_p50_ms,
             report.dirty_p95_ms,
             report.dirty_max_ms,

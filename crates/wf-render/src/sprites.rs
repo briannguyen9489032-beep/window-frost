@@ -247,6 +247,55 @@ pub(crate) fn sample_sprite_bilinear_fp16(sprite: &SpriteMask, sx_fp: i32, sy_fp
     }
 }
 
+/// Precomputes bit-identical vertical bilinear sums across row `y0 = sy_fp >> 16` for unrotated
+/// (`sin_a == 0`) horizontal scans (`out[x + 1]` stores `top[x]*inv_fy + bot[x]*fy` for `x = -1..=32`).
+#[inline]
+pub(crate) fn precompute_unrotated_row_v(
+    sprite: &SpriteMask,
+    sy_fp: i32,
+    out: &mut [u32; SPRITE_SIZE + 2],
+) -> bool {
+    let y0 = (sy_fp >> 16) as isize;
+    if y0 < -1 || y0 >= SPRITE_SIZE as isize {
+        return false;
+    }
+    let fy = ((sy_fp >> 8) & 0xFF) as u32;
+    let inv_fy = 256 - fy;
+    out[0] = 0;
+    out[SPRITE_SIZE + 1] = 0;
+    if y0 >= 0 && (y0 + 1) < SPRITE_SIZE as isize {
+        let row0 = (y0 as usize) * SPRITE_SIZE;
+        let row1 = row0 + SPRITE_SIZE;
+        for x in 0..SPRITE_SIZE {
+            out[x + 1] = u32::from(sprite[row0 + x]) * inv_fy + u32::from(sprite[row1 + x]) * fy;
+        }
+    } else if y0 == -1 {
+        for x in 0..SPRITE_SIZE {
+            out[x + 1] = u32::from(sprite[x]) * fy;
+        }
+    } else {
+        let row0 = (SPRITE_SIZE - 1) * SPRITE_SIZE;
+        for x in 0..SPRITE_SIZE {
+            out[x + 1] = u32::from(sprite[row0 + x]) * inv_fy;
+        }
+    }
+    true
+}
+
+/// Completes the horizontal bilinear pass from a scanline table filled by
+/// [`precompute_unrotated_row_v`], matching [`sample_sprite_bilinear_fp16`] bit-for-bit.
+#[inline(always)]
+pub(crate) fn sample_unrotated_col_v(row_v: &[u32; SPRITE_SIZE + 2], sx_fp: i32) -> u8 {
+    let x0 = (sx_fp >> 16) as isize;
+    if x0 < -1 || x0 >= SPRITE_SIZE as isize {
+        return 0;
+    }
+    let fx = ((sx_fp >> 8) & 0xFF) as u32;
+    let inv_fx = 256 - fx;
+    let idx = (x0 + 1) as usize;
+    ((row_v[idx] * inv_fx + row_v[idx + 1] * fx + 32_768) >> 16) as u8
+}
+
 /// Samples a `32x32` alpha mask with bilinear interpolation in normalized `[0, 1)` UV space.
 #[inline]
 pub(crate) fn sample_sprite_bilinear(sprite: &SpriteMask, u: f32, v: f32) -> u8 {

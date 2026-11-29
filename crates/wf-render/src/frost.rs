@@ -616,8 +616,106 @@ pub(crate) fn copy_corner_frost_cached_onto_zeroed(
     }
 }
 
+/// Pre-resolved immutable view into cached premultiplied corner frost tiles for a single frame.
+pub(crate) struct PreparedCornerFrost<'a> {
+    target_w: i32,
+    target_h: i32,
+    rects: [Rect; 4],
+    premul_tiles: &'a [Vec<u8>; 4],
+    top_band_bottom: i32,
+    bot_band_top: i32,
+}
+
+impl<'a> PreparedCornerFrost<'a> {
+    /// Copies matching cached corner frost pixels into already-zeroed destination `[lx0..lx1) x [ly0..ly1)`.
+    pub(crate) fn copy_onto_zeroed_span(
+        &self,
+        target: &mut BgraTarget<'_>,
+        lx0: i32,
+        ly0: i32,
+        lx1: i32,
+        ly1: i32,
+    ) {
+        if ly1 <= self.bot_band_top && ly0 >= self.top_band_bottom {
+            return;
+        }
+        let clipped_arg = Rect::new(
+            lx0.max(0),
+            ly0.max(0),
+            lx1.min(self.target_w),
+            ly1.min(self.target_h),
+        );
+        if clipped_arg.is_empty() {
+            return;
+        }
+        for (corner_idx, rect) in self.rects.iter().enumerate() {
+            let Some(ix) = rect.intersect(clipped_arg) else {
+                continue;
+            };
+            let tile_w = rect.width() as usize;
+            let tile_h = rect.height() as usize;
+            let tile = &self.premul_tiles[corner_idx];
+            if tile.len() < tile_w * tile_h * 4 {
+                continue;
+            }
+            let copy_bytes = (ix.width() as usize) * 4;
+            let tx0 = (ix.left - rect.left) as usize;
+            let dst_x0 = ix.left as usize;
+            for gy in ix.top..ix.bottom {
+                let ty = (gy - rect.top) as usize;
+                let src_off = (ty * tile_w + tx0) * 4;
+                let dst_off = (gy as usize) * target.stride + dst_x0 * 4;
+                target.bytes[dst_off..dst_off + copy_bytes]
+                    .copy_from_slice(&tile[src_off..src_off + copy_bytes]);
+            }
+        }
+    }
+}
+
+/// Resolves and prepares the active premultiplied corner frost cache entry once per frame.
+pub(crate) fn prepare_corner_frost_for_target<'a>(
+    target_w: i32,
+    target_h: i32,
+    intensity: f32,
+    ui_scale: f32,
+    theme: WinterTheme,
+    cache: &'a mut CornerFrostCache,
+) -> Option<PreparedCornerFrost<'a>> {
+    if target_w <= 0
+        || target_h <= 0
+        || !intensity.is_finite()
+        || !ui_scale.is_finite()
+        || intensity <= 0.005
+    {
+        return None;
+    }
+    let intensity_u16 = intensity_to_u16(intensity);
+    let entry = ensure_entry_and_premul(cache, target_w, target_h, ui_scale, theme, intensity_u16);
+    let top_band_bottom = [entry.rects[0], entry.rects[1]]
+        .into_iter()
+        .filter(|r| !r.is_empty())
+        .map(|r| r.bottom)
+        .max()
+        .unwrap_or(0);
+    let bot_band_top = [entry.rects[2], entry.rects[3]]
+        .into_iter()
+        .filter(|r| !r.is_empty())
+        .map(|r| r.top)
+        .min()
+        .unwrap_or(target_h);
+    Some(PreparedCornerFrost {
+        target_w,
+        target_h,
+        rects: entry.rects,
+        premul_tiles: &entry.premul_tiles,
+        top_band_bottom,
+        bot_band_top,
+    })
+}
+
 /// Fast-copies only the portions of cached premultiplied corner frost intersecting `clip_local`
 /// (in local `[0, width) x [0, height)` pixel coordinates) onto already-zeroed destination rows.
+#[cfg(test)]
 pub(crate) fn copy_corner_frost_clipped_onto_zeroed(
     target: &mut BgraTarget<'_>,
     clip_local: Rect,

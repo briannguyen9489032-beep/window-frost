@@ -165,19 +165,36 @@ pub fn draw_icicle_with_theme(icicle: &Icicle, theme: WinterTheme, target: &mut 
             0.0
         };
         let row_offset = (ly as usize) * target.stride;
+        let dy_tip = py - tip_y;
+        let in_tip_band = dy_tip.abs() < tip_radius;
+        let tip_half = if in_tip_band {
+            (tip_radius * tip_radius - dy_tip * dy_tip).max(0.0).sqrt()
+        } else {
+            0.0
+        };
+        let row_half = (hw + 0.5).max(tip_half);
+        let row_x0 = (local_cx - row_half)
+            .floor()
+            .clamp(f64::from(x0), f64::from(x1)) as i32;
+        let row_x1 = (local_cx + row_half)
+            .ceil()
+            .clamp(f64::from(x0), f64::from(x1)) as i32;
 
-        for lx in x0..x1 {
+        for lx in row_x0..row_x1 {
             let px = f64::from(lx) + 0.5;
             let dx = px - local_cx;
             let edge_cov = (hw - dx.abs() + 0.5).clamp(0.0, 1.0);
             let body_cov = edge_cov * v_cov;
 
             // Tip droplet glint (stays bounded by vertical icicle clip).
-            let dy_tip = py - tip_y;
-            let d_tip = (dx * dx + dy_tip * dy_tip).sqrt();
-            let tip_glint = (1.0 - d_tip / tip_radius).clamp(0.0, 1.0).powf(1.8)
-                * (0.18 + 0.82 * glint_pulse)
-                * v_cov;
+            let tip_glint = if in_tip_band && dx.abs() < tip_radius {
+                let d_tip = (dx * dx + dy_tip * dy_tip).sqrt();
+                (1.0 - d_tip / tip_radius).clamp(0.0, 1.0).powf(1.8)
+                    * (0.18 + 0.82 * glint_pulse)
+                    * v_cov
+            } else {
+                0.0
+            };
 
             if body_cov <= 0.0 && tip_glint <= 0.0 {
                 continue;

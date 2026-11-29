@@ -10,7 +10,7 @@ pub mod toy;
 use sprites::{
     SPRITE_COUNT, SPRITE_SIZE, SpriteMask, build_sprite_halos, build_sprites,
     compute_sprite_max_uv_radius_sq, flake_halo_bgr, flake_shade_bgr, flake_tint_bgr,
-    sample_sprite_bilinear_fp16,
+    precompute_unrotated_row_v, sample_sprite_bilinear_fp16, sample_unrotated_col_v,
 };
 use wf_core::{
     BgraTarget, DepthLayer, DirtyRegionState, Flake, Frame, Rasterizer, Rect, WinterTheme,
@@ -306,46 +306,101 @@ impl SoftwareRasterizer {
                 }
 
                 let row = &mut target.bytes[row_offset..row_offset + (row_x1 as usize) * 4];
-                for lx in row_x0..row_x1 {
-                    let fill_mask = if fill_row_in && (-0.5..0.5).contains(&du_fill) {
-                        sample_sprite_bilinear_fp16(sprite, tx_fp, ty_fp)
-                    } else {
-                        0
-                    };
-                    let du_sh = du_fill - sdx_inv;
-                    let shadow_mask = if sh_row_in && (-0.5..0.5).contains(&du_sh) {
-                        sample_sprite_bilinear_fp16(
+                if sin_a == 0.0 {
+                    let mut fill_row_v = [0u32; SPRITE_SIZE + 2];
+                    let fill_valid =
+                        fill_row_in && precompute_unrotated_row_v(sprite, ty_fp, &mut fill_row_v);
+                    let mut sh_row_v = [0u32; SPRITE_SIZE + 2];
+                    let sh_valid = sh_row_in
+                        && precompute_unrotated_row_v(
                             sprite,
-                            tx_fp.wrapping_add(sh_dtx_fp),
                             ty_fp.wrapping_add(sh_dty_fp),
-                        )
-                    } else {
-                        0
-                    };
+                            &mut sh_row_v,
+                        );
+                    let mut sh_tx_fp = tx_fp.wrapping_add(sh_dtx_fp);
+                    for lx in row_x0..row_x1 {
+                        let fill_mask = if fill_valid && (-0.5..0.5).contains(&du_fill) {
+                            sample_unrotated_col_v(&fill_row_v, tx_fp)
+                        } else {
+                            0
+                        };
+                        let du_sh = du_fill - sdx_inv;
+                        let shadow_mask = if sh_valid && (-0.5..0.5).contains(&du_sh) {
+                            sample_unrotated_col_v(&sh_row_v, sh_tx_fp)
+                        } else {
+                            0
+                        };
 
-                    if shadow_mask != 0 || fill_mask != 0 {
-                        let fill_att = 256 - ((u32::from(fill_mask) * 218) >> 8);
-                        let shadow_a =
-                            ((u32::from(shadow_mask) * fill_att * eff_alpha_u32 * shadow_weight
+                        if shadow_mask != 0 || fill_mask != 0 {
+                            let fill_att = 256 - ((u32::from(fill_mask) * 218) >> 8);
+                            let shadow_a = ((u32::from(shadow_mask)
+                                * fill_att
+                                * eff_alpha_u32
+                                * shadow_weight
                                 + 8_355_840)
                                 >> 24)
                                 .min(255) as u8;
-                        let fill_a = div255_round(u16::from(fill_mask) * eff_alpha_u16);
-                        blend_flake_pixel_fused(
-                            &mut row[(lx as usize) * 4..][..4],
-                            [hb, hg, hr],
-                            shadow_a,
-                            fill_a,
-                            dir_t_fp,
-                            [tb_u32, tg_u32, tr_u32],
-                            [sb_u32, sg_u32, sr_u32],
-                        );
-                    }
+                            let fill_a = div255_round(u16::from(fill_mask) * eff_alpha_u16);
+                            blend_flake_pixel_fused(
+                                &mut row[(lx as usize) * 4..][..4],
+                                [hb, hg, hr],
+                                shadow_a,
+                                fill_a,
+                                dir_t_fp,
+                                [tb_u32, tg_u32, tr_u32],
+                                [sb_u32, sg_u32, sr_u32],
+                            );
+                        }
 
-                    du_fill += inv_diam;
-                    tx_fp = tx_fp.wrapping_add(dtx_dx_fp);
-                    ty_fp = ty_fp.wrapping_add(dty_dx_fp);
-                    dir_t_fp = dir_t_fp.wrapping_add(dir_dt_dx_fp);
+                        du_fill += inv_diam;
+                        tx_fp = tx_fp.wrapping_add(dtx_dx_fp);
+                        sh_tx_fp = sh_tx_fp.wrapping_add(dtx_dx_fp);
+                        dir_t_fp = dir_t_fp.wrapping_add(dir_dt_dx_fp);
+                    }
+                } else {
+                    for lx in row_x0..row_x1 {
+                        let fill_mask = if fill_row_in && (-0.5..0.5).contains(&du_fill) {
+                            sample_sprite_bilinear_fp16(sprite, tx_fp, ty_fp)
+                        } else {
+                            0
+                        };
+                        let du_sh = du_fill - sdx_inv;
+                        let shadow_mask = if sh_row_in && (-0.5..0.5).contains(&du_sh) {
+                            sample_sprite_bilinear_fp16(
+                                sprite,
+                                tx_fp.wrapping_add(sh_dtx_fp),
+                                ty_fp.wrapping_add(sh_dty_fp),
+                            )
+                        } else {
+                            0
+                        };
+
+                        if shadow_mask != 0 || fill_mask != 0 {
+                            let fill_att = 256 - ((u32::from(fill_mask) * 218) >> 8);
+                            let shadow_a = ((u32::from(shadow_mask)
+                                * fill_att
+                                * eff_alpha_u32
+                                * shadow_weight
+                                + 8_355_840)
+                                >> 24)
+                                .min(255) as u8;
+                            let fill_a = div255_round(u16::from(fill_mask) * eff_alpha_u16);
+                            blend_flake_pixel_fused(
+                                &mut row[(lx as usize) * 4..][..4],
+                                [hb, hg, hr],
+                                shadow_a,
+                                fill_a,
+                                dir_t_fp,
+                                [tb_u32, tg_u32, tr_u32],
+                                [sb_u32, sg_u32, sr_u32],
+                            );
+                        }
+
+                        du_fill += inv_diam;
+                        tx_fp = tx_fp.wrapping_add(dtx_dx_fp);
+                        ty_fp = ty_fp.wrapping_add(dty_dx_fp);
+                        dir_t_fp = dir_t_fp.wrapping_add(dir_dt_dx_fp);
+                    }
                 }
             } else {
                 let dv_sh_outer = (py - cy_f32) * outer_inv_diam - sdy_outer_inv;
@@ -853,17 +908,24 @@ impl SoftwareRasterizer {
             &self.redraw_mask_scratch,
         );
         if changed.is_some() {
+            let prepared_frost = if has_frost {
+                frost::prepare_corner_frost_for_target(
+                    target_w,
+                    target_h,
+                    frame.frost_vignette,
+                    ui_scale,
+                    frame.theme,
+                    &mut self.frost_cache,
+                )
+            } else {
+                None
+            };
             clear_marked_tiles(
                 &mut target,
                 &self.redraw_mask_scratch,
                 tile_cols,
                 tile_rows,
-                has_frost.then_some(FrostRestoreParams {
-                    intensity: frame.frost_vignette,
-                    ui_scale,
-                    theme: frame.theme,
-                    cache: &mut self.frost_cache,
-                }),
+                prepared_frost.as_ref(),
             );
             let redraw_mask = std::mem::take(&mut self.redraw_mask_scratch);
             self.draw_dynamic_primitives_masked(
@@ -1147,19 +1209,12 @@ const fn theme_id(theme: WinterTheme) -> u8 {
     }
 }
 
-struct FrostRestoreParams<'a> {
-    intensity: f32,
-    ui_scale: f32,
-    theme: WinterTheme,
-    cache: &'a mut frost::CornerFrostCache,
-}
-
 fn clear_marked_tiles(
     target: &mut BgraTarget<'_>,
     tile_mask: &[u64],
     tile_cols: u16,
     tile_rows: u16,
-    mut restore_frost: Option<FrostRestoreParams<'_>>,
+    restore_frost: Option<&frost::PreparedCornerFrost<'_>>,
 ) {
     let target_w = target.screen.width();
     let target_h = target.screen.height();
@@ -1203,15 +1258,8 @@ fn clear_marked_tiles(
                 target.bytes[start..start + clear_bytes].fill(0);
             }
 
-            if let Some(params) = restore_frost.as_mut() {
-                frost::copy_corner_frost_clipped_onto_zeroed(
-                    target,
-                    Rect::new(lx0, ly0, lx1, ly1),
-                    params.intensity,
-                    params.ui_scale,
-                    params.theme,
-                    params.cache,
-                );
+            if let Some(params) = restore_frost {
+                params.copy_onto_zeroed_span(target, lx0, ly0, lx1, ly1);
             }
         }
     }
@@ -1596,6 +1644,17 @@ fn div255_round(x: u16) -> u8 {
     ((t + (t >> 8)) >> 8) as u8
 }
 
+/// Evaluates `div255_round(c0 * inv_a)` and `div255_round(c1 * inv_a)` in parallel via `u64` SWAR.
+#[inline(always)]
+fn div255_round_x2(c0: u8, c1: u8, inv_a: u16) -> (u8, u8) {
+    let inv = u64::from(inv_a);
+    let p0 = u64::from(c0) * inv + 128;
+    let p1 = u64::from(c1) * inv + 128;
+    let packed = p0 | (p1 << 32);
+    let res = (packed + ((packed >> 8) & 0x0000_FFFF_0000_FFFF)) >> 8;
+    ((res & 0xFF) as u8, ((res >> 32) & 0xFF) as u8)
+}
+
 #[inline]
 fn premul_channel(channel: u8, alpha: u8) -> u8 {
     div255_round(u16::from(channel) * u16::from(alpha))
@@ -1615,10 +1674,12 @@ pub(crate) fn blend_premul_src_over_bgra(dst: &mut [u8], sb: u8, sg: u8, sr: u8,
     }
 
     let inv_a = 255 - u16::from(sa);
-    let out_b = (u16::from(sb) + u16::from(div255_round(u16::from(dst[0]) * inv_a))).min(255) as u8;
-    let out_g = (u16::from(sg) + u16::from(div255_round(u16::from(dst[1]) * inv_a))).min(255) as u8;
-    let out_r = (u16::from(sr) + u16::from(div255_round(u16::from(dst[2]) * inv_a))).min(255) as u8;
-    let out_a = (u16::from(sa) + u16::from(div255_round(u16::from(dst[3]) * inv_a))).min(255) as u8;
+    let (db, dg) = div255_round_x2(dst[0], dst[1], inv_a);
+    let (dr, da) = div255_round_x2(dst[2], dst[3], inv_a);
+    let out_b = (u16::from(sb) + u16::from(db)).min(255) as u8;
+    let out_g = (u16::from(sg) + u16::from(dg)).min(255) as u8;
+    let out_r = (u16::from(sr) + u16::from(dr)).min(255) as u8;
+    let out_a = (u16::from(sa) + u16::from(da)).min(255) as u8;
 
     dst[0] = out_b.min(out_a);
     dst[1] = out_g.min(out_a);
@@ -4089,5 +4150,242 @@ mod tests {
         );
 
         assert_eq!(cached_bytes, direct_bytes);
+    }
+
+    #[test]
+    fn div255_round_x2_matches_scalar_for_all_inputs() {
+        use super::{div255_round, div255_round_x2};
+
+        for inv_a in 0u16..=255 {
+            for a in 0u8..=255 {
+                let b = a.wrapping_mul(17).wrapping_add(inv_a as u8);
+                let (got_a, got_b) = div255_round_x2(a, b, inv_a);
+                assert_eq!(got_a, div255_round(u16::from(a) * inv_a));
+                assert_eq!(got_b, div255_round(u16::from(b) * inv_a));
+            }
+        }
+    }
+
+    #[test]
+    fn unrotated_flake_fast_path_matches_general_bilinear_bit_for_bit() {
+        use crate::sprites::{
+            SPRITE_COUNT, SPRITE_SIZE, build_sprites, precompute_unrotated_row_v,
+            sample_sprite_bilinear_fp16, sample_unrotated_col_v,
+        };
+
+        let sprites = build_sprites();
+        for sprite in &sprites[..SPRITE_COUNT] {
+            for y_sub in -20i32..=(SPRITE_SIZE as i32 * 4 + 20) {
+                let sy_fp = y_sub * 16_384; // steps of 0.25 texels including border -1 and 32
+                let mut row_v = [0u32; SPRITE_SIZE + 2];
+                let valid = precompute_unrotated_row_v(sprite, sy_fp, &mut row_v);
+                for x_sub in -20i32..=(SPRITE_SIZE as i32 * 4 + 20) {
+                    let sx_fp = x_sub * 16_384;
+                    let expected = sample_sprite_bilinear_fp16(sprite, sx_fp, sy_fp);
+                    let got = if valid {
+                        sample_unrotated_col_v(&row_v, sx_fp)
+                    } else {
+                        0
+                    };
+                    assert_eq!(got, expected, "mismatch at sx_fp={sx_fp}, sy_fp={sy_fp}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn draw_dirty_compositor_transitions_match_cold_draw_and_direct_reference() {
+        use crate::{drift, frost, icicle};
+        use wf_core::{DepthLayer, DriftSegment, Flake, Icicle, WinterTheme};
+
+        let mut dirty_raster = SoftwareRasterizer::new();
+        let mut tracker = DirtyTracker::default();
+        // Unaligned negative origin forcing partial 1px edge tiles on both X and Y.
+        let screen = Rect::new(-173, -29, 319, 171);
+        let width = screen.width() as usize;
+        let height = screen.height() as usize;
+        let stride = width * 4;
+
+        let mut dirty_buf = vec![0u8; height * stride];
+        let mut prev_dirty_buf = dirty_buf.clone();
+
+        // Drift heights straddling chunk boundary 127/128 and tile boundary 31/32.
+        let mut h_front = vec![14u8; 200];
+        let h_back = vec![16u8; 200];
+
+        for step in 0..8usize {
+            if step == 1 {
+                // Mutate directly across chunk boundary 127/128 and tile boundary 31/32.
+                h_front[126] = 22;
+                h_front[127] = 24;
+                h_front[128] = 23;
+                h_front[129] = 19;
+            }
+            let mut contour = Vec::new();
+            let front_start = contour.len() as u32;
+            contour.extend_from_slice(&h_front);
+            let back_start = contour.len() as u32;
+            contour.extend_from_slice(&h_back);
+
+            let seg_front = DriftSegment {
+                owner: WindowId(10),
+                x0: -140,
+                y: 80,
+                contour_start: front_start,
+                contour_len: h_front.len() as u32,
+            };
+            let seg_back = DriftSegment {
+                owner: WindowId(20),
+                x0: -60,
+                y: 76,
+                contour_start: back_start,
+                contour_len: h_back.len() as u32,
+            };
+
+            let drifts: Vec<DriftSegment> = match step {
+                0..=2 => vec![seg_back, seg_front],
+                3 => vec![seg_front, seg_back], // z-order swap
+                _ => vec![seg_front],           // back drift removed completely
+            };
+            let overhangs: Vec<u8> = vec![4; drifts.len()];
+
+            let far_flakes = match step {
+                0..=5 => vec![Flake {
+                    depth: DepthLayer::Far,
+                    ..Flake::basic(-95.0 + (step as f32) * 19.0, 68.0, 2.5, 0, 175)
+                }],
+                _ => vec![],
+            };
+            let icicles = match step {
+                0..=6 => vec![Icicle {
+                    owner: WindowId(10),
+                    x: -100.0,
+                    root_y: 82,
+                    length: 20.0,
+                    root_width: 5.0,
+                    alpha: 195,
+                    glint_phase_rad: 0.25 * step as f32,
+                }],
+                _ => vec![], // removed on step 7
+            };
+
+            let frost_vignette = match step {
+                4 => 0.0, // frost disabled
+                _ => 0.35,
+            };
+            let ui_scale = if step >= 5 { 2.0 } else { 1.0 };
+            let theme = if step >= 6 {
+                WinterTheme::HolidaySparkle
+            } else {
+                WinterTheme::ClassicFrost
+            };
+
+            let frame = Frame {
+                flakes: &far_flakes,
+                drifts: &drifts,
+                drift_contour: &contour,
+                drift_overhangs: &overhangs,
+                icicles: &icicles,
+                theme,
+                frost_vignette,
+                ui_scale,
+                ..Frame::empty()
+            };
+
+            prev_dirty_buf.copy_from_slice(&dirty_buf);
+            let changed = dirty_raster.draw_dirty(
+                frame,
+                BgraTarget {
+                    screen,
+                    stride,
+                    bytes: &mut dirty_buf,
+                },
+                &mut tracker,
+            );
+
+            // 1) Compare against cold fresh full draw().
+            let mut cold_raster = SoftwareRasterizer::new();
+            let mut cold_buf = vec![0u8; height * stride];
+            cold_raster.draw(
+                frame,
+                BgraTarget {
+                    screen,
+                    stride,
+                    bytes: &mut cold_buf,
+                },
+            );
+            assert_eq!(
+                dirty_buf, cold_buf,
+                "cold draw parity failed on step {step}"
+            );
+
+            // 2) Compare against uncached direct drift reference (bypassing DriftChunkCache).
+            let mut direct_buf = vec![0u8; height * stride];
+            {
+                let mut direct_target = BgraTarget {
+                    screen,
+                    stride,
+                    bytes: &mut direct_buf,
+                };
+                if frost_vignette > 0.005 {
+                    frost::draw_corner_frost(&mut direct_target, frost_vignette, ui_scale, theme);
+                }
+                for fl in &far_flakes {
+                    cold_raster.draw_flake(fl, theme, &mut direct_target);
+                }
+                for ic in &icicles {
+                    icicle::draw_icicle_with_theme(ic, theme, &mut direct_target);
+                }
+                let mut smooth_scratch = Vec::new();
+                for (i, d) in drifts.iter().enumerate() {
+                    let hs = frame.drift_heights(d).expect("drift heights");
+                    drift::draw_sculpted_drift_with_scratch(
+                        d,
+                        hs,
+                        theme,
+                        &mut direct_target,
+                        &mut smooth_scratch,
+                    );
+                    let ov = if hs.len() >= drift::OVERHANG_MIN_SEGMENT_LEN && d.y >= screen.top {
+                        overhangs[i].min(drift::OVERHANG_MAX_DROP as u8)
+                    } else {
+                        0
+                    };
+                    drift::draw_drift_bezel_overhang_clamped(d, hs, theme, ov, &mut direct_target);
+                }
+            }
+            if dirty_buf != direct_buf {
+                for py in 0..height {
+                    for px in 0..width {
+                        let off = py * stride + px * 4;
+                        if dirty_buf[off..off + 4] != direct_buf[off..off + 4] {
+                            let wx = screen.left + px as i32;
+                            let wy = screen.top + py as i32;
+                            panic!(
+                                "uncached direct reference parity failed on step {step} at local ({px}, {py}) world ({wx}, {wy}): dirty={:?} direct={:?}",
+                                &dirty_buf[off..off + 4],
+                                &direct_buf[off..off + 4],
+                            );
+                        }
+                    }
+                }
+            }
+
+            // 3) Every pixel that changed relative to prev_dirty_buf must lie strictly within changed rect.
+            let changed_rect = changed.expect("transition frame must report changed rect");
+            for py in 0..height {
+                for px in 0..width {
+                    let off = py * stride + px * 4;
+                    if dirty_buf[off..off + 4] != prev_dirty_buf[off..off + 4] {
+                        let wx = screen.left + px as i32;
+                        let wy = screen.top + py as i32;
+                        assert!(
+                            changed_rect.contains(wx, wy),
+                            "modified pixel ({wx}, {wy}) fell outside returned changed rect {changed_rect:?} on step {step}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
