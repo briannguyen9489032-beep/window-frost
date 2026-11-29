@@ -268,12 +268,12 @@ fn sample_corner_pixel_base(params: &CornerBaseParams, dx: f64, dy: f64) -> [u8;
     let rime_veins = ridge_raw.powf(2.4) * (0.35 + 0.65 * cloud);
     let grain = value_noise_2d(sx * 0.26, sy * 0.26, seed ^ 0xC0DE);
 
-    let corner_mist = radial_fade.powf(1.85) * (0.32 + 0.30 * cloud);
+    let corner_mist = radial_fade.powf(1.85) * (0.36 + 0.34 * cloud);
     let edge_hug = ((1.0 - u).powf(3.3) * (1.0 - v).powf(1.35)
         + (1.0 - v).powf(3.3) * (1.0 - u).powf(1.35))
     .min(1.0)
         * radial_fade.powf(1.10)
-        * (0.14 + 0.22 * cloud);
+        * (0.18 + 0.24 * cloud);
     let mist = corner_mist + edge_hug;
 
     let rime_envelope = (1.0 - (r_norm / 0.94).clamp(0.0, 1.0)).powf(1.30);
@@ -288,7 +288,7 @@ fn sample_corner_pixel_base(params: &CornerBaseParams, dx: f64, dy: f64) -> [u8;
 
     let theta = dy.atan2(dx);
     let glint_hash = (dx.floor() as u64).wrapping_mul(0x9E37_79B9) ^ (dy.floor() as u64);
-    let (mist_rgb, rime_rgb) = corner_theme_rgb(
+    let (mut mist_rgb, rime_rgb) = corner_theme_rgb(
         params.theme,
         dx,
         dy,
@@ -297,6 +297,17 @@ fn sample_corner_pixel_base(params: &CornerBaseParams, dx: f64, dy: f64) -> [u8;
         rime_strength,
         glint_hash,
     );
+    // Subtle refraction skirt flanking crystalline rime veins keeps corner frost defined on light desktops.
+    let vein_skirt = (ridge_raw * (1.0 - ridge_raw) * 4.0)
+        .clamp(0.0, 1.0)
+        .powf(1.25)
+        * (1.0 - rime_veins).clamp(0.0, 1.0)
+        * rime_envelope;
+    let skirt_rgb = match params.theme {
+        WinterTheme::CozyHearth => [186.0, 166.0, 148.0],
+        _ => [112.0, 150.0, 198.0],
+    };
+    mist_rgb = lerp_rgb(mist_rgb, skirt_rgb, (vein_skirt * 0.55).clamp(0.0, 0.55));
     let crystal_mix = (rime_strength / (mist + rime_strength + 1e-4)).clamp(0.0, 1.0);
     let rgb = lerp_rgb(mist_rgb, rime_rgb, crystal_mix);
 
@@ -1390,5 +1401,52 @@ mod tests {
             max_channel_delta >= 6,
             "expected ClassicFrost over #EDF4FC light sky to produce >= 6 RGB delta, got {max_channel_delta}"
         );
+    }
+
+    #[test]
+    fn all_winter_themes_corner_frost_visible_on_win11_light_backdrop() {
+        let screen = Rect::new(0, 0, 320, 240);
+        let stride = 320 * 4;
+        let bg = [243u8, 246u8, 250u8];
+        for theme in WinterTheme::ALL {
+            let mut frost_buf = vec![0u8; 240 * stride];
+            draw_corner_frost(
+                &mut BgraTarget {
+                    screen,
+                    stride,
+                    bytes: &mut frost_buf,
+                },
+                0.30,
+                1.5,
+                theme,
+            );
+            // Center pixel must stay completely clear.
+            let center_off = (120 * stride) + (160 * 4);
+            assert_eq!(frost_buf[center_off + 3], 0);
+
+            let mut max_delta = 0u8;
+            for px in frost_buf.as_chunks::<4>().0 {
+                let a = px[3];
+                assert!(px[0] <= a && px[1] <= a && px[2] <= a);
+                if a == 0 {
+                    continue;
+                }
+                let inv = u16::from(255u8 - a);
+                let out_r =
+                    (u16::from(px[2]) + (u16::from(bg[0]) * inv + 127) / 255).min(255) as u8;
+                let out_g =
+                    (u16::from(px[1]) + (u16::from(bg[1]) * inv + 127) / 255).min(255) as u8;
+                let out_b =
+                    (u16::from(px[0]) + (u16::from(bg[2]) * inv + 127) / 255).min(255) as u8;
+                max_delta = max_delta
+                    .max(out_r.abs_diff(bg[0]))
+                    .max(out_g.abs_diff(bg[1]))
+                    .max(out_b.abs_diff(bg[2]));
+            }
+            assert!(
+                max_delta >= 8,
+                "expected {theme:?} corner frost over Win11 light backdrop to reach >= 8 RGB delta, got {max_delta}"
+            );
+        }
     }
 }

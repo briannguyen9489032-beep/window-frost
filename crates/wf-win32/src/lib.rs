@@ -108,7 +108,8 @@ pub fn pump_messages_until(deadline: Instant) -> bool {
     pump_messages_until_with_dialog(deadline, None)
 }
 
-/// Validates that a manually launched release URL targets the repository GitHub releases HTTPS URL without control or whitespace characters.
+/// Validates that a manually launched release URL targets the HTTPS `github.com` host with a
+/// non-empty path and no control or whitespace characters (callers pass `RELEASES_LATEST_URL`).
 pub fn is_allowed_release_url(url: &str) -> bool {
     const PREFIX: &str = "https://github.com/";
     url.starts_with(PREFIX)
@@ -118,26 +119,31 @@ pub fn is_allowed_release_url(url: &str) -> bool {
 
 /// Shows a native informational warning dialog if opening the manual releases page fails.
 #[cfg(windows)]
-pub fn show_release_page_error(url: &str, details: &str) {
+pub fn show_release_page_error(owner_hwnd: Option<isize>, url: &str, details: &str) {
     let body = format!(
         "Could not open the Window Frost releases page in your default browser.\n\nURL: {url}\nDetails: {details}"
     );
     let wide_body: Vec<u16> = body.encode_utf16().chain(std::iter::once(0)).collect();
-    // SAFETY: `wide_body` is a live null-terminated UTF-16 buffer and caption is a static UTF-16 literal.
+    let owner = owner_hwnd
+        .filter(|&h| h != 0)
+        .map(|h| windows::Win32::Foundation::HWND(h as *mut std::ffi::c_void));
+    // SAFETY: `wide_body` is a live null-terminated UTF-16 buffer, caption is a static UTF-16
+    // literal, and `owner` is either `None` or the live Settings dialog HWND on this UI thread.
     unsafe {
         let _ = windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
-            None,
+            owner,
             windows::core::PCWSTR(wide_body.as_ptr()),
             windows::core::w!("Window Frost — Releases Page"),
             windows::Win32::UI::WindowsAndMessaging::MB_OK
-                | windows::Win32::UI::WindowsAndMessaging::MB_ICONWARNING,
+                | windows::Win32::UI::WindowsAndMessaging::MB_ICONWARNING
+                | windows::Win32::UI::WindowsAndMessaging::MB_SETFOREGROUND,
         );
     }
 }
 
 /// No-op on non-Windows hosts when opening the manual releases page fails.
 #[cfg(not(windows))]
-pub fn show_release_page_error(_url: &str, _details: &str) {}
+pub fn show_release_page_error(_owner_hwnd: Option<isize>, _url: &str, _details: &str) {}
 
 /// Opens the public Window Frost release page in the user's default browser when explicitly requested.
 #[cfg(windows)]

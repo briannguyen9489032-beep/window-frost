@@ -154,8 +154,12 @@ pub fn compute_exposed_ledges_scaled(
                 0u16
             } else {
                 let mid_x = (i64::from(ax) + i64::from(bx)) as f32 * 0.5;
-                let s =
-                    crate::resolve_scale_for_point(monitor_scales, fallback_scale, mid_x, y as f32);
+                let s = crate::resolve_scale_for_point(
+                    monitor_scales,
+                    fallback_scale,
+                    mid_x,
+                    y.saturating_sub(1) as f32,
+                );
                 (s * 1000.0).round() as u16
             };
 

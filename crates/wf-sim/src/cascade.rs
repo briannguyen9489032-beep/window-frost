@@ -393,12 +393,41 @@ impl CascadeEngine {
         let remaining_cap = MAX_CLUMPS.saturating_sub(self.clumps.len());
         if remaining_cap == 0 {
             if !self.clumps.is_empty() {
-                let n = self.clumps.len() as u32;
+                let mut sum_wx = 0.0_f32;
+                for (idx, &h) in cells.iter().enumerate() {
+                    if h > 0 {
+                        sum_wx += (idx as f32) * f32::from(h);
+                    }
+                }
+                let pile_cx = left_x as f32 + (sum_wx / total_mass as f32) + 0.5;
+                let pile_cy = top_y as f32;
+
+                // Distribute into up to 4 spatially nearest clumps so overflow mass stays local to the closing window.
+                let mut nearest = [(0usize, f32::INFINITY); 4];
+                let mut count = 0usize;
+                for (idx, clump) in self.clumps.iter().enumerate() {
+                    let dx = clump.x - pile_cx;
+                    let dy = clump.y - pile_cy;
+                    let dist_sq = dx * dx + dy * dy;
+                    if count < nearest.len() {
+                        nearest[count] = (idx, dist_sq);
+                        count += 1;
+                    } else if let Some((worst_pos, _)) = nearest
+                        .iter()
+                        .enumerate()
+                        .max_by(|(_, a), (_, b)| a.1.total_cmp(&b.1))
+                        && dist_sq < nearest[worst_pos].1
+                    {
+                        nearest[worst_pos] = (idx, dist_sq);
+                    }
+                }
+
+                let n = count.max(1) as u32;
                 let base_add = total_mass / n;
                 let extra = (total_mass % n) as usize;
-                for (i, clump) in self.clumps.iter_mut().enumerate() {
-                    let add = base_add + u32::from(i < extra);
-                    clump.mass = clump.mass.saturating_add(add);
+                for (pos, &(clump_idx, _)) in nearest[..count].iter().enumerate() {
+                    let add = base_add + u32::from(pos < extra);
+                    self.clumps[clump_idx].mass = self.clumps[clump_idx].mass.saturating_add(add);
                 }
             }
             return;
@@ -1372,5 +1401,57 @@ mod tests {
         engine_one_slot.spawn_from_closed_pile_scaled(300, 100, &extra, 1.0, &mut rng);
         assert_eq!(engine_one_slot.clump_count(), MAX_CLUMPS);
         assert_eq!(engine_one_slot.total_active_mass(), pre_zero + extra_mass);
+    }
+
+    #[test]
+    fn full_pool_close_merges_mass_into_nearest_region_clumps_not_far_window() {
+        let mut rng = SplitMix64::new(0x10CA_1400);
+        let mut engine = CascadeEngine::new();
+        for i in 0..(MAX_CLUMPS / 2) {
+            engine.push_clump_scaled(
+                (100.0 + (i % 10) as f32, 100.0),
+                10,
+                (0.0, 20.0),
+                1.0,
+                &mut rng,
+            );
+        }
+        while engine.clump_count() < MAX_CLUMPS {
+            engine.push_clump_scaled((2800.0, 400.0), 10, (0.0, 20.0), 1.0, &mut rng);
+        }
+        assert_eq!(engine.clump_count(), MAX_CLUMPS);
+
+        let far_mass_before: u64 = engine
+            .clumps
+            .iter()
+            .filter(|c| c.x > 2000.0)
+            .map(|c| u64::from(c.mass))
+            .sum();
+        let near_mass_before: u64 = engine
+            .clumps
+            .iter()
+            .filter(|c| c.x < 500.0)
+            .map(|c| u64::from(c.mass))
+            .sum();
+
+        let cells = vec![10u8; 80];
+        let close_mass: u64 = cells.iter().map(|&h| u64::from(h)).sum();
+        engine.spawn_from_closed_pile_scaled(100, 60, &cells, 1.0, &mut rng);
+
+        let far_mass_after: u64 = engine
+            .clumps
+            .iter()
+            .filter(|c| c.x > 2000.0)
+            .map(|c| u64::from(c.mass))
+            .sum();
+        let near_mass_after: u64 = engine
+            .clumps
+            .iter()
+            .filter(|c| c.x < 500.0)
+            .map(|c| u64::from(c.mass))
+            .sum();
+
+        assert_eq!(far_mass_after, far_mass_before);
+        assert_eq!(near_mass_after, near_mass_before + close_mass);
     }
 }

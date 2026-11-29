@@ -1125,7 +1125,7 @@ impl Simulation {
                         &self.monitor_scales,
                         self.display_scale,
                         mid_x,
-                        ledge.y as f32,
+                        ledge.y.saturating_sub(1) as f32,
                     );
                     self.taskbar_spans.push(TaskbarSurfaceSpan::with_scale(
                         ledge.owner,
@@ -1147,7 +1147,7 @@ impl Simulation {
                 &self.monitor_scales,
                 self.display_scale,
                 mid_x,
-                ledge.y as f32,
+                ledge.y.saturating_sub(1) as f32,
             );
             let cap_limit = self.drift_cap_for_scale(ledge_scale);
             if let Some(owner) = self.owners.get_mut(&ledge.owner) {
@@ -2082,7 +2082,7 @@ impl Simulation {
                         &self.monitor_scales,
                         self.display_scale,
                         mid_x,
-                        ledge.y as f32,
+                        ledge.y.saturating_sub(1) as f32,
                     );
                     self.taskbar_spans.push(TaskbarSurfaceSpan::with_scale(
                         ledge.owner,
@@ -2104,7 +2104,7 @@ impl Simulation {
                 &self.monitor_scales,
                 self.display_scale,
                 mid_x,
-                ledge.y as f32,
+                ledge.y.saturating_sub(1) as f32,
             );
             let cap_limit = self.drift_cap_for_scale(ledge_scale);
             if let Some(owner) = self.owners.get_mut(&ledge.owner) {
@@ -7017,5 +7017,31 @@ mod tests {
             max_r <= 4.5,
             "2.0x trail powder radius must scale 2x (<= 4.5), not 4x (up to 8.8): max_r={max_r}"
         );
+    }
+
+    #[test]
+    fn vertically_stacked_mixed_dpi_monitors_use_upper_monitor_scale_at_exact_seam() {
+        let top_1x = Rect::new(0, 0, 1920, 1080);
+        let bottom_2x = Rect::new(0, 1080, 3840, 3240);
+        let mut sim = Simulation::new(0x57AC_0108);
+        sim.set_display_scale(1.0);
+        sim.set_monitor_scales(vec![(top_1x, 1.0), (bottom_2x, 2.0)]);
+
+        // Window snapped to bottom monitor top edge (y = 1080): its snowbank grows upward into y < 1080 (top_1x).
+        let id = WindowId(77);
+        sim.apply_scene(Scene {
+            monitors: vec![top_1x, bottom_2x],
+            surfaces: vec![WindowSurface::app(
+                id,
+                Rect::new(200, 1080, 700, 1480),
+                true,
+            )],
+            cursor: None,
+        });
+        let cap_at_seam = sim.owners[&id].caps[250];
+        let cap_1x = sim.drift_cap_for_scale(1.0);
+        let cap_2x = sim.drift_cap_for_scale(2.0);
+        assert_eq!(cap_at_seam, cap_1x);
+        assert!(cap_1x < cap_2x);
     }
 }

@@ -580,7 +580,11 @@ impl CommandHost for Win32CommandHost<'_> {
     }
 
     fn notify_release_page_error(&mut self, err: &str) {
-        wf_win32::show_release_page_error(wf_core::config::RELEASES_LATEST_URL, err);
+        wf_win32::show_release_page_error(
+            self.settings.dialog_hwnd_raw(),
+            wf_core::config::RELEASES_LATEST_URL,
+            err,
+        );
     }
 
     fn set_startup_enabled(&mut self, enabled: bool) -> Result<(), String> {
@@ -716,6 +720,8 @@ fn dispatch_user_command<O: OverlaySurface, H: CommandHost>(
     ControlFlow::Continue(())
 }
 
+const CURSOR_STALL_RESET_GAP: Duration = Duration::from_millis(250);
+
 #[derive(Debug, Default, Clone, Copy)]
 struct CursorSamplerState {
     last_sample_at: Option<Instant>,
@@ -726,13 +732,19 @@ impl CursorSamplerState {
         self.last_sample_at = None;
     }
 
-    fn elapsed_dt_secs(&mut self, now: Instant) -> f32 {
+    /// Returns `Some(dt)` for continuous samples within `CURSOR_STALL_RESET_GAP`,
+    /// or `None` when a fresh baseline must be established (first sample, reset, or long stall).
+    fn sample_dt_or_rebaseline(&mut self, now: Instant) -> Option<f32> {
         let dt = match self.last_sample_at {
-            Some(prev) => now
-                .saturating_duration_since(prev)
-                .as_secs_f32()
-                .clamp(SIM_DT_SECS, 0.5),
-            None => SIM_DT_SECS,
+            Some(prev) => {
+                let elapsed = now.saturating_duration_since(prev);
+                if elapsed > CURSOR_STALL_RESET_GAP {
+                    None
+                } else {
+                    Some(elapsed.as_secs_f32().clamp(SIM_DT_SECS, 0.25))
+                }
+            }
+            None => None,
         };
         self.last_sample_at = Some(now);
         dt
@@ -749,8 +761,14 @@ fn sample_and_apply_cursor<C: CursorSource>(
     let needs_cursor =
         cfg.cursor_brush_enabled || (cfg.toys_enabled && !sim.frame().snowmen.is_empty());
     if needs_cursor && let Ok(sample) = source.sample_cursor() {
-        let dt = sampler.elapsed_dt_secs(now);
-        sim.apply_cursor(Some(sample), dt);
+        match sampler.sample_dt_or_rebaseline(now) {
+            Some(dt) => sim.apply_cursor(Some(sample), dt),
+            None => {
+                // Clear any stale previous cursor position in Simulation before establishing baseline.
+                sim.apply_cursor(None, SIM_DT_SECS);
+                sim.apply_cursor(Some(sample), SIM_DT_SECS);
+            }
+        }
         return;
     }
     sampler.reset();
@@ -933,6 +951,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let had_activity = display_dirty || menu_ran || display_change_requested;
+        if had_activity {
+            cursor_sampler.reset();
+        }
 
         match state.mode {
             RunMode::Paused => {
@@ -2342,8 +2363,10 @@ mod tests {
         let mx = man.x.round() as i32;
         let my = (man.baseline_y - 12.0).round() as i32;
 
-        // 60px over 150ms = 400 px/s (< 720 px/s threshold): must NOT knock a tier after a stall.
-        // Then 60px over 16ms = 3750 px/s (> 720 px/s threshold): MUST knock 1 tier.
+        // 1) 60px over 150ms = 400 px/s (< 420 px/s threshold at 1x): must NOT knock a tier after a short stall.
+        // 2) 120px over 2000ms (> 250ms gap): re-baselines cleanly and must NOT knock.
+        // 3) sampler.reset() (pause/resume or tray menu): re-baselines cleanly and must NOT knock.
+        // 4) 60px over 16ms = 3750 px/s (> 420 px/s threshold at 1x): MUST knock 1 tier.
         let mut source = ScriptedCursorSource {
             responses: VecDeque::from([
                 Ok(CursorSample {
@@ -2353,6 +2376,16 @@ mod tests {
                 }),
                 Ok(CursorSample {
                     x: mx + 30,
+                    y: my,
+                    active: true,
+                }),
+                Ok(CursorSample {
+                    x: mx + 90,
+                    y: my,
+                    active: true,
+                }),
+                Ok(CursorSample {
+                    x: mx - 60,
                     y: my,
                     active: true,
                 }),
@@ -2384,17 +2417,44 @@ mod tests {
             "slow sweep after 150ms stall must not trigger false snowman knock"
         );
 
+        // 2000ms gap across snowman must re-baseline cleanly without knocking.
         sample_and_apply_cursor(
             &mut source,
             &mut sim,
             &mut sampler,
-            t0 + Duration::from_millis(250),
+            t0 + Duration::from_millis(2150),
+        );
+        assert_eq!(
+            sim.frame().snowmen[0].visible_tiers,
+            3,
+            "2000ms stall gap must re-baseline without false snowman knock"
+        );
+
+        // Explicit reset (pause/resume or tray menu) followed by jump across snowman must re-baseline.
+        sampler.reset();
+        sample_and_apply_cursor(
+            &mut source,
+            &mut sim,
+            &mut sampler,
+            t0 + Duration::from_millis(2166),
+        );
+        assert_eq!(
+            sim.frame().snowmen[0].visible_tiers,
+            3,
+            "sampler reset must re-baseline Simulation cursor without false knock"
+        );
+
+        sample_and_apply_cursor(
+            &mut source,
+            &mut sim,
+            &mut sampler,
+            t0 + Duration::from_millis(2200),
         );
         sample_and_apply_cursor(
             &mut source,
             &mut sim,
             &mut sampler,
-            t0 + Duration::from_millis(266),
+            t0 + Duration::from_millis(2216),
         );
         assert_eq!(
             sim.frame().snowmen[0].visible_tiers,

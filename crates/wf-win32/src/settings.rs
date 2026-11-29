@@ -202,7 +202,7 @@ pub(crate) fn clamp_window_rect_to_work_area(window: Rect, work_area: Rect) -> (
     (x, y)
 }
 
-/// Computes a layout DPI (`96..=window_dpi`) so the settings window fits both width and height of `work_area`.
+/// Computes a layout DPI (`72..=window_dpi`) so the settings window fits both width and height of `work_area`.
 pub(crate) fn fit_layout_dpi_to_work_area(
     window_dpi: u32,
     work_area_width: i32,
@@ -217,18 +217,20 @@ pub(crate) fn fit_layout_dpi_to_work_area(
         if work_area <= 0 || client_96 <= 0 {
             return base_dpi;
         }
-        let max_client = (work_area - nc.max(0) - 8).max(client_96);
+        let available = work_area - nc.max(0) - 8;
+        let min_dpi = if available < client_96 { 72 } else { 96 };
+        let max_client = available.max(scale_dpi(client_96, min_dpi));
         let current_client = scale_dpi(client_96, base_dpi);
         if current_client <= max_client {
             base_dpi
         } else {
             let scaled = ((i64::from(max_client) * 96) / i64::from(client_96)) as i32;
-            (scaled as u32).clamp(96, base_dpi)
+            (scaled as u32).clamp(min_dpi, base_dpi)
         }
     };
     let dpi_w = fit_axis(work_area_width, client_width_96, non_client_width_px);
     let dpi_h = fit_axis(work_area_height, client_height_96, non_client_height_px);
-    dpi_w.min(dpi_h).clamp(96, base_dpi)
+    dpi_w.min(dpi_h).clamp(72, base_dpi)
 }
 
 fn format_percent_clamped(slider_pos: i32, min: i32, max: i32) -> String {
@@ -1942,9 +1944,10 @@ mod imp {
             right: scale_dpi(CLIENT_WIDTH_96, dpi),
             bottom: scale_dpi(CLIENT_HEIGHT_96, dpi),
         };
-        // SAFETY: `fit_rect` is a valid mutable `RECT` passed to `AdjustWindowRectExForDpi`.
+        // SAFETY: `fit_rect` is a valid mutable `RECT` passed to `AdjustWindowRectExForDpi` at
+        // the monitor's actual `window_dpi` because Windows renders non-client chrome at `window_dpi`.
         let fit_adjusted =
-            unsafe { AdjustWindowRectExForDpi(&mut fit_rect, style, false, ex_style, dpi) };
+            unsafe { AdjustWindowRectExForDpi(&mut fit_rect, style, false, ex_style, window_dpi) };
         let (outer_w, outer_h) = if fit_adjusted.is_ok() {
             (
                 fit_rect.right - fit_rect.left,
@@ -1952,8 +1955,8 @@ mod imp {
             )
         } else {
             (
-                scale_dpi(CLIENT_WIDTH_96 + 16, dpi),
-                scale_dpi(CLIENT_HEIGHT_96 + 40, dpi),
+                scale_dpi(CLIENT_WIDTH_96, dpi) + non_client_w,
+                scale_dpi(CLIENT_HEIGHT_96, dpi) + non_client_h,
             )
         };
         // SAFETY: `hwnd` is a valid top-level window whose size is updated while preserving position.
@@ -2676,6 +2679,30 @@ mod tests {
         let raw_hwnd = win
             .dialog_hwnd_raw()
             .expect("visible settings window should expose dialog HWND");
+
+        // Verify bottom-right [Close] button lies strictly inside the live client rectangle.
+        // SAFETY: `raw_hwnd` is the live settings window and `GetDlgItem`/`ClientToScreen`/`GetWindowRect`
+        // operate on valid handles and stack-allocated structs for this test scope.
+        unsafe {
+            use windows::Win32::Foundation::{POINT, RECT};
+            use windows::Win32::Graphics::Gdi::ClientToScreen;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetClientRect, GetDlgItem, GetWindowRect,
+            };
+
+            let dlg = HWND(raw_hwnd as *mut c_void);
+            let mut client_rc = RECT::default();
+            assert!(GetClientRect(dlg, &mut client_rc).is_ok());
+            let mut client_origin = POINT { x: 0, y: 0 };
+            assert!(ClientToScreen(dlg, &mut client_origin).as_bool());
+            let close_btn = GetDlgItem(Some(dlg), 127).expect("ID_BTN_CLOSE child should exist");
+            let mut btn_rc = RECT::default();
+            assert!(GetWindowRect(close_btn, &mut btn_rc).is_ok());
+            assert!(btn_rc.left >= client_origin.x);
+            assert!(btn_rc.top >= client_origin.y);
+            assert!(btn_rc.right <= client_origin.x + client_rc.right);
+            assert!(btn_rc.bottom <= client_origin.y + client_rc.bottom);
+        }
 
         // Re-selecting active preset while Custom (CBN_SELENDOK) emits Command::SetPreset.
         // SAFETY: `raw_hwnd` is the live settings window HWND for this test scope.

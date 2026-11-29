@@ -292,7 +292,7 @@ pub struct ToysEngine {
     snowman: Option<SnowmanAgent>,
     snowplow_cooldown: f32,
     snowman_cooldown: f32,
-    followup_target: Option<(WindowId, Facing)>,
+    followup_target: Option<(TaskbarSurfaceSpan, Facing)>,
     last_clear_span: Option<(WindowId, i32, i32)>,
 }
 
@@ -493,11 +493,10 @@ impl ToysEngine {
         if !cur.active || !prev.active {
             return false;
         }
-        let dt = if dt_secs.is_finite() && dt_secs > 0.0 {
-            dt_secs.clamp(1.0 / 240.0, 0.25)
-        } else {
-            1.0 / 60.0
-        };
+        if !dt_secs.is_finite() || dt_secs <= 0.0 || dt_secs > 0.25 {
+            return false;
+        }
+        let dt = dt_secs.max(1.0 / 240.0);
         let dx = (i64::from(cur.x) - i64::from(prev.x)) as f32;
         let dy = (i64::from(cur.y) - i64::from(prev.y)) as f32;
         let dist_sq = dx * dx + dy * dy;
@@ -507,6 +506,9 @@ impl ToysEngine {
         };
         let scale = snowman.ui_scale;
         let dist = dist_sq.sqrt();
+        if dist > crate::cursor::MAX_CONTINUOUS_SWEEP_PX * scale {
+            return false;
+        }
         if dist < MIN_KNOCK_DIST_FLOOR_PX * scale
             || (dist / dt) < MIN_KNOCK_SPEED_PX_PER_SEC * scale
         {
@@ -594,15 +596,26 @@ impl ToysEngine {
             self.snowplow_cooldown = (self.snowplow_cooldown - dt).max(0.0);
             if self.snowplow_cooldown <= 0.0 {
                 let target_hint = self.followup_target.take();
-                let chosen = if let Some((target_owner, target_facing)) = target_hint
-                    && let Some(pinned_span) = spans.iter().enumerate().find_map(|(idx, &span)| {
-                        (span.owner == target_owner
-                            && span.width() >= MIN_TOY_SPAN_WIDTH
+                let chosen = if let Some((target_span, target_facing)) = target_hint {
+                    let is_eligible = |idx: usize, span: TaskbarSurfaceSpan| {
+                        span.width() >= MIN_TOY_SPAN_WIDTH
                             && span_drift_masses.get(idx).copied().unwrap_or(0)
-                                >= PLOW_DRIFT_MASS_THRESHOLD)
-                            .then_some(span)
-                    }) {
-                    Some((pinned_span, target_facing))
+                                >= PLOW_DRIFT_MASS_THRESHOLD
+                    };
+                    let matched = find_matching_span(spans, target_span).and_then(|matched_span| {
+                        spans
+                            .iter()
+                            .position(|s| *s == matched_span)
+                            .and_then(|idx| is_eligible(idx, matched_span).then_some(matched_span))
+                    });
+                    matched
+                        .or_else(|| {
+                            spans.iter().enumerate().find_map(|(idx, &span)| {
+                                (span.owner == target_span.owner && is_eligible(idx, span))
+                                    .then_some(span)
+                            })
+                        })
+                        .map(|span| (span, target_facing))
                 } else {
                     pick_plow_span(spans, span_drift_masses).map(|span| {
                         let facing = pick_plow_facing(span, self.snowman.as_ref(), Some(rng));
@@ -835,7 +848,7 @@ impl ToysEngine {
                     .unwrap_or(0);
                 if plow.turned_around_for_snowman && remaining_mass >= PLOW_DRIFT_MASS_THRESHOLD {
                     self.snowplow_cooldown = PLOW_FOLLOWUP_COOLDOWN_SECS;
-                    self.followup_target = Some((updated_span.owner, plow.facing));
+                    self.followup_target = Some((updated_span, plow.facing));
                 } else {
                     self.snowplow_cooldown = PLOW_COOLDOWN_SECS;
                     self.followup_target = None;
@@ -2251,5 +2264,166 @@ mod tests {
             }),
             "expected opposite-side follow-up plow within 10s after turnaround"
         );
+    }
+
+    #[test]
+    fn cursor_knock_rejects_long_dt_stalls_and_large_teleports() {
+        let mut engine = ToysEngine::new();
+        let mut rng = SplitMix64::new(0x57A1_1001);
+        let s = span(123, 0, 1920, 1080);
+        engine.trigger_snowman_now(s, &mut rng);
+
+        let mut dummy = Vec::new();
+        for _ in 0..80 {
+            engine.step_toys(0.05, &[s], &[0], |_, _, _| 0, &mut rng, &mut dummy);
+        }
+        let mut plows = Vec::new();
+        let mut snowmen = Vec::new();
+        engine.fill_frame(&mut plows, &mut snowmen);
+        assert_eq!(snowmen[0].visible_tiers, 3);
+
+        let mx = snowmen[0].x.round() as i32;
+        let my = (snowmen[0].baseline_y - 12.0).round() as i32;
+        let prev = Some(CursorSample {
+            x: mx - 60,
+            y: my,
+            active: true,
+        });
+        let cur = Some(CursorSample {
+            x: mx + 60,
+            y: my,
+            active: true,
+        });
+
+        let mut spray = Vec::new();
+        assert!(!engine.apply_cursor_knock_with_dt(cur, prev, 0.5, &mut rng, &mut spray));
+        assert!(!engine.apply_cursor_knock_with_dt(cur, prev, 2.0, &mut rng, &mut spray));
+
+        // 600px single-tick jump across snowman (> MAX_CONTINUOUS_SWEEP_PX) is a teleport, not a sweep.
+        let teleport_prev = Some(CursorSample {
+            x: mx - 300,
+            y: my,
+            active: true,
+        });
+        let teleport_cur = Some(CursorSample {
+            x: mx + 300,
+            y: my,
+            active: true,
+        });
+        assert!(!engine.apply_cursor_knock_with_dt(
+            teleport_cur,
+            teleport_prev,
+            1.0 / 60.0,
+            &mut rng,
+            &mut spray,
+        ));
+        engine.fill_frame(&mut plows, &mut snowmen);
+        assert_eq!(snowmen[0].visible_tiers, 3);
+
+        // Brisk 60px swipe at 1/60s still knocks 1 tier.
+        let brisk_prev = Some(CursorSample {
+            x: mx - 30,
+            y: my,
+            active: true,
+        });
+        let brisk_cur = Some(CursorSample {
+            x: mx + 30,
+            y: my,
+            active: true,
+        });
+        assert!(engine.apply_cursor_knock_with_dt(
+            brisk_cur,
+            brisk_prev,
+            1.0 / 60.0,
+            &mut rng,
+            &mut spray,
+        ));
+        engine.fill_frame(&mut plows, &mut snowmen);
+        assert_eq!(snowmen[0].visible_tiers, 2);
+    }
+
+    #[test]
+    fn snowplow_followup_pins_exact_split_span_on_shared_taskbar_owner() {
+        let mut engine = ToysEngine::new();
+        let mut rng = SplitMix64::new(0x5917_59A4);
+        // Same taskbar HWND (WindowId(1)) split into two disjoint spans: A [0..700) and B [1100..1920).
+        let span_a = span(1, 0, 700, 1032);
+        let span_b = span(1, 1100, 1920, 1032);
+        let spans = [span_a, span_b];
+        let mut cells_a = vec![6u8; span_a.width() as usize];
+        let mut cells_b = vec![4u8; span_b.width() as usize];
+        let mut spray = Vec::new();
+        let mut plows = Vec::new();
+        let mut snowmen = Vec::new();
+
+        // Build snowman specifically on span B.
+        engine.trigger_snowman_now(span_b, &mut rng);
+        for _ in 0..80 {
+            engine.step_toys(0.05, &spans, &[0, 0], |_, _, _| 0, &mut rng, &mut spray);
+        }
+        engine.trigger_snowplow_smart(span_b);
+        engine.fill_frame(&mut plows, &mut snowmen);
+        assert_eq!(plows.len(), 1);
+        assert_eq!(plows[0].clip_x0, span_b.x0);
+        assert_eq!(plows[0].clip_x1, span_b.x1);
+        let initial_facing = plows[0].facing;
+
+        let mut saw_exit = false;
+        for _ in 0..400 {
+            let ma: u32 = cells_a.iter().map(|&h| u32::from(h)).sum();
+            let mb: u32 = cells_b.iter().map(|&h| u32::from(h)).sum();
+            engine.step_toys(
+                0.05,
+                &spans,
+                &[ma, mb],
+                |_, cx0, cx1| {
+                    if cx1 <= span_a.x1 {
+                        clear_cell_slice(span_a.x0, &mut cells_a, cx0, cx1)
+                    } else {
+                        clear_cell_slice(span_b.x0, &mut cells_b, cx0, cx1)
+                    }
+                },
+                &mut rng,
+                &mut spray,
+            );
+            engine.fill_frame(&mut plows, &mut snowmen);
+            if plows.is_empty() {
+                saw_exit = true;
+                break;
+            }
+        }
+        assert!(saw_exit);
+
+        let mut followup_plow = None;
+        for _ in 0..200 {
+            let ma: u32 = cells_a.iter().map(|&h| u32::from(h)).sum();
+            let mb: u32 = cells_b.iter().map(|&h| u32::from(h)).sum();
+            engine.step_toys(
+                0.05,
+                &spans,
+                &[ma, mb],
+                |_, cx0, cx1| {
+                    if cx1 <= span_a.x1 {
+                        clear_cell_slice(span_a.x0, &mut cells_a, cx0, cx1)
+                    } else {
+                        clear_cell_slice(span_b.x0, &mut cells_b, cx0, cx1)
+                    }
+                },
+                &mut rng,
+                &mut spray,
+            );
+            engine.fill_frame(&mut plows, &mut snowmen);
+            if let Some(&p) = plows.first() {
+                followup_plow = Some(p);
+                break;
+            }
+        }
+        let followup = followup_plow.expect("follow-up plow should launch on split taskbar");
+        assert_eq!(
+            (followup.clip_x0, followup.clip_x1),
+            (span_b.x0, span_b.x1),
+            "follow-up must return to exact split span B, not earlier span A on the same HWND"
+        );
+        assert_ne!(followup.facing, initial_facing);
     }
 }

@@ -170,7 +170,7 @@ pub const COMMAND_CATALOG: &[CommandMeta] = &[
     },
     CommandMeta {
         id: "app.open_release_page",
-        label: "Check for Updates",
+        label: "Open Releases Page",
         persistent: false,
     },
     CommandMeta {

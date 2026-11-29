@@ -21,7 +21,7 @@ Window Frost is an original Rust desktop snowfall application for Windows 11. Sn
 | `crates/wf-sim` | L1 | Deterministic snowfall, depth wind field, z-order top/bottom occlusion, sculpted drift relaxation, shake/close cascade clumps, cursor snow brush, icicles/shards, and autonomous snowplow/snowman toys |
 | `crates/wf-render` | L2 | Pure-Rust premultiplied BGRA software rasterizer (`draw` and `draw_dirty` via `DirtyTracker`), 8 procedural 32×32 snowflake sprites, sculpted drifts with skylight glints, clumps, icicles/shards, and toy sprites |
 | `crates/wf-win32` | L3 | Windows 11 monitor enumeration, DWM window & taskbar tracker, global cursor sampler, layered overlay presenter, tray host, modeless DPI-aware Settings window, atomic config store, startup registry helper, power sampler, and single-instance guard |
-| `crates/wf-cli` | L4 | Headless PNG scenario renderer (`render`), command catalog inspector (`commands`), and simulation/rasterizer performance benchmark harness (`bench`) |
+| `crates/wf-cli` | L4 | Headless PNG scenario renderer (`render`), 60 FPS storyboard (`capture-motion`), toy choreography (`toys-demo`), command catalog (`commands`), and benchmark harness (`bench`) |
 | `crates/wf-app` | L4 | `window-frost.exe` desktop host wiring message-aware frame pacing, resume gating, display-change recovery, and overlay presentation |
 
 ## Build & Verify
@@ -72,10 +72,11 @@ Supported `--winter-theme` values: `classic_frost`, `arctic_aurora`, `moonlit_si
 Supported `--preset` values: `light_flurry`, `gentle_snow`, `winter_storm`, `blizzard`.  
 Additional tuning flags: `--scale <f32>`, `--frost <f32>`, `--flake-size <f32>`, `--snow-depth <f32>`, `--melt-speed <f32>`, `--intensity <f32>`, `--wind <f32>`.
 
-Capture a deterministic 12s (720 frames @ 60 FPS) 1280×720 motion sequence + 4×2 keyframe storyboard PNG (`--snapshot-every 2` for 30 Hz or `6` for 10 Hz scene polling):
+Capture a deterministic 12s (720 frames @ 60 FPS) 1280×720 motion sequence + 4×2 keyframe storyboard PNG (`--snapshot-every 2` for 30 Hz or `6` for 10 Hz scene polling) or toy choreography storyboard (`toys-demo`):
 
 ```powershell
 cargo run --release -p wf-cli -- capture-motion --theme dark --winter-theme classic_frost --preset winter_storm --frost 0.35 --snapshot-every 2 --raw-out out\motion.rgba --storyboard-out out\motion-storyboard.png
+cargo run --release -p wf-cli -- toys-demo --theme dark --scale 2.0 --raw-out out\toys-demo.rgba --storyboard-out out\toys-demo.png
 ```
 
 Inspect the registered `Command` catalog:
@@ -92,7 +93,7 @@ cargo run --release -p wf-cli -- bench --width 3840 --height 2160 --frames 120 -
 
 ## Documentation & Governance
 
-- [Changelog](CHANGELOG.md) — release history and queued `0.2.0` milestones
+- [Changelog](CHANGELOG.md) — release history and version notes
 - [Product Specification](docs/product-spec.md) — design goals, privacy boundaries, and milestone capabilities
 - [Atomic Roadmap (M2–M7)](docs/roadmap.md) — implementation and verification checklist
 - [Milestone 1 Verification Matrix](docs/verification-m1.md) — separates headless automated verification (`PASS`) and binary SHA-256 provenance from live Windows 11 desktop observations (`PENDING` until manually verified on a live desktop)
