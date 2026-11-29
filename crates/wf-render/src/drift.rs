@@ -506,6 +506,9 @@ pub fn draw_drift_bezel_overhang_clamped(
             let lip_cov = (drop_f - row_top).clamp(0.0, 1.0);
             let offset = (ly as usize) * target.stride + col_x_byte;
 
+            // Precompose shadow and lip over transparent black before a single source-over
+            // blend onto `target` so direct and cached overhang paths match bit-for-bit.
+            let mut px = [0u8; 4];
             if lip_cov < 1.0 && row_top < drop_f + 1.0 {
                 let shadow_cov = (1.0 - lip_cov) * (drop_f + 1.0 - row_top).clamp(0.0, 1.0);
                 let shadow_a = (86.0 * shadow_cov * height_factor * edge_fade)
@@ -515,7 +518,7 @@ pub fn draw_drift_bezel_overhang_clamped(
                     let sr = shadow_rgb[0].round().clamp(0.0, 255.0) as u8;
                     let sg = shadow_rgb[1].round().clamp(0.0, 255.0) as u8;
                     let sb = shadow_rgb[2].round().clamp(0.0, 255.0) as u8;
-                    blend_premul_bgra(&mut target.bytes[offset..offset + 4], sb, sg, sr, shadow_a);
+                    blend_premul_bgra(&mut px, sb, sg, sr, shadow_a);
                 }
             }
 
@@ -531,8 +534,18 @@ pub fn draw_drift_bezel_overhang_clamped(
                     let lr = lip_rgb[0].round().clamp(0.0, 255.0) as u8;
                     let lg = lip_rgb[1].round().clamp(0.0, 255.0) as u8;
                     let lb = lip_rgb[2].round().clamp(0.0, 255.0) as u8;
-                    blend_premul_bgra(&mut target.bytes[offset..offset + 4], lb, lg, lr, lip_a);
+                    blend_premul_bgra(&mut px, lb, lg, lr, lip_a);
                 }
+            }
+
+            if px[3] > 0 {
+                crate::blend_premul_src_over_bgra(
+                    &mut target.bytes[offset..offset + 4],
+                    px[0],
+                    px[1],
+                    px[2],
+                    px[3],
+                );
             }
         }
     }

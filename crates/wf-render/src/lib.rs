@@ -21,32 +21,37 @@ use wf_core::{
 pub type DirtyTracker = DirtyRegionState;
 
 const DIRTY_TILE_SIZE: i32 = 32;
-const DRIFT_CACHE_MAX_ENTRIES: usize = 16;
-const DRIFT_CACHE_MAX_COLS: usize = 8192;
-const DRIFT_CACHE_MAX_HEIGHT: i32 = 256;
+const DRIFT_CHUNK_WIDTH: usize = 128;
+const DRIFT_CHUNK_HALO: usize = 10;
+const DRIFT_CACHE_MAX_ENTRIES: usize = 128;
+const DRIFT_CACHE_MAX_HEIGHT: i32 = 264;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DriftStripKey {
+struct DriftChunkKey {
     owner_id: u64,
-    max_h: u8,
+    chunk_idx: u16,
+    chunk_w: u16,
+    total_len: u32,
+    chunk_max_h: u8,
     overhang_drop: u8,
     theme_id: u8,
-    heights_len: u32,
-    heights_hash: u64,
+    end_left_h: u8,
+    end_right_h: u8,
+    halo_hash: u64,
 }
 
 #[derive(Debug, Clone)]
-struct DriftStripEntry {
-    key: DriftStripKey,
+struct DriftChunkEntry {
+    key: DriftChunkKey,
     last_used: u64,
-    heights: Vec<u8>,
+    halo_heights: Vec<u8>,
     bytes: Vec<u8>,
 }
 
 #[derive(Debug, Default, Clone)]
-struct DriftStripCache {
+struct DriftChunkCache {
     tick: u64,
-    entries: Vec<DriftStripEntry>,
+    entries: Vec<DriftChunkEntry>,
 }
 
 #[inline]
@@ -59,6 +64,46 @@ fn hash_heights_fnv1a(heights: &[u8]) -> u64 {
     h
 }
 
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn drift_chunk_signature(drift_idx: usize, x0: i32, y: i32, key: &DriftChunkKey) -> u64 {
+    let mut h =
+        splitmix64(key.halo_hash ^ ((drift_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+    h = splitmix64(h ^ key.owner_id);
+    h = splitmix64(
+        h ^ ((u64::from(key.chunk_idx) << 48)
+            | (u64::from(key.chunk_w) << 32)
+            | u64::from(key.total_len)),
+    );
+    h = splitmix64(
+        h ^ ((u64::from(key.chunk_max_h) << 32)
+            | (u64::from(key.overhang_drop) << 24)
+            | (u64::from(key.theme_id) << 16)
+            | (u64::from(key.end_left_h) << 8)
+            | u64::from(key.end_right_h)),
+    );
+    splitmix64(h ^ (((x0 as u32 as u64) << 32) | (y as u32 as u64)))
+}
+
+#[inline]
+fn is_tile_marked(mask: &[u64], tile_cols: u16, tx: usize, ty: usize) -> bool {
+    let idx = ty * usize::from(tile_cols) + tx;
+    (mask[idx >> 6] & (1u64 << (idx & 63))) != 0
+}
+
+#[inline]
+fn set_tile_bit(mask: &mut [u64], tile_cols: u16, tx: usize, ty: usize) {
+    let idx = ty * usize::from(tile_cols) + tx;
+    mask[idx >> 6] |= 1u64 << (idx & 63);
+}
+
 /// Software rasterizer producing premultiplied BGRA pixels for layered windows.
 #[derive(Debug, Clone)]
 pub struct SoftwareRasterizer {
@@ -67,8 +112,10 @@ pub struct SoftwareRasterizer {
     sprite_max_uv_r_sq: [f32; SPRITE_COUNT],
     halo_max_uv_r_sq: [f32; SPRITE_COUNT],
     frost_cache: frost::CornerFrostCache,
-    drift_strip_cache: DriftStripCache,
+    drift_chunk_cache: DriftChunkCache,
     tile_mask_scratch: Vec<u64>,
+    curr_drift_hashes_scratch: Vec<u64>,
+    redraw_mask_scratch: Vec<u64>,
     drift_smooth_scratch: Vec<f32>,
 }
 
@@ -91,8 +138,10 @@ impl SoftwareRasterizer {
             sprite_max_uv_r_sq,
             halo_max_uv_r_sq,
             frost_cache: frost::CornerFrostCache::default(),
-            drift_strip_cache: DriftStripCache::default(),
+            drift_chunk_cache: DriftChunkCache::default(),
             tile_mask_scratch: Vec::new(),
+            curr_drift_hashes_scratch: Vec::new(),
+            redraw_mask_scratch: Vec::new(),
             drift_smooth_scratch: Vec::new(),
         }
     }
@@ -398,158 +447,224 @@ impl SoftwareRasterizer {
         overhang_drop: u8,
         theme: WinterTheme,
         target: &mut BgraTarget<'_>,
+        tile_mask: Option<(u16, &[u64])>,
     ) {
-        let Some(&max_h) = heights.iter().max() else {
-            return;
-        };
-        if max_h == 0 {
+        if heights.is_empty() {
             return;
         }
-        let eff_overhang = if drift.y >= target.screen.top {
-            overhang_drop.min(drift::OVERHANG_MAX_DROP as u8)
-        } else {
-            0
-        };
-        let len_i32 = i32::try_from(heights.len()).ok();
-        let strip_h = i32::from(max_h) + i32::from(eff_overhang);
-        let strip_bounds = (|| {
-            let w = len_i32?;
-            let top_y = drift.y.checked_sub(i32::from(max_h))?;
-            let bot_y = drift.y.checked_add(i32::from(eff_overhang))?;
-            let x1 = drift.x0.checked_add(w)?;
-            Some((w, Rect::new(drift.x0, top_y, x1, bot_y)))
-        })();
-
-        let Some((w, strip_rect)) = strip_bounds else {
-            drift::draw_sculpted_drift_with_scratch(
-                drift,
-                heights,
-                theme,
-                target,
-                &mut self.drift_smooth_scratch,
-            );
-            drift::draw_drift_bezel_overhang_clamped(drift, heights, theme, eff_overhang, target);
-            return;
-        };
-        if heights.len() > DRIFT_CACHE_MAX_COLS
-            || strip_h <= 0
-            || strip_h > DRIFT_CACHE_MAX_HEIGHT
-            || w <= 0
-        {
-            drift::draw_sculpted_drift_with_scratch(
-                drift,
-                heights,
-                theme,
-                target,
-                &mut self.drift_smooth_scratch,
-            );
-            drift::draw_drift_bezel_overhang_clamped(drift, heights, theme, eff_overhang, target);
-            return;
-        }
-        let Some(vis) = strip_rect.intersect(target.screen) else {
-            return;
-        };
-
-        let key = DriftStripKey {
-            owner_id: drift.owner.0,
-            max_h,
-            overhang_drop: eff_overhang,
-            theme_id: theme_id(theme),
-            heights_len: heights.len() as u32,
-            heights_hash: hash_heights_fnv1a(heights),
-        };
-
-        self.drift_strip_cache.tick += 1;
-        let now_tick = self.drift_strip_cache.tick;
-        let slot = if let Some(idx) = self
-            .drift_strip_cache
-            .entries
-            .iter()
-            .position(|entry| entry.key == key && entry.heights.as_slice() == heights)
-        {
-            idx
-        } else {
-            let idx = if self.drift_strip_cache.entries.len() < DRIFT_CACHE_MAX_ENTRIES {
-                self.drift_strip_cache.entries.push(DriftStripEntry {
-                    key,
-                    last_used: now_tick,
-                    heights: Vec::new(),
-                    bytes: Vec::new(),
-                });
-                self.drift_strip_cache.entries.len() - 1
+        let eff_overhang =
+            if heights.len() >= drift::OVERHANG_MIN_SEGMENT_LEN && drift.y >= target.screen.top {
+                overhang_drop.min(drift::OVERHANG_MAX_DROP as u8)
             } else {
-                self.drift_strip_cache
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, entry)| entry.last_used)
-                    .map(|(i, _)| i)
-                    .unwrap_or(0)
+                0
             };
-
-            let strip_stride = (w as usize) * 4;
-            let byte_len = (strip_h as usize) * strip_stride;
-            let entry = &mut self.drift_strip_cache.entries[idx];
-            entry.key = key;
-            entry.heights.clear();
-            entry.heights.extend_from_slice(heights);
-            entry.bytes.resize(byte_len, 0);
-            entry.bytes.fill(0);
-            let mut strip_target = BgraTarget {
-                screen: strip_rect,
-                stride: strip_stride,
-                bytes: &mut entry.bytes,
-            };
-            drift::draw_sculpted_drift_with_scratch(
-                drift,
-                heights,
-                theme,
-                &mut strip_target,
-                &mut self.drift_smooth_scratch,
-            );
-            drift::draw_drift_bezel_overhang_clamped(
-                drift,
-                heights,
-                theme,
-                eff_overhang,
-                &mut strip_target,
-            );
-            idx
+        let total_len = match u32::try_from(heights.len()) {
+            Ok(v) if v > 0 => v,
+            _ => {
+                drift::draw_sculpted_drift_with_scratch(
+                    drift,
+                    heights,
+                    theme,
+                    target,
+                    &mut self.drift_smooth_scratch,
+                );
+                drift::draw_drift_bezel_overhang_clamped(
+                    drift,
+                    heights,
+                    theme,
+                    eff_overhang,
+                    target,
+                );
+                return;
+            }
         };
+        let end_left_h = heights[0];
+        let end_right_h = heights[heights.len() - 1];
+        let theme_tag = theme_id(theme);
+        let total_chunks = heights.len().div_ceil(DRIFT_CHUNK_WIDTH);
+        let vis_col_lo = (i64::from(target.screen.left) - i64::from(drift.x0))
+            .clamp(0, heights.len() as i64) as usize;
+        let vis_col_hi = (i64::from(target.screen.right) - i64::from(drift.x0))
+            .clamp(0, heights.len() as i64) as usize;
+        if vis_col_hi <= vis_col_lo {
+            return;
+        }
+        let first_chunk = vis_col_lo / DRIFT_CHUNK_WIDTH;
+        let last_chunk = (vis_col_hi - 1) / DRIFT_CHUNK_WIDTH;
+        let _ = total_chunks;
 
-        let entry = &mut self.drift_strip_cache.entries[slot];
-        entry.last_used = now_tick;
+        for chunk_ordinal in first_chunk..=last_chunk {
+            let c0 = chunk_ordinal * DRIFT_CHUNK_WIDTH;
+            let c1 = (c0 + DRIFT_CHUNK_WIDTH).min(heights.len());
+            let Some(&chunk_max_h) = heights[c0..c1].iter().max() else {
+                continue;
+            };
+            if chunk_max_h == 0 {
+                continue;
+            }
+            let chunk_overhang = if chunk_max_h >= drift::OVERHANG_MIN_HEIGHT {
+                eff_overhang
+            } else {
+                0
+            };
+            let chunk_h = i32::from(chunk_max_h) + i32::from(chunk_overhang);
+            let Some(chunk_x0) = drift.x0.checked_add(c0 as i32) else {
+                continue;
+            };
+            let Some(chunk_x1) = drift.x0.checked_add(c1 as i32) else {
+                continue;
+            };
+            let Some(top_y) = drift.y.checked_sub(i32::from(chunk_max_h)) else {
+                continue;
+            };
+            let Some(bot_y) = drift.y.checked_add(i32::from(chunk_overhang)) else {
+                continue;
+            };
+            let chunk_rect = Rect::new(chunk_x0, top_y, chunk_x1, bot_y);
+            let Some(vis) = chunk_rect.intersect(target.screen) else {
+                continue;
+            };
+            if chunk_h <= 0 || chunk_h > DRIFT_CACHE_MAX_HEIGHT {
+                let mut sub_target = BgraTarget {
+                    screen: target.screen,
+                    stride: target.stride,
+                    bytes: target.bytes,
+                };
+                drift::draw_sculpted_drift_with_scratch(
+                    drift,
+                    heights,
+                    theme,
+                    &mut sub_target,
+                    &mut self.drift_smooth_scratch,
+                );
+                drift::draw_drift_bezel_overhang_clamped(
+                    drift,
+                    heights,
+                    theme,
+                    chunk_overhang,
+                    &mut sub_target,
+                );
+                return;
+            }
 
-        let strip_stride = (w as usize) * 4;
-        let copy_w = vis.width() as usize;
-        let copy_h = vis.height() as usize;
-        let src_x0 = (vis.left - strip_rect.left) as usize;
-        let src_y0 = (vis.top - strip_rect.top) as usize;
-        let dst_x0 = (vis.left - target.screen.left) as usize;
-        let dst_y0 = (vis.top - target.screen.top) as usize;
-
-        for row in 0..copy_h {
-            let src_row_off = (src_y0 + row) * strip_stride + src_x0 * 4;
-            let dst_row_off = (dst_y0 + row) * target.stride + dst_x0 * 4;
-            let src_row = &entry.bytes[src_row_off..src_row_off + copy_w * 4];
-            let dst_row = &mut target.bytes[dst_row_off..dst_row_off + copy_w * 4];
-            for col in 0..copy_w {
-                let spx = &src_row[col * 4..col * 4 + 4];
-                let sa = spx[3];
-                if sa == 0 {
+            if let Some((tile_cols, mask)) = tile_mask {
+                let lx0 = vis.left - target.screen.left;
+                let lx1 = vis.right - target.screen.left;
+                let ly0 = vis.top - target.screen.top;
+                let ly1 = vis.bottom - target.screen.top;
+                let tx0 = (lx0 / DIRTY_TILE_SIZE) as usize;
+                let tx1 = ((lx1 - 1) / DIRTY_TILE_SIZE) as usize;
+                let ty0 = (ly0 / DIRTY_TILE_SIZE) as usize;
+                let ty1 = ((ly1 - 1) / DIRTY_TILE_SIZE) as usize;
+                let mut any_dirty = false;
+                'check: for ty in ty0..=ty1 {
+                    for tx in tx0..=tx1 {
+                        if is_tile_marked(mask, tile_cols, tx, ty) {
+                            any_dirty = true;
+                            break 'check;
+                        }
+                    }
+                }
+                if !any_dirty {
                     continue;
                 }
-                let dpx = &mut dst_row[col * 4..col * 4 + 4];
-                if sa == 255 || dpx[3] == 0 {
-                    dpx.copy_from_slice(spx);
-                } else {
-                    blend_premul_src_over_bgra(dpx, spx[0], spx[1], spx[2], sa);
-                }
             }
+
+            let halo_start = c0.saturating_sub(DRIFT_CHUNK_HALO);
+            let halo_end = (c1 + DRIFT_CHUNK_HALO).min(heights.len());
+            let halo_slice = &heights[halo_start..halo_end];
+            let Ok(chunk_idx) = u16::try_from(chunk_ordinal) else {
+                continue;
+            };
+            let key = DriftChunkKey {
+                owner_id: drift.owner.0,
+                chunk_idx,
+                chunk_w: (c1 - c0) as u16,
+                total_len,
+                chunk_max_h,
+                overhang_drop: chunk_overhang,
+                theme_id: theme_tag,
+                end_left_h,
+                end_right_h,
+                halo_hash: hash_heights_fnv1a(halo_slice),
+            };
+
+            self.drift_chunk_cache.tick += 1;
+            let now_tick = self.drift_chunk_cache.tick;
+            let slot = if let Some(idx) =
+                self.drift_chunk_cache.entries.iter().position(|entry| {
+                    entry.key == key && entry.halo_heights.as_slice() == halo_slice
+                }) {
+                idx
+            } else {
+                let idx = if self.drift_chunk_cache.entries.len() < DRIFT_CACHE_MAX_ENTRIES {
+                    self.drift_chunk_cache.entries.push(DriftChunkEntry {
+                        key,
+                        last_used: now_tick,
+                        halo_heights: Vec::new(),
+                        bytes: Vec::new(),
+                    });
+                    self.drift_chunk_cache.entries.len() - 1
+                } else {
+                    self.drift_chunk_cache
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, entry)| entry.last_used)
+                        .map(|(i, _)| i)
+                        .unwrap_or(0)
+                };
+
+                let chunk_stride = (c1 - c0) * 4;
+                let byte_len = (chunk_h as usize) * chunk_stride;
+                let entry = &mut self.drift_chunk_cache.entries[idx];
+                entry.key = key;
+                entry.halo_heights.clear();
+                entry.halo_heights.extend_from_slice(halo_slice);
+                entry.bytes.resize(byte_len, 0);
+                entry.bytes.fill(0);
+                let mut strip_target = BgraTarget {
+                    screen: chunk_rect,
+                    stride: chunk_stride,
+                    bytes: &mut entry.bytes,
+                };
+                drift::draw_sculpted_drift_with_scratch(
+                    drift,
+                    heights,
+                    theme,
+                    &mut strip_target,
+                    &mut self.drift_smooth_scratch,
+                );
+                drift::draw_drift_bezel_overhang_clamped(
+                    drift,
+                    heights,
+                    theme,
+                    chunk_overhang,
+                    &mut strip_target,
+                );
+                idx
+            };
+
+            let entry = &mut self.drift_chunk_cache.entries[slot];
+            entry.last_used = now_tick;
+            let chunk_stride = (c1 - c0) * 4;
+            blit_chunk_masked(
+                &entry.bytes,
+                chunk_stride,
+                chunk_rect,
+                vis,
+                target,
+                tile_mask,
+            );
         }
     }
 
-    fn draw_dynamic_primitives(&mut self, frame: Frame<'_>, target: &mut BgraTarget<'_>) {
+    fn draw_dynamic_primitives_masked(
+        &mut self,
+        frame: Frame<'_>,
+        target: &mut BgraTarget<'_>,
+        tile_mask: Option<(u16, &[u64])>,
+    ) {
         let ui_scale = if frame.ui_scale.is_finite() {
             frame.ui_scale.clamp(0.75, 2.5)
         } else {
@@ -574,6 +689,7 @@ impl SoftwareRasterizer {
                     frame.drift_overhang(idx, drift::OVERHANG_MAX_DROP as u8),
                     frame.theme,
                     target,
+                    tile_mask,
                 );
             }
         }
@@ -603,13 +719,13 @@ impl SoftwareRasterizer {
         }
     }
 
-    /// Rasterizes `frame` into `target` using 32x32 tile-grid dirty tracking and static corner-frost
-    /// retention, clearing only previously occupied tiles on incremental frames.
+    /// Rasterizes `frame` into `target` using 32x32 tile-grid dirty tracking, corner-frost
+    /// retention, and unchanged snowbank tile retention, clearing only changed or newly vacated tiles.
     ///
     /// Returns the changed screen-space rectangle when pixels were cleared or drawn,
     /// `Some(target.screen)` on the first draw or when `target.screen` changes, or `None`
-    /// when `target` is invalid or both the previous and current frames have identical static frost
-    /// and zero dynamic primitives.
+    /// when `target` is invalid or both the previous and current frames have identical static frost,
+    /// drifts, and dynamic primitives.
     pub fn draw_dirty(
         &mut self,
         frame: Frame<'_>,
@@ -629,13 +745,22 @@ impl SoftwareRasterizer {
         let total_tiles = usize::from(tile_cols) * usize::from(tile_rows);
         let word_count = total_tiles.div_ceil(64);
 
-        let current_dyn_bounds = collect_dynamic_tiles_and_bounds(
+        let ephemeral_bounds = collect_ephemeral_tiles_and_bounds(
             frame,
             target.screen,
             tile_cols,
             &mut self.tile_mask_scratch,
         );
+        let drift_bounds = accumulate_drift_tile_hashes(
+            frame,
+            target.screen,
+            tile_cols,
+            tile_rows,
+            &mut self.curr_drift_hashes_scratch,
+        );
+        let current_dyn_bounds = union_rects(ephemeral_bounds, drift_bounds);
         debug_assert_eq!(self.tile_mask_scratch.len(), word_count);
+        debug_assert_eq!(self.curr_drift_hashes_scratch.len(), total_tiles);
 
         let frost_rects = frost::corner_frost_rects(target.screen, frame.frost_vignette, ui_scale);
         let has_frost = frost_rects.iter().any(|r| !r.is_empty());
@@ -648,7 +773,8 @@ impl SoftwareRasterizer {
         let layout_changed = dirty.last_screen != Some(target.screen)
             || dirty.tile_cols != tile_cols
             || dirty.tile_rows != tile_rows
-            || dirty.prev_tiles.len() != word_count;
+            || dirty.prev_tiles.len() != word_count
+            || dirty.prev_drift_hashes.len() != total_tiles;
 
         if layout_changed {
             for y in 0..height {
@@ -664,9 +790,7 @@ impl SoftwareRasterizer {
                     &mut self.frost_cache,
                 );
             }
-            if current_dyn_bounds.is_some() {
-                self.draw_dynamic_primitives(frame, &mut target);
-            }
+            self.draw_dynamic_primitives_masked(frame, &mut target, None);
             dirty.last_screen = Some(target.screen);
             dirty.last_bounds = current_dyn_bounds;
             dirty.last_frost_rects = frost_rects;
@@ -675,66 +799,342 @@ impl SoftwareRasterizer {
             dirty.tile_rows = tile_rows;
             dirty.prev_tiles.clear();
             dirty.prev_tiles.extend_from_slice(&self.tile_mask_scratch);
+            dirty.prev_drift_hashes.clear();
+            dirty
+                .prev_drift_hashes
+                .extend_from_slice(&self.curr_drift_hashes_scratch);
             return Some(target.screen);
         }
 
         let frost_changed =
             dirty.last_frost_key != Some(frost_key) || dirty.last_frost_rects != frost_rects;
 
-        clear_marked_tiles(
-            &mut target,
-            &dirty.prev_tiles,
-            tile_cols,
-            tile_rows,
-            (!frost_changed && has_frost).then_some(FrostRestoreParams {
-                intensity: frame.frost_vignette,
-                ui_scale,
-                theme: frame.theme,
-                cache: &mut self.frost_cache,
-            }),
-        );
-
-        if frost_changed {
-            for prev_frost in dirty.last_frost_rects {
-                if !prev_frost.is_empty() {
-                    clear_screen_rect(&mut target, prev_frost);
-                }
-            }
-            for new_frost in frost_rects {
-                if !new_frost.is_empty() {
-                    clear_screen_rect(&mut target, new_frost);
-                }
-            }
-            if has_frost {
-                frost::copy_corner_frost_cached_onto_zeroed(
-                    &mut target,
-                    frame.frost_vignette,
-                    ui_scale,
-                    frame.theme,
-                    &mut self.frost_cache,
-                );
+        self.redraw_mask_scratch.clear();
+        self.redraw_mask_scratch.resize(word_count, 0);
+        for (dst, (&prev_w, &curr_w)) in self
+            .redraw_mask_scratch
+            .iter_mut()
+            .zip(dirty.prev_tiles.iter().zip(self.tile_mask_scratch.iter()))
+        {
+            *dst = prev_w | curr_w;
+        }
+        for (tile_idx, (&prev_h, &curr_h)) in dirty
+            .prev_drift_hashes
+            .iter()
+            .zip(self.curr_drift_hashes_scratch.iter())
+            .enumerate()
+        {
+            if prev_h != curr_h {
+                let tx = tile_idx % usize::from(tile_cols);
+                let ty = tile_idx / usize::from(tile_cols);
+                set_tile_bit(&mut self.redraw_mask_scratch, tile_cols, tx, ty);
             }
         }
-
-        if current_dyn_bounds.is_some() {
-            self.draw_dynamic_primitives(frame, &mut target);
-        }
-
-        let mut changed = union_rects(dirty.last_bounds, current_dyn_bounds);
         if frost_changed {
             for rect in dirty.last_frost_rects.into_iter().chain(frost_rects) {
-                if !rect.is_empty() {
-                    expand_bounds(&mut changed, Some(rect));
+                if let Some(clipped) = rect.intersect(target.screen) {
+                    mark_local_rect(
+                        target.screen,
+                        tile_cols,
+                        &mut self.redraw_mask_scratch,
+                        clipped.left - target.screen.left,
+                        clipped.top - target.screen.top,
+                        clipped.right - target.screen.left,
+                        clipped.bottom - target.screen.top,
+                    );
                 }
             }
+        }
+
+        let changed = compute_tile_mask_bounds(
+            target.screen,
+            tile_cols,
+            tile_rows,
+            &self.redraw_mask_scratch,
+        );
+        if changed.is_some() {
+            clear_marked_tiles(
+                &mut target,
+                &self.redraw_mask_scratch,
+                tile_cols,
+                tile_rows,
+                has_frost.then_some(FrostRestoreParams {
+                    intensity: frame.frost_vignette,
+                    ui_scale,
+                    theme: frame.theme,
+                    cache: &mut self.frost_cache,
+                }),
+            );
+            let redraw_mask = std::mem::take(&mut self.redraw_mask_scratch);
+            self.draw_dynamic_primitives_masked(
+                frame,
+                &mut target,
+                Some((tile_cols, &redraw_mask)),
+            );
+            self.redraw_mask_scratch = redraw_mask;
         }
 
         dirty.last_bounds = current_dyn_bounds;
         dirty.last_frost_rects = frost_rects;
         dirty.last_frost_key = Some(frost_key);
         dirty.prev_tiles.copy_from_slice(&self.tile_mask_scratch);
+        dirty
+            .prev_drift_hashes
+            .copy_from_slice(&self.curr_drift_hashes_scratch);
         changed
     }
+}
+
+fn blit_chunk_masked(
+    chunk_bytes: &[u8],
+    chunk_stride: usize,
+    chunk_rect: Rect,
+    vis: Rect,
+    target: &mut BgraTarget<'_>,
+    tile_mask: Option<(u16, &[u64])>,
+) {
+    let screen_left = target.screen.left;
+    let screen_top = target.screen.top;
+    let vis_lx0 = vis.left - screen_left;
+    let vis_lx1 = vis.right - screen_left;
+    let vis_ly0 = vis.top - screen_top;
+    let vis_ly1 = vis.bottom - screen_top;
+
+    let Some((tile_cols, mask)) = tile_mask else {
+        let copy_w = vis.width() as usize;
+        let copy_h = vis.height() as usize;
+        let src_x0 = (vis.left - chunk_rect.left) as usize;
+        let src_y0 = (vis.top - chunk_rect.top) as usize;
+        let dst_x0 = vis_lx0 as usize;
+        let dst_y0 = vis_ly0 as usize;
+        for row in 0..copy_h {
+            let src_row_off = (src_y0 + row) * chunk_stride + src_x0 * 4;
+            let dst_row_off = (dst_y0 + row) * target.stride + dst_x0 * 4;
+            let src_row = &chunk_bytes[src_row_off..src_row_off + copy_w * 4];
+            let dst_row = &mut target.bytes[dst_row_off..dst_row_off + copy_w * 4];
+            for col in 0..copy_w {
+                let spx = &src_row[col * 4..col * 4 + 4];
+                let sa = spx[3];
+                if sa == 0 {
+                    continue;
+                }
+                let dpx = &mut dst_row[col * 4..col * 4 + 4];
+                if sa == 255 || dpx[3] == 0 {
+                    dpx.copy_from_slice(spx);
+                } else {
+                    blend_premul_src_over_bgra(dpx, spx[0], spx[1], spx[2], sa);
+                }
+            }
+        }
+        return;
+    };
+
+    let ty0 = (vis_ly0 / DIRTY_TILE_SIZE) as usize;
+    let ty1 = ((vis_ly1 - 1) / DIRTY_TILE_SIZE) as usize;
+    let tx_min = (vis_lx0 / DIRTY_TILE_SIZE) as usize;
+    let tx_max = ((vis_lx1 - 1) / DIRTY_TILE_SIZE) as usize;
+
+    for ty in ty0..=ty1 {
+        let band_ly0 = vis_ly0.max((ty as i32) * DIRTY_TILE_SIZE);
+        let band_ly1 = vis_ly1.min(((ty as i32) + 1) * DIRTY_TILE_SIZE);
+        if band_ly1 <= band_ly0 {
+            continue;
+        }
+        let mut tx = tx_min;
+        while tx <= tx_max {
+            if !is_tile_marked(mask, tile_cols, tx, ty) {
+                tx += 1;
+                continue;
+            }
+            let tx0 = tx;
+            tx += 1;
+            while tx <= tx_max && is_tile_marked(mask, tile_cols, tx, ty) {
+                tx += 1;
+            }
+            let span_lx0 = vis_lx0.max((tx0 as i32) * DIRTY_TILE_SIZE);
+            let span_lx1 = vis_lx1.min((tx as i32) * DIRTY_TILE_SIZE);
+            if span_lx1 <= span_lx0 {
+                continue;
+            }
+            let copy_w = (span_lx1 - span_lx0) as usize;
+            let src_x0 = (span_lx0 + screen_left - chunk_rect.left) as usize;
+            let dst_x0 = span_lx0 as usize;
+            for ly in band_ly0..band_ly1 {
+                let src_y = (ly + screen_top - chunk_rect.top) as usize;
+                let src_row_off = src_y * chunk_stride + src_x0 * 4;
+                let dst_row_off = (ly as usize) * target.stride + dst_x0 * 4;
+                let src_row = &chunk_bytes[src_row_off..src_row_off + copy_w * 4];
+                let dst_row = &mut target.bytes[dst_row_off..dst_row_off + copy_w * 4];
+                for col in 0..copy_w {
+                    let spx = &src_row[col * 4..col * 4 + 4];
+                    let sa = spx[3];
+                    if sa == 0 {
+                        continue;
+                    }
+                    let dpx = &mut dst_row[col * 4..col * 4 + 4];
+                    if sa == 255 || dpx[3] == 0 {
+                        dpx.copy_from_slice(spx);
+                    } else {
+                        blend_premul_src_over_bgra(dpx, spx[0], spx[1], spx[2], sa);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn compute_tile_mask_bounds(
+    screen: Rect,
+    tile_cols: u16,
+    tile_rows: u16,
+    tile_mask: &[u64],
+) -> Option<Rect> {
+    let cols = usize::from(tile_cols);
+    let rows = usize::from(tile_rows);
+    let target_w = screen.width();
+    let target_h = screen.height();
+    let mut min_tx = usize::MAX;
+    let mut max_tx = 0usize;
+    let mut min_ty = usize::MAX;
+    let mut max_ty = 0usize;
+
+    for ty in 0..rows {
+        let row_base = ty * cols;
+        for tx in 0..cols {
+            let idx = row_base + tx;
+            if (tile_mask[idx >> 6] & (1u64 << (idx & 63))) != 0 {
+                min_tx = min_tx.min(tx);
+                max_tx = max_tx.max(tx);
+                min_ty = min_ty.min(ty);
+                max_ty = max_ty.max(ty);
+            }
+        }
+    }
+    if min_tx == usize::MAX {
+        return None;
+    }
+    let lx0 = (min_tx as i32) * DIRTY_TILE_SIZE;
+    let ly0 = (min_ty as i32) * DIRTY_TILE_SIZE;
+    let lx1 = ((max_tx as i32 + 1) * DIRTY_TILE_SIZE).min(target_w);
+    let ly1 = ((max_ty as i32 + 1) * DIRTY_TILE_SIZE).min(target_h);
+    local_i32_to_screen_rect(screen, lx0, ly0, lx1, ly1)
+}
+
+fn accumulate_drift_tile_hashes(
+    frame: Frame<'_>,
+    screen: Rect,
+    tile_cols: u16,
+    tile_rows: u16,
+    out_hashes: &mut Vec<u64>,
+) -> Option<Rect> {
+    let total_tiles = usize::from(tile_cols) * usize::from(tile_rows);
+    out_hashes.clear();
+    out_hashes.resize(total_tiles, 0);
+    if total_tiles == 0 || screen.is_empty() {
+        return None;
+    }
+
+    let mut bounds: Option<Rect> = None;
+
+    let theme_tag = theme_id(frame.theme);
+    let cols = usize::from(tile_cols);
+    for (drift_idx, drift) in frame.drifts.iter().enumerate() {
+        let Some(heights) = frame.drift_heights(drift) else {
+            continue;
+        };
+        let Ok(total_len) = u32::try_from(heights.len()) else {
+            continue;
+        };
+        if total_len == 0 {
+            continue;
+        }
+        let eff_overhang =
+            if heights.len() >= drift::OVERHANG_MIN_SEGMENT_LEN && drift.y >= screen.top {
+                frame
+                    .drift_overhang(drift_idx, drift::OVERHANG_MAX_DROP as u8)
+                    .min(drift::OVERHANG_MAX_DROP as u8)
+            } else {
+                0
+            };
+        let vis_col_lo =
+            (i64::from(screen.left) - i64::from(drift.x0)).clamp(0, heights.len() as i64) as usize;
+        let vis_col_hi =
+            (i64::from(screen.right) - i64::from(drift.x0)).clamp(0, heights.len() as i64) as usize;
+        if vis_col_hi <= vis_col_lo {
+            continue;
+        }
+        let first_chunk = vis_col_lo / DRIFT_CHUNK_WIDTH;
+        let last_chunk = (vis_col_hi - 1) / DRIFT_CHUNK_WIDTH;
+        let end_left_h = heights[0];
+        let end_right_h = heights[heights.len() - 1];
+
+        for chunk_ordinal in first_chunk..=last_chunk {
+            let c0 = chunk_ordinal * DRIFT_CHUNK_WIDTH;
+            let c1 = (c0 + DRIFT_CHUNK_WIDTH).min(heights.len());
+            let Some(&chunk_max_h) = heights[c0..c1].iter().max() else {
+                continue;
+            };
+            if chunk_max_h == 0 {
+                continue;
+            }
+            let chunk_overhang = if chunk_max_h >= drift::OVERHANG_MIN_HEIGHT {
+                eff_overhang
+            } else {
+                0
+            };
+            let Some(chunk_x0) = drift.x0.checked_add(c0 as i32) else {
+                continue;
+            };
+            let Some(chunk_x1) = drift.x0.checked_add(c1 as i32) else {
+                continue;
+            };
+            let Some(top_y) = drift.y.checked_sub(i32::from(chunk_max_h)) else {
+                continue;
+            };
+            let Some(bot_y) = drift.y.checked_add(i32::from(chunk_overhang)) else {
+                continue;
+            };
+            let chunk_rect = Rect::new(chunk_x0, top_y, chunk_x1, bot_y);
+            let Some(vis) = chunk_rect.intersect(screen) else {
+                continue;
+            };
+            let Ok(chunk_idx) = u16::try_from(chunk_ordinal) else {
+                continue;
+            };
+            let halo_start = c0.saturating_sub(DRIFT_CHUNK_HALO);
+            let halo_end = (c1 + DRIFT_CHUNK_HALO).min(heights.len());
+            let key = DriftChunkKey {
+                owner_id: drift.owner.0,
+                chunk_idx,
+                chunk_w: (c1 - c0) as u16,
+                total_len,
+                chunk_max_h,
+                overhang_drop: chunk_overhang,
+                theme_id: theme_tag,
+                end_left_h,
+                end_right_h,
+                halo_hash: hash_heights_fnv1a(&heights[halo_start..halo_end]),
+            };
+            let sig = drift_chunk_signature(drift_idx, drift.x0, drift.y, &key);
+            expand_bounds(&mut bounds, Some(vis));
+            let lx0 = vis.left - screen.left;
+            let lx1 = vis.right - screen.left;
+            let ly0 = vis.top - screen.top;
+            let ly1 = vis.bottom - screen.top;
+            let tx0 = (lx0 / DIRTY_TILE_SIZE) as usize;
+            let tx1 = ((lx1 - 1) / DIRTY_TILE_SIZE) as usize;
+            let ty0 = (ly0 / DIRTY_TILE_SIZE) as usize;
+            let ty1 = ((ly1 - 1) / DIRTY_TILE_SIZE) as usize;
+            for ty in ty0..=ty1 {
+                let row_base = ty * cols;
+                for tx in tx0..=tx1 {
+                    let t_idx = row_base + tx;
+                    out_hashes[t_idx] = splitmix64(out_hashes[t_idx] ^ sig);
+                }
+            }
+        }
+    }
+    bounds
 }
 
 const fn theme_id(theme: WinterTheme) -> u8 {
@@ -869,21 +1269,7 @@ fn mark_local_f64_rect(
     mark_local_rect(screen, tile_cols, out_mask, cx0, cy0, cx1, cy1)
 }
 
-fn clear_screen_rect(target: &mut BgraTarget<'_>, rect: Rect) {
-    if let Some(clipped) = rect.intersect(target.screen) {
-        let lx0 = (clipped.left - target.screen.left) as usize;
-        let lx1 = (clipped.right - target.screen.left) as usize;
-        let ly0 = (clipped.top - target.screen.top) as usize;
-        let ly1 = (clipped.bottom - target.screen.top) as usize;
-        let byte_x0 = lx0 * 4;
-        let byte_x1 = lx1 * 4;
-        for ly in ly0..ly1 {
-            let start = ly * target.stride;
-            target.bytes[start + byte_x0..start + byte_x1].fill(0);
-        }
-    }
-}
-
+#[inline]
 fn validate_target(target: &BgraTarget<'_>) -> Option<(usize, usize, usize)> {
     if target.screen.is_empty() {
         return None;
@@ -934,7 +1320,7 @@ fn expand_bounds(acc: &mut Option<Rect>, candidate: Option<Rect>) {
     *acc = union_rects(*acc, candidate);
 }
 
-fn collect_dynamic_tiles_and_bounds(
+fn collect_ephemeral_tiles_and_bounds(
     frame: Frame<'_>,
     screen: Rect,
     tile_cols: u16,
@@ -951,8 +1337,6 @@ fn collect_dynamic_tiles_and_bounds(
 
     let screen_left = f64::from(screen.left);
     let screen_top = f64::from(screen.top);
-    let target_w = i64::from(screen.width());
-    let target_h = i64::from(screen.height());
     let ui_scale = if frame.ui_scale.is_finite() {
         frame.ui_scale.clamp(0.75, 2.5)
     } else {
@@ -1017,39 +1401,6 @@ fn collect_dynamic_tiles_and_bounds(
                 local_cx + bound_r,
                 local_cy + bound_r,
             ),
-        );
-    }
-
-    for (idx, drift) in frame.drifts.iter().enumerate() {
-        let Some(heights) = frame.drift_heights(drift) else {
-            continue;
-        };
-        let Some(&max_h) = heights.iter().max() else {
-            continue;
-        };
-        if max_h == 0 {
-            continue;
-        }
-        let seg_x0 = i64::from(drift.x0);
-        let seg_x1 = seg_x0.saturating_add(heights.len() as i64);
-        let overhang_pad = if heights.len() >= drift::OVERHANG_MIN_SEGMENT_LEN
-            && max_h >= drift::OVERHANG_MIN_HEIGHT
-            && drift.y >= screen.top
-        {
-            i64::from(frame.drift_overhang(idx, drift::OVERHANG_MAX_DROP as u8))
-                .min(drift::OVERHANG_MAX_DROP)
-        } else {
-            0
-        };
-        let lx0 = (seg_x0 - i64::from(screen.left)).clamp(0, target_w) as i32;
-        let lx1 = (seg_x1 - i64::from(screen.left)).clamp(0, target_w) as i32;
-        let ly0 = (i64::from(drift.y) - i64::from(max_h) - i64::from(screen.top)).clamp(0, target_h)
-            as i32;
-        let ly1 =
-            (i64::from(drift.y) + overhang_pad - i64::from(screen.top)).clamp(0, target_h) as i32;
-        expand_bounds(
-            &mut bounds,
-            mark_local_rect(screen, tile_cols, out_mask, lx0, ly0, lx1, ly1),
         );
     }
 
@@ -1217,7 +1568,7 @@ impl Rasterizer for SoftwareRasterizer {
             frame.theme,
             &mut self.frost_cache,
         );
-        self.draw_dynamic_primitives(frame, &mut target);
+        self.draw_dynamic_primitives_masked(frame, &mut target, None);
     }
 
     fn draw_tracked(
@@ -1251,7 +1602,7 @@ fn premul_channel(channel: u8, alpha: u8) -> u8 {
 }
 
 #[inline(always)]
-fn blend_premul_src_over_bgra(dst: &mut [u8], sb: u8, sg: u8, sr: u8, sa: u8) {
+pub(crate) fn blend_premul_src_over_bgra(dst: &mut [u8], sb: u8, sg: u8, sr: u8, sa: u8) {
     if sa == 0 {
         return;
     }
@@ -1330,7 +1681,7 @@ pub(crate) fn blend_premul_bgra(dst: &mut [u8], src_b: u8, src_g: u8, src_r: u8,
 
 #[cfg(test)]
 mod tests {
-    use super::SoftwareRasterizer;
+    use super::{DRIFT_CACHE_MAX_ENTRIES, DirtyTracker, SoftwareRasterizer};
     use wf_core::{BgraTarget, DriftSegment, Flake, Frame, Rasterizer, Rect, WindowId};
 
     fn assert_premul_invariant(bytes: &[u8]) {
@@ -3344,6 +3695,7 @@ mod tests {
                         overhang_drop,
                         theme,
                         &mut cached_target,
+                        None,
                     );
 
                     let mut direct_bytes = vec![0u8; (screen.height() as usize) * stride];
@@ -3375,5 +3727,306 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cached_drift_strip_matches_stateless_draw_bit_for_bit_over_populated_target() {
+        use crate::drift;
+        use wf_core::{DriftSegment, WinterTheme};
+
+        let mut raster = SoftwareRasterizer::new();
+        let screen = Rect::new(0, 0, 128, 96);
+        let stride = (screen.width() as usize) * 4;
+        let base_heights = [16u8; 24];
+        let seg = DriftSegment {
+            owner: WindowId(42),
+            x0: 16,
+            y: 48,
+            contour_start: 0,
+            contour_len: base_heights.len() as u32,
+        };
+
+        // Seed populated premultiplied BGRA target including [32, 28, 21, 96] across columns 4..8,
+        // plus varied non-zero frost/flake background across the whole strip.
+        let mut seed_bg = vec![0u8; (screen.height() as usize) * stride];
+        for y in 0..screen.height() as usize {
+            for x in 0..screen.width() as usize {
+                let off = y * stride + x * 4;
+                if (48..54).contains(&y) && (20..28).contains(&x) {
+                    seed_bg[off..off + 4].copy_from_slice(&[32, 28, 21, 96]);
+                } else {
+                    let a = (((x * 3 + y * 5) % 140) + 1) as u8;
+                    seed_bg[off] = (a / 2).min(a);
+                    seed_bg[off + 1] = ((u16::from(a) * 2 / 3) as u8).min(a);
+                    seed_bg[off + 2] = (a / 3).min(a);
+                    seed_bg[off + 3] = a;
+                }
+            }
+        }
+
+        for theme in WinterTheme::ALL {
+            for _pass in 0..2 {
+                let mut cached_bytes = seed_bg.clone();
+                let mut cached_target = BgraTarget {
+                    screen,
+                    stride,
+                    bytes: &mut cached_bytes,
+                };
+                raster.draw_cached_drift_strip(
+                    &seg,
+                    &base_heights,
+                    4,
+                    theme,
+                    &mut cached_target,
+                    None,
+                );
+
+                let mut direct_bytes = seed_bg.clone();
+                let mut direct_target = BgraTarget {
+                    screen,
+                    stride,
+                    bytes: &mut direct_bytes,
+                };
+                let mut scratch = Vec::new();
+                drift::draw_sculpted_drift_with_scratch(
+                    &seg,
+                    &base_heights,
+                    theme,
+                    &mut direct_target,
+                    &mut scratch,
+                );
+                drift::draw_drift_bezel_overhang_clamped(
+                    &seg,
+                    &base_heights,
+                    theme,
+                    4,
+                    &mut direct_target,
+                );
+
+                assert_eq!(
+                    cached_bytes, direct_bytes,
+                    "populated-target chunked overhang mismatch for theme={theme:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn draw_dirty_stationary_drift_retention_matches_full_draw_bit_for_bit() {
+        use wf_core::{DriftSegment, Flake, Icicle, WinterTheme};
+
+        let mut dirty_raster = SoftwareRasterizer::new();
+        let mut full_raster = SoftwareRasterizer::new();
+        let mut tracker = DirtyTracker::default();
+        let screen = Rect::new(-320, 0, 320, 180);
+        let stride = (screen.width() as usize) * 4;
+
+        let mut h_a = vec![14u8; 320];
+        h_a[20..40].fill(20);
+        let h_b = vec![12u8; 96];
+        let mut contour = Vec::new();
+        let c0_start = contour.len() as u32;
+        contour.extend_from_slice(&h_a);
+        let c1_start = contour.len() as u32;
+        contour.extend_from_slice(&h_b);
+
+        let drifts = [
+            DriftSegment {
+                owner: WindowId(1),
+                x0: -300,
+                y: 120,
+                contour_start: c0_start,
+                contour_len: h_a.len() as u32,
+            },
+            DriftSegment {
+                owner: WindowId(2),
+                x0: -40,
+                y: 118,
+                contour_start: c1_start,
+                contour_len: h_b.len() as u32,
+            },
+        ];
+        let icicles = [Icicle {
+            owner: WindowId(1),
+            x: -200.0,
+            root_y: 128,
+            length: 18.0,
+            root_width: 4.5,
+            alpha: 190,
+            glint_phase_rad: 0.3,
+        }];
+
+        let mut dirty_buf = vec![0u8; (screen.height() as usize) * stride];
+        let mut full_buf = vec![0u8; (screen.height() as usize) * stride];
+
+        // Sequence:
+        // 0: initial layout_changed frame with stationary drifts only
+        // 1: exact same drift-only frame -> returns None, untouched pixels
+        // 2: flake + icicle appear over stationary drift
+        // 3: flake moves across drift onto another tile -> old tile restored, new tile composited
+        // 4: flake leaves screen completely, local chunk 0 mutates on Drift 0 while Drift 1 stays cached
+        // 5: frost_vignette changes
+        // 6: theme switches to CozyHearth
+        let flake_a = [Flake::basic(-120.0, 112.0, 4.0, 1, 230)];
+        let flake_b = [Flake::basic(10.0, 114.0, 4.0, 2, 230)];
+
+        for step in 0..7 {
+            if step == 4 {
+                contour[18] = 22;
+                contour[19] = 24;
+            }
+            let active_icicles: &[Icicle] = if step >= 2 { &icicles } else { &[] };
+            let flakes: &[Flake] = match step {
+                2 => &flake_a,
+                3 => &flake_b,
+                _ => &[],
+            };
+            let frost_vignette = if step >= 5 { 0.45 } else { 0.2 };
+            let theme = if step >= 6 {
+                WinterTheme::CozyHearth
+            } else {
+                WinterTheme::ClassicFrost
+            };
+            let frame = Frame {
+                flakes,
+                drifts: &drifts,
+                drift_contour: &contour,
+                drift_overhangs: &[4, 3],
+                icicles: active_icicles,
+                theme,
+                frost_vignette,
+                ui_scale: 1.5,
+                ..Frame::empty()
+            };
+
+            let changed = dirty_raster.draw_dirty(
+                frame,
+                BgraTarget {
+                    screen,
+                    stride,
+                    bytes: &mut dirty_buf,
+                },
+                &mut tracker,
+            );
+            if step == 1 {
+                assert_eq!(
+                    changed, None,
+                    "identical frame must skip rendering completely"
+                );
+            } else {
+                assert!(changed.is_some());
+            }
+
+            full_raster.draw(
+                frame,
+                BgraTarget {
+                    screen,
+                    stride,
+                    bytes: &mut full_buf,
+                },
+            );
+            assert_eq!(
+                dirty_buf, full_buf,
+                "stationary drift retention diverged from full draw on step {step}"
+            );
+        }
+
+        // Warm capacity stability check: moving a flake 60 frames must not grow tile scratch/cache Vecs.
+        let cap_tile = dirty_raster.tile_mask_scratch.capacity();
+        let cap_hashes = dirty_raster.curr_drift_hashes_scratch.capacity();
+        let cap_redraw = dirty_raster.redraw_mask_scratch.capacity();
+        for f in 0..60 {
+            let mv = [Flake::basic(-250.0 + (f as f32) * 8.0, 112.0, 3.5, 0, 220)];
+            let frame = Frame {
+                flakes: &mv,
+                drifts: &drifts,
+                drift_contour: &contour,
+                drift_overhangs: &[4, 3],
+                icicles: &icicles,
+                theme: WinterTheme::CozyHearth,
+                frost_vignette: 0.45,
+                ui_scale: 1.5,
+                ..Frame::empty()
+            };
+            let _ = dirty_raster.draw_dirty(
+                frame,
+                BgraTarget {
+                    screen,
+                    stride,
+                    bytes: &mut dirty_buf,
+                },
+                &mut tracker,
+            );
+        }
+        assert_eq!(dirty_raster.tile_mask_scratch.capacity(), cap_tile);
+        assert_eq!(
+            dirty_raster.curr_drift_hashes_scratch.capacity(),
+            cap_hashes
+        );
+        assert_eq!(dirty_raster.redraw_mask_scratch.capacity(), cap_redraw);
+    }
+
+    #[test]
+    fn drift_chunk_cache_handles_50_window_scene_bit_identically() {
+        use wf_core::{DriftSegment, WinterTheme};
+
+        let screen = Rect::new(0, 0, 1920, 1080);
+        let stride = (screen.width() as usize) * 4;
+        let mut contour = Vec::new();
+        let mut drifts = Vec::new();
+        let mut overhangs = Vec::new();
+        for i in 0..50usize {
+            let col = (i % 10) as i32;
+            let row = (i / 10) as i32;
+            let x0 = 20 + col * 185;
+            let y = 120 + row * 190;
+            let start = contour.len() as u32;
+            let len = 140usize;
+            for c in 0..len {
+                contour.push(8 + (((c + i * 3) % 11) as u8));
+            }
+            drifts.push(DriftSegment {
+                owner: WindowId(200 + i as u64),
+                x0,
+                y,
+                contour_start: start,
+                contour_len: len as u32,
+            });
+            overhangs.push(4);
+        }
+        let frame = Frame {
+            drifts: &drifts,
+            drift_contour: &contour,
+            drift_overhangs: &overhangs,
+            theme: WinterTheme::ArcticAurora,
+            ui_scale: 1.0,
+            ..Frame::empty()
+        };
+
+        let mut full_raster = SoftwareRasterizer::new();
+        let mut dirty_raster = SoftwareRasterizer::new();
+        let mut dirty = DirtyTracker::default();
+        let mut full_bytes = vec![0u8; (screen.height() as usize) * stride];
+        let mut dirty_bytes = vec![0u8; (screen.height() as usize) * stride];
+
+        full_raster.draw(
+            frame,
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut full_bytes,
+            },
+        );
+        let _ = dirty_raster.draw_dirty(
+            frame,
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut dirty_bytes,
+            },
+            &mut dirty,
+        );
+        assert_eq!(dirty_bytes, full_bytes);
+        assert!(dirty_raster.drift_chunk_cache.entries.len() <= DRIFT_CACHE_MAX_ENTRIES);
     }
 }

@@ -52,6 +52,15 @@ impl ExposedBottomEdge {
     }
 }
 
+/// Reusable scratch buffers for [`compute_exposed_bottom_edges_scaled_into`].
+#[derive(Debug, Default, Clone)]
+pub struct BottomEdgeScratch {
+    x_cuts: Vec<i32>,
+    events: Vec<(i32, i8, u16)>,
+    y_spans: Vec<(i32, i32)>,
+    active_caps: Vec<u16>,
+}
+
 /// Computes all unoccluded stationary `AppWindow` bottom-edge spans bounded by `max_length`,
 /// clipped to physical monitors and higher-z foreground surfaces.
 pub fn compute_exposed_bottom_edges(scene: &Scene, max_length: u16) -> Vec<ExposedBottomEdge> {
@@ -65,8 +74,31 @@ pub fn compute_exposed_bottom_edges_scaled(
     monitor_scales: &[(Rect, f32)],
     default_scale: f32,
 ) -> Vec<ExposedBottomEdge> {
+    let mut edges = Vec::new();
+    let mut scratch = BottomEdgeScratch::default();
+    compute_exposed_bottom_edges_scaled_into(
+        scene,
+        base_max_length,
+        monitor_scales,
+        default_scale,
+        &mut edges,
+        &mut scratch,
+    );
+    edges
+}
+
+/// Computes unoccluded stationary bottom-edge spans into `out`, reusing `out` and `scratch`.
+pub fn compute_exposed_bottom_edges_scaled_into(
+    scene: &Scene,
+    base_max_length: u16,
+    monitor_scales: &[(Rect, f32)],
+    default_scale: f32,
+    out: &mut Vec<ExposedBottomEdge>,
+    scratch: &mut BottomEdgeScratch,
+) {
+    out.clear();
     if base_max_length == 0 {
-        return Vec::new();
+        return;
     }
 
     let fallback_scale = if default_scale.is_finite() {
@@ -87,11 +119,10 @@ pub fn compute_exposed_bottom_edges_scaled(
     let max_scene_edge_len = (f32::from(base_max_length) * max_scene_scale)
         .round()
         .clamp(1.0, 120.0) as u16;
-    let mut edges: Vec<ExposedBottomEdge> = Vec::new();
-    let mut x_cuts: Vec<i32> = Vec::new();
-    let mut events: Vec<(i32, i8, u16)> = Vec::new();
-    let mut y_spans: Vec<(i32, i32)> = Vec::new();
-    let mut active_caps: Vec<u16> = Vec::new();
+    let x_cuts = &mut scratch.x_cuts;
+    let events = &mut scratch.events;
+    let y_spans = &mut scratch.y_spans;
+    let active_caps = &mut scratch.active_caps;
 
     for (z_index, surface) in scene.surfaces.iter().enumerate() {
         if surface.kind != SurfaceKind::AppWindow || !surface.can_settle || surface.rect.is_empty()
@@ -195,19 +226,19 @@ pub fn compute_exposed_bottom_edges_scaled(
                 .clamp(1.0, 120.0) as u16;
 
             let mut clearance =
-                monitor_downward_clearance(&scene.monitors, ax, y, edge_max_len, &mut y_spans);
+                monitor_downward_clearance(&scene.monitors, ax, y, edge_max_len, y_spans);
             if clearance == 0 {
                 continue;
             }
 
-            for &cap in &active_caps {
+            for &cap in active_caps.iter() {
                 clearance = clearance.min(cap);
             }
             if clearance == 0 {
                 continue;
             }
 
-            if let Some(prev) = edges.last_mut()
+            if let Some(prev) = out.last_mut()
                 && prev.owner == surface.id
                 && prev.z_index == z_index
                 && prev.y == y
@@ -217,7 +248,7 @@ pub fn compute_exposed_bottom_edges_scaled(
             {
                 prev.x1 = bx;
             } else {
-                edges.push(ExposedBottomEdge {
+                out.push(ExposedBottomEdge {
                     owner: surface.id,
                     z_index,
                     x0: ax,
@@ -229,8 +260,6 @@ pub fn compute_exposed_bottom_edges_scaled(
             }
         }
     }
-
-    edges
 }
 
 fn monitor_downward_clearance(
@@ -328,6 +357,15 @@ pub struct IcicleEngine {
     slots: Vec<IcicleSlot>,
     shards: Vec<ActiveShard>,
     spawn_accum: f32,
+    scratch_bottom_edges: BottomEdgeScratch,
+    scratch_active_windows: HashMap<WindowId, Rect>,
+    scratch_ordered_windows: Vec<(WindowId, Rect)>,
+    scratch_closed_ids: Vec<WindowId>,
+    scratch_snapped_indices: Vec<usize>,
+    scratch_candidates: Vec<ExposedBottomEdge>,
+    scratch_owner_slots: Vec<f32>,
+    scratch_span_slots: Vec<f32>,
+    scratch_extendable_clusters: Vec<(f32, f32)>,
 }
 
 impl Default for IcicleEngine {
@@ -343,6 +381,15 @@ impl Default for IcicleEngine {
             slots: Vec::new(),
             shards: Vec::new(),
             spawn_accum: 0.0,
+            scratch_bottom_edges: BottomEdgeScratch::default(),
+            scratch_active_windows: HashMap::new(),
+            scratch_ordered_windows: Vec::new(),
+            scratch_closed_ids: Vec::new(),
+            scratch_snapped_indices: Vec::new(),
+            scratch_candidates: Vec::new(),
+            scratch_owner_slots: Vec::new(),
+            scratch_span_slots: Vec::new(),
+            scratch_extendable_clusters: Vec::new(),
         }
     }
 }
@@ -506,15 +553,21 @@ impl IcicleEngine {
         closed_velocities: &[(WindowId, f32, f32)],
     ) {
         self.paused = paused;
-        self.exposed_edges = compute_exposed_bottom_edges_scaled(
+        let mut exposed_edges = std::mem::take(&mut self.exposed_edges);
+        compute_exposed_bottom_edges_scaled_into(
             scene,
             DEFAULT_MAX_ICICLE_LENGTH,
             &self.monitor_scales,
             self.default_scale,
+            &mut exposed_edges,
+            &mut self.scratch_bottom_edges,
         );
+        self.exposed_edges = exposed_edges;
 
-        let mut active_windows: HashMap<WindowId, Rect> = HashMap::new();
-        let mut ordered_windows: Vec<(WindowId, Rect)> = Vec::new();
+        let mut active_windows = std::mem::take(&mut self.scratch_active_windows);
+        active_windows.clear();
+        let mut ordered_windows = std::mem::take(&mut self.scratch_ordered_windows);
+        ordered_windows.clear();
         for surface in &scene.surfaces {
             if surface.kind == SurfaceKind::AppWindow
                 && surface.can_settle
@@ -526,14 +579,16 @@ impl IcicleEngine {
         }
 
         // Purge closed/vanished/non-settling hosts and shatter their icicles with inherited motion.
-        let mut closed_ids: Vec<WindowId> = self
-            .hosts
-            .keys()
-            .copied()
-            .filter(|id| !active_windows.contains_key(id))
-            .collect();
+        let mut closed_ids = std::mem::take(&mut self.scratch_closed_ids);
+        closed_ids.clear();
+        closed_ids.extend(
+            self.hosts
+                .keys()
+                .copied()
+                .filter(|id| !active_windows.contains_key(id)),
+        );
         closed_ids.sort_unstable();
-        for id in closed_ids {
+        for &id in &closed_ids {
             self.hosts.remove(&id);
             let (vx, vy) = closed_velocities
                 .iter()
@@ -541,9 +596,11 @@ impl IcicleEngine {
                 .map_or((0.0, 0.0), |&(_, vx, vy)| (vx, vy));
             self.shatter_slots_where(|slot| slot.owner == id, paused, vx, vy, true);
         }
+        self.scratch_active_windows = active_windows;
+        self.scratch_closed_ids = closed_ids;
 
         // Reconcile existing and newly opened windows in deterministic scene order.
-        for (id, new_rect) in ordered_windows {
+        for &(id, new_rect) in &ordered_windows {
             if let Some(host) = self.hosts.get_mut(&id) {
                 if new_rect != host.rect {
                     let step_dx = i64::from(new_rect.left) - i64::from(host.rect.left);
@@ -651,9 +708,12 @@ impl IcicleEngine {
             }
         }
 
+        self.scratch_ordered_windows = ordered_windows;
+
         // Snap any icicles whose span became occluded or lost monitor clearance.
         let exposed = &self.exposed_edges;
-        let mut snapped_indices: Vec<usize> = Vec::new();
+        let mut snapped_indices = std::mem::take(&mut self.scratch_snapped_indices);
+        snapped_indices.clear();
         for (idx, slot) in self.slots.iter_mut().enumerate() {
             let found = exposed.iter().find(|edge| {
                 edge.owner == slot.owner
@@ -677,12 +737,13 @@ impl IcicleEngine {
             }
         }
 
-        for idx in snapped_indices.into_iter().rev() {
+        for &idx in snapped_indices.iter().rev() {
             let slot = self.slots.swap_remove(idx);
             if !paused {
                 Self::push_shard(&mut self.shards, &slot);
             }
         }
+        self.scratch_snapped_indices = snapped_indices;
     }
 
     /// Advances icicle growth, melting, and falling shard motion by `dt` seconds.
@@ -939,26 +1000,30 @@ impl IcicleEngine {
             return;
         }
 
-        let candidates: Vec<ExposedBottomEdge> = self
-            .exposed_edges
-            .iter()
-            .copied()
-            .filter(|edge| {
-                let s = edge.ui_scale();
-                let min_clearance = (f32::from(MIN_CLEARANCE_PX) * s).round() as u16;
-                let min_span_w = (MIN_SPAN_WIDTH_PX as f32 * s).round() as i32;
-                edge.max_length >= min_clearance
-                    && (edge.x1 - edge.x0) >= min_span_w
-                    && self.hosts.get(&edge.owner).is_some_and(|h| !h.moving)
-                    && self.slots.iter().filter(|s| s.owner == edge.owner).count()
-                        < self.owner_icicle_cap(edge.owner)
-            })
-            .collect();
+        let mut candidates = std::mem::take(&mut self.scratch_candidates);
+        candidates.clear();
+        for &edge in &self.exposed_edges {
+            let s = edge.ui_scale();
+            let min_clearance = (f32::from(MIN_CLEARANCE_PX) * s).round() as u16;
+            let min_span_w = (MIN_SPAN_WIDTH_PX as f32 * s).round() as i32;
+            if edge.max_length >= min_clearance
+                && (edge.x1 - edge.x0) >= min_span_w
+                && self.hosts.get(&edge.owner).is_some_and(|h| !h.moving)
+                && self.slots.iter().filter(|s| s.owner == edge.owner).count()
+                    < self.owner_icicle_cap(edge.owner)
+            {
+                candidates.push(edge);
+            }
+        }
 
         if candidates.is_empty() {
+            self.scratch_candidates = candidates;
             return;
         }
 
+        let mut owner_slots = std::mem::take(&mut self.scratch_owner_slots);
+        let mut span_slots = std::mem::take(&mut self.scratch_span_slots);
+        let mut extendable_clusters = std::mem::take(&mut self.scratch_extendable_clusters);
         let mut spawned = 0usize;
         let attempts = budget * 6;
         for _ in 0..attempts {
@@ -978,19 +1043,22 @@ impl IcicleEngine {
                 continue;
             }
 
-            let mut owner_slots: Vec<f32> = self
-                .slots
-                .iter()
-                .filter(|slot| slot.owner == edge.owner && slot.root_y == edge.y)
-                .map(|slot| slot.x)
-                .collect();
+            owner_slots.clear();
+            owner_slots.extend(
+                self.slots
+                    .iter()
+                    .filter(|slot| slot.owner == edge.owner && slot.root_y == edge.y)
+                    .map(|slot| slot.x),
+            );
             owner_slots.sort_by(f32::total_cmp);
 
-            let span_slots: Vec<f32> = owner_slots
-                .iter()
-                .copied()
-                .filter(|&sx| sx >= lo && sx <= hi)
-                .collect();
+            span_slots.clear();
+            span_slots.extend(
+                owner_slots
+                    .iter()
+                    .copied()
+                    .filter(|&sx| sx >= lo && sx <= hi),
+            );
 
             // Group contiguous span slots into clusters of 2-3 icicles.
             let cluster_link_dist = CLUSTER_LINK_DISTANCE_PX * s;
@@ -999,7 +1067,7 @@ impl IcicleEngine {
             let breathing_min = BREATHING_GAP_MIN_PX * s;
             let breathing_max = BREATHING_GAP_MAX_PX * s;
 
-            let mut extendable_clusters: Vec<(f32, f32)> = Vec::new();
+            extendable_clusters.clear();
             let mut idx = 0usize;
             while idx < span_slots.len() {
                 let c_min = span_slots[idx];
@@ -1104,6 +1172,10 @@ impl IcicleEngine {
             spawned += 1;
         }
 
+        self.scratch_candidates = candidates;
+        self.scratch_owner_slots = owner_slots;
+        self.scratch_span_slots = span_slots;
+        self.scratch_extendable_clusters = extendable_clusters;
         self.spawn_accum = (self.spawn_accum - spawned as f32).max(0.0);
     }
 }

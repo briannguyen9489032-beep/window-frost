@@ -4425,3 +4425,67 @@ fn thousand_flake_blizzard_budget_maintains_bounds_and_invariants() {
             .all(|ic| ic.x.is_finite() && ic.length.is_finite() && ic.length > 0.0)
     );
 }
+
+#[test]
+fn steady_state_apply_scene_and_step_preserves_scratch_capacities() {
+    let monitor = Rect::new(0, 0, 1920, 1080);
+    let mut sim = Simulation::new(0x57EA_D703);
+    let _ = sim.apply_command(Command::SetPreset(wf_core::WeatherPreset::WinterStorm));
+    let _ = sim.apply_command(Command::SetToysEnabled(true));
+    let _ = sim.apply_command(Command::SetIciclesEnabled(true));
+
+    let scene = Scene {
+        monitors: vec![monitor],
+        surfaces: vec![
+            WindowSurface::taskbar(WindowId(1), Rect::new(0, 1032, 1920, 1080), Edge::Top, true),
+            WindowSurface::app(WindowId(10), Rect::new(220, 180, 900, 620), true),
+            WindowSurface::app(WindowId(11), Rect::new(980, 260, 1580, 740), true),
+        ],
+        cursor: None,
+    };
+
+    // Warm up flakes, drifts, icicles, toys, and all scratch buffers to full equilibrium (720 ticks / 12s).
+    for tick in 0..720usize {
+        if tick == 90 {
+            let _ = sim.apply_command(Command::TriggerSnowman);
+        } else if tick == 240 {
+            let _ = sim.apply_command(Command::TriggerSnowplow);
+        }
+        sim.apply_scene_ref_with_dt(&scene, 1.0 / 60.0);
+        sim.step(1.0 / 60.0);
+    }
+
+    let cap_ledges = sim.exposed_ledges.capacity();
+    let cap_icicle_edges = sim.icicles.exposed_edges().len();
+    let cap_cuts = sim.scratch_cuts.capacity();
+    let cap_intervals = sim.scratch_intervals.capacity();
+    let cap_intervals_next = sim.scratch_intervals_next.capacity();
+    let cap_hits = sim.scratch_hits.capacity();
+    let cap_respawns = sim.scratch_respawns.capacity();
+    let cap_removals = sim.scratch_removals.capacity();
+    let cap_owner_order = sim.scratch_owner_order.capacity();
+    let cap_vanished = sim.scratch_vanished_ids.capacity();
+    let cap_landed = sim.scratch_landed_hits.capacity();
+    let cap_scene_surf = sim.scratch_effective_scene.surfaces.capacity();
+
+    for _ in 0..300 {
+        sim.apply_scene_ref_with_dt(&scene, 1.0 / 60.0);
+        sim.step(1.0 / 60.0);
+    }
+
+    assert_eq!(sim.exposed_ledges.capacity(), cap_ledges);
+    assert_eq!(sim.icicles.exposed_edges().len(), cap_icicle_edges);
+    assert_eq!(sim.scratch_cuts.capacity(), cap_cuts);
+    assert_eq!(sim.scratch_intervals.capacity(), cap_intervals);
+    assert_eq!(sim.scratch_intervals_next.capacity(), cap_intervals_next);
+    assert_eq!(sim.scratch_hits.capacity(), cap_hits);
+    assert_eq!(sim.scratch_respawns.capacity(), cap_respawns);
+    assert_eq!(sim.scratch_removals.capacity(), cap_removals);
+    assert_eq!(sim.scratch_owner_order.capacity(), cap_owner_order);
+    assert_eq!(sim.scratch_vanished_ids.capacity(), cap_vanished);
+    assert_eq!(sim.scratch_landed_hits.capacity(), cap_landed);
+    assert_eq!(
+        sim.scratch_effective_scene.surfaces.capacity(),
+        cap_scene_surf
+    );
+}

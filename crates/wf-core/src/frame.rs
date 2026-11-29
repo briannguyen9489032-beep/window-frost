@@ -10,6 +10,7 @@ pub struct DirtyRegionState {
     pub last_bounds: Option<Rect>,
     pub last_frost_rects: [Rect; 4],
     pub prev_tiles: Vec<u64>,
+    pub prev_drift_hashes: Vec<u64>,
     pub tile_cols: u16,
     pub tile_rows: u16,
     pub last_frost_key: Option<(u32, u8, u16)>,
@@ -22,6 +23,7 @@ impl DirtyRegionState {
         self.last_bounds = None;
         self.last_frost_rects = [Rect::default(); 4];
         self.prev_tiles.clear();
+        self.prev_drift_hashes.clear();
         self.tile_cols = 0;
         self.tile_rows = 0;
         self.last_frost_key = None;
@@ -257,6 +259,7 @@ mod tests {
         state.last_bounds = Some(Rect::new(10, 20, 30, 40));
         state.last_frost_rects = [sample_rect; 4];
         state.prev_tiles = vec![0xABCD_EF01];
+        state.prev_drift_hashes = vec![0x1234_5678];
         state.tile_cols = 30;
         state.tile_rows = 17;
         state.last_frost_key = Some((1.0f32.to_bits(), 0, 128));
@@ -266,6 +269,7 @@ mod tests {
         assert_eq!(state.last_bounds, None);
         assert_eq!(state.last_frost_rects, [Rect::default(); 4]);
         assert!(state.prev_tiles.is_empty());
+        assert!(state.prev_drift_hashes.is_empty());
         assert_eq!(state.tile_cols, 0);
         assert_eq!(state.tile_rows, 0);
         assert_eq!(state.last_frost_key, None);

@@ -18,6 +18,14 @@ pub struct ExposedLedge {
     pub max_height: u8,
 }
 
+/// Reusable scratch buffers for [`compute_exposed_ledges_scaled_into`].
+#[derive(Debug, Default, Clone)]
+pub struct OcclusionScratch {
+    x_cuts: Vec<i32>,
+    events: Vec<(i32, i8, u8)>,
+    y_spans: Vec<(i32, i32)>,
+}
+
 /// Computes all unoccluded top-edge segments using [`DEFAULT_MAX_DRIFT_HEIGHT`].
 pub fn compute_exposed_ledges(scene: &Scene) -> Vec<ExposedLedge> {
     compute_exposed_ledges_with_limit(scene, DEFAULT_MAX_DRIFT_HEIGHT)
@@ -36,8 +44,31 @@ pub fn compute_exposed_ledges_scaled(
     monitor_scales: &[(wf_core::Rect, f32)],
     default_scale: f32,
 ) -> Vec<ExposedLedge> {
+    let mut ledges = Vec::new();
+    let mut scratch = OcclusionScratch::default();
+    compute_exposed_ledges_scaled_into(
+        scene,
+        max_drift_height,
+        monitor_scales,
+        default_scale,
+        &mut ledges,
+        &mut scratch,
+    );
+    ledges
+}
+
+/// Computes all unoccluded top-edge segments into `out` reusing `out` and `scratch` allocations.
+pub fn compute_exposed_ledges_scaled_into(
+    scene: &Scene,
+    max_drift_height: u8,
+    monitor_scales: &[(wf_core::Rect, f32)],
+    default_scale: f32,
+    out: &mut Vec<ExposedLedge>,
+    scratch: &mut OcclusionScratch,
+) {
+    out.clear();
     if max_drift_height == 0 {
-        return Vec::new();
+        return;
     }
 
     let fallback_scale = if default_scale.is_finite() {
@@ -45,10 +76,9 @@ pub fn compute_exposed_ledges_scaled(
     } else {
         1.0
     };
-    let mut ledges: Vec<ExposedLedge> = Vec::new();
-    let mut x_cuts: Vec<i32> = Vec::new();
-    let mut events: Vec<(i32, i8, u8)> = Vec::new();
-    let mut y_spans: Vec<(i32, i32)> = Vec::new();
+    let x_cuts = &mut scratch.x_cuts;
+    let events = &mut scratch.events;
+    let y_spans = &mut scratch.y_spans;
     let mut last_scale_milli: Option<u16> = None;
 
     for (z_index, surface) in scene.surfaces.iter().enumerate() {
@@ -133,7 +163,7 @@ pub fn compute_exposed_ledges_scaled(
             }
 
             let mut clearance =
-                monitor_vertical_clearance(&scene.monitors, ax, y, max_drift_height, &mut y_spans);
+                monitor_vertical_clearance(&scene.monitors, ax, y, max_drift_height, y_spans);
             if clearance == 0 {
                 continue;
             }
@@ -163,7 +193,7 @@ pub fn compute_exposed_ledges_scaled(
                 (s * 1000.0).round() as u16
             };
 
-            if let Some(prev) = ledges.last_mut()
+            if let Some(prev) = out.last_mut()
                 && prev.owner == surface.id
                 && prev.z_index == z_index
                 && prev.y == y
@@ -173,7 +203,7 @@ pub fn compute_exposed_ledges_scaled(
             {
                 prev.x1 = bx;
             } else {
-                ledges.push(ExposedLedge {
+                out.push(ExposedLedge {
                     owner: surface.id,
                     z_index,
                     x0: ax,
@@ -185,8 +215,6 @@ pub fn compute_exposed_ledges_scaled(
             }
         }
     }
-
-    ledges
 }
 
 fn monitor_vertical_clearance(

@@ -22,7 +22,8 @@ use cascade::{
 use cursor::{BrushedParticle, CursorBrushEngine};
 use icicles::IcicleEngine;
 pub use occlusion::{
-    DEFAULT_MAX_DRIFT_HEIGHT, ExposedLedge, compute_exposed_ledges, compute_exposed_ledges_scaled,
+    DEFAULT_MAX_DRIFT_HEIGHT, ExposedLedge, OcclusionScratch, compute_exposed_ledges,
+    compute_exposed_ledges_scaled, compute_exposed_ledges_scaled_into,
     compute_exposed_ledges_with_limit,
 };
 use rng::SplitMix64;
@@ -122,8 +123,11 @@ pub struct Simulation {
     relax_accum: f32,
     melt_accum: f32,
     monitors: Vec<Rect>,
-    last_effective_scene: Option<Scene>,
+    has_effective_scene: bool,
+    last_effective_scene: Scene,
+    scratch_effective_scene: Scene,
     exposed_ledges: Vec<ExposedLedge>,
+    occlusion_scratch: OcclusionScratch,
     owners: HashMap<WindowId, OwnerPile>,
     ambient: Vec<AmbientFlake>,
     detached: Vec<DetachedFlake>,
@@ -154,6 +158,9 @@ pub struct Simulation {
     scratch_active_ids: HashSet<WindowId>,
     scratch_vanished_ids: Vec<WindowId>,
     scratch_landed_hits: Vec<(WindowId, i32, u32)>,
+    scratch_cuts: Vec<(i32, i32)>,
+    scratch_intervals: Vec<(i32, i32)>,
+    scratch_intervals_next: Vec<(i32, i32)>,
     frame_flakes: Vec<Flake>,
     frame_drifts: Vec<DriftSegment>,
     frame_drift_contour: Vec<u8>,
@@ -192,8 +199,19 @@ impl Simulation {
             relax_accum: 0.0,
             melt_accum: 0.0,
             monitors: Vec::new(),
-            last_effective_scene: None,
+            has_effective_scene: false,
+            last_effective_scene: Scene {
+                monitors: Vec::new(),
+                surfaces: Vec::new(),
+                cursor: None,
+            },
+            scratch_effective_scene: Scene {
+                monitors: Vec::new(),
+                surfaces: Vec::new(),
+                cursor: None,
+            },
             exposed_ledges: Vec::new(),
+            occlusion_scratch: OcclusionScratch::default(),
             owners: HashMap::new(),
             ambient: Vec::new(),
             detached: Vec::new(),
@@ -223,6 +241,9 @@ impl Simulation {
             scratch_active_ids: HashSet::new(),
             scratch_vanished_ids: Vec::new(),
             scratch_landed_hits: Vec::new(),
+            scratch_cuts: Vec::new(),
+            scratch_intervals: Vec::new(),
+            scratch_intervals_next: Vec::new(),
             frame_flakes: Vec::new(),
             frame_drifts: Vec::new(),
             frame_drift_contour: Vec::new(),
@@ -659,17 +680,28 @@ impl Simulation {
 
     /// Reconciles the simulation against a new desktop scene snapshot using a default 50ms delta.
     pub fn apply_scene(&mut self, scene: Scene) {
-        self.apply_scene_with_dt(scene, 1.0 / 20.0);
+        self.apply_scene_ref_with_dt(&scene, 1.0 / 20.0);
     }
 
     /// Reconciles the simulation against a new desktop scene snapshot with explicit frame delta `dt_secs`.
     pub fn apply_scene_with_dt(&mut self, scene: Scene, dt_secs: f32) {
+        self.apply_scene_ref_with_dt(&scene, dt_secs);
+    }
+
+    /// Reconciles the simulation against a borrowed `scene` snapshot using warm scratch buffers
+    /// so steady-state updates perform zero transient container allocations.
+    pub fn apply_scene_ref_with_dt(&mut self, scene: &Scene, dt_secs: f32) {
         let dt = if dt_secs.is_finite() && dt_secs > 0.0 {
             dt_secs.clamp(0.005, 0.25)
         } else {
             1.0 / 20.0
         };
-        let mut effective_scene = scene;
+        let mut effective_scene = std::mem::take(&mut self.scratch_effective_scene);
+        effective_scene.monitors.clear();
+        effective_scene.monitors.extend_from_slice(&scene.monitors);
+        effective_scene.surfaces.clear();
+        effective_scene.surfaces.extend_from_slice(&scene.surfaces);
+        effective_scene.cursor = scene.cursor;
         for surface in &mut effective_scene.surfaces {
             if !self.app_config.accumulation_enabled
                 || (surface.kind == SurfaceKind::Taskbar && !self.app_config.taskbar_snow_enabled)
@@ -1124,11 +1156,13 @@ impl Simulation {
             }
         }
 
-        self.exposed_ledges = compute_exposed_ledges_scaled(
+        compute_exposed_ledges_scaled_into(
             &effective_scene,
             self.max_scene_drift_limit(),
             &self.monitor_scales,
             self.display_scale,
+            &mut self.exposed_ledges,
+            &mut self.occlusion_scratch,
         );
 
         self.taskbar_spans.clear();
@@ -1242,11 +1276,14 @@ impl Simulation {
 
         let monitors_changed = self.monitors != effective_scene.monitors;
         if monitors_changed {
-            self.monitors = effective_scene.monitors.clone();
+            self.monitors.clear();
+            self.monitors.extend_from_slice(&effective_scene.monitors);
             self.rebuild_monitor_spawn_cache();
         }
         let cursor = effective_scene.cursor;
-        self.last_effective_scene = Some(effective_scene);
+        std::mem::swap(&mut self.last_effective_scene, &mut effective_scene);
+        self.scratch_effective_scene = effective_scene;
+        self.has_effective_scene = true;
         self.rebuild_snowman_spans();
         if let Some(cursor) = cursor {
             let _ = self.apply_cursor_inner(Some(cursor), dt);
@@ -1467,17 +1504,20 @@ impl Simulation {
         if !self.app_config.taskbar_snow_enabled {
             return;
         }
-        let Some(scene) = self.last_effective_scene.as_ref() else {
+        if !self.has_effective_scene {
             self.snowman_spans.extend_from_slice(&self.taskbar_spans);
             return;
-        };
-        let mut cuts = Vec::new();
+        }
+        let surfaces = &self.last_effective_scene.surfaces;
+        let cuts = &mut self.scratch_cuts;
+        let intervals = &mut self.scratch_intervals;
+        let intervals_next = &mut self.scratch_intervals_next;
         for &span in &self.taskbar_spans {
             let span_scale = span.resolved_scale(self.display_scale);
             let min_clearance = (48.0 * span_scale).round() as i32;
             let pad = (16.0 * span_scale).round() as i32;
             cuts.clear();
-            for s in &scene.surfaces {
+            for s in surfaces {
                 if s.kind == SurfaceKind::AppWindow
                     && s.rect.bottom <= span.baseline_y
                     && span.baseline_y.saturating_sub(s.rect.bottom) < min_clearance
@@ -1489,7 +1529,8 @@ impl Simulation {
                     }
                 }
             }
-            for (x0, x1) in subtract_intervals((span.x0, span.x1), &cuts) {
+            subtract_intervals_into((span.x0, span.x1), cuts, intervals, intervals_next);
+            for &(x0, x1) in intervals.iter() {
                 if x1.saturating_sub(x0) >= toys::MIN_TOY_SPAN_WIDTH {
                     self.snowman_spans.push(TaskbarSurfaceSpan {
                         owner: span.owner,
@@ -2073,7 +2114,7 @@ impl Simulation {
     }
 
     fn refresh_ledges_and_caps(&mut self) {
-        let Some(scene) = &self.last_effective_scene else {
+        if !self.has_effective_scene {
             let max_limit = self.config.max_drift_height;
             for owner in self.owners.values_mut() {
                 for (cell, cap) in owner.cells.iter_mut().zip(owner.caps.iter_mut()) {
@@ -2084,18 +2125,21 @@ impl Simulation {
                 }
             }
             return;
-        };
+        }
 
-        self.exposed_ledges = compute_exposed_ledges_scaled(
-            scene,
-            self.max_scene_drift_limit(),
+        let max_drift = self.max_scene_drift_limit();
+        compute_exposed_ledges_scaled_into(
+            &self.last_effective_scene,
+            max_drift,
             &self.monitor_scales,
             self.display_scale,
+            &mut self.exposed_ledges,
+            &mut self.occlusion_scratch,
         );
         self.taskbar_spans.clear();
         if self.app_config.taskbar_snow_enabled {
             for ledge in &self.exposed_ledges {
-                let is_taskbar_surface = scene.surfaces.iter().any(|s| {
+                let is_taskbar_surface = self.last_effective_scene.surfaces.iter().any(|s| {
                     s.id == ledge.owner
                         && matches!(s.kind, SurfaceKind::Taskbar | SurfaceKind::MonitorBottom)
                 });
@@ -2284,7 +2328,9 @@ impl Simulation {
         self.frame_drifts.clear();
         self.frame_drift_contour.clear();
         self.frame_drift_overhangs.clear();
-        let scene_ref = self.last_effective_scene.as_ref();
+        let scene_ref = self
+            .has_effective_scene
+            .then_some(&self.last_effective_scene);
         let mut owner_ids = std::mem::take(&mut self.scratch_owner_order);
         owner_ids.clear();
         owner_ids.extend(self.owners.keys().copied().map(|id| {
@@ -2398,17 +2444,23 @@ fn segment_overhang_drop(
     max_drop
 }
 
-fn subtract_intervals(base: (i32, i32), cuts: &[(i32, i32)]) -> Vec<(i32, i32)> {
+fn subtract_intervals_into(
+    base: (i32, i32),
+    cuts: &[(i32, i32)],
+    intervals: &mut Vec<(i32, i32)>,
+    next: &mut Vec<(i32, i32)>,
+) {
+    intervals.clear();
     if base.1 <= base.0 {
-        return Vec::new();
+        return;
     }
-    let mut intervals = vec![base];
+    intervals.push(base);
     for &(cut_a, cut_b) in cuts {
         if cut_b <= cut_a {
             continue;
         }
-        let mut next = Vec::with_capacity(intervals.len() + 1);
-        for (a, b) in intervals {
+        next.clear();
+        for &(a, b) in intervals.iter() {
             if cut_b <= a || cut_a >= b {
                 next.push((a, b));
             } else {
@@ -2420,11 +2472,17 @@ fn subtract_intervals(base: (i32, i32), cuts: &[(i32, i32)]) -> Vec<(i32, i32)> 
                 }
             }
         }
-        intervals = next;
+        std::mem::swap(intervals, next);
         if intervals.is_empty() {
             break;
         }
     }
+}
+
+fn subtract_intervals(base: (i32, i32), cuts: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    let mut intervals = Vec::new();
+    let mut next = Vec::new();
+    subtract_intervals_into(base, cuts, &mut intervals, &mut next);
     intervals
 }
 
