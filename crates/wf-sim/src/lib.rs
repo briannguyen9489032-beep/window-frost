@@ -16,7 +16,9 @@ use wf_core::{
     SurfaceKind, WindowId, WindowSurface,
 };
 
-use cascade::{CascadeEngine, MotionKind, WindowMotionTracker};
+use cascade::{
+    CascadeEngine, CascadeStepEnv, ClumpTrailPuff, MotionKind, TrailSink, WindowMotionTracker,
+};
 use cursor::{BrushedParticle, CursorBrushEngine};
 use icicles::IcicleEngine;
 pub use occlusion::{
@@ -136,6 +138,7 @@ pub struct Simulation {
     scratch_span_masses: Vec<u32>,
     scratch_brush_spray: Vec<BrushedParticle>,
     scratch_toy_spray: Vec<ToySprayParticle>,
+    scratch_clump_trails: Vec<ClumpTrailPuff>,
     scratch_gentle_dragged: Vec<WindowId>,
     scratch_shaken: Vec<(WindowId, f32, f32, f32)>,
     scratch_closed_vel: Vec<(WindowId, f32, f32)>,
@@ -190,6 +193,7 @@ impl Simulation {
             scratch_span_masses: Vec::new(),
             scratch_brush_spray: Vec::new(),
             scratch_toy_spray: Vec::new(),
+            scratch_clump_trails: Vec::new(),
             scratch_gentle_dragged: Vec::new(),
             scratch_shaken: Vec::new(),
             scratch_closed_vel: Vec::new(),
@@ -651,7 +655,15 @@ impl Simulation {
             if !surface.can_settle || surface.rect.is_empty() {
                 continue;
             }
-            let motion = self.motion_tracker.update(surface.id, surface.rect, dt);
+            let surf_scale = resolve_scale_for_point(
+                &self.monitor_scales,
+                self.display_scale,
+                surface.rect.left as f32,
+                surface.rect.top as f32,
+            );
+            let motion =
+                self.motion_tracker
+                    .update_scaled(surface.id, surface.rect, dt, surf_scale);
             let width = surface.rect.width() as usize;
             if let Some(owner) = self.owners.get_mut(&surface.id) {
                 owner.kind = surface.kind;
@@ -844,16 +856,8 @@ impl Simulation {
                             && dist <= 200.0 * mon_scale
                             && inst_speed <= 1850.0 * mon_scale
                         {
-                            // Progressive vigorous shake: shed varied clusters from the active
-                            // bank while carrying the surviving remnant in owner space.
-                            if same_size {
-                                self.scratch_shaken.push((
-                                    surface.id,
-                                    motion.shake_impulse,
-                                    motion.vx,
-                                    motion.vy,
-                                ));
-                            }
+                            // Reversal-gated vigorous shake: shed 2..=4 cohesive chunks only on
+                            // cooldown-gated reversals while carrying and rounding the remnant.
                             let old_width = owner.cells.len();
                             if width < old_width {
                                 let trimmed = collect_non_zero_slice(
@@ -872,37 +876,79 @@ impl Simulation {
                                 }
                             }
                             owner.cells.resize(width, 0);
+                            owner.caps.resize(width, 0);
                             owner.jitter_stash.clear();
 
-                            let shed_count = self.cascade.spawn_from_shake(
-                                surface.rect.top,
-                                surface.rect.left,
-                                &mut owner.cells,
-                                motion.shake_impulse,
-                                (motion.vx, motion.vy),
-                                &mut self.rng,
-                            );
-                            if shed_count > 0 && !self.paused && !owner.cells.is_empty() {
-                                let puff_count = shed_count.min(8);
-                                let ttl = (self.config.detach_ttl_secs * 0.75).max(0.3);
-                                for p_idx in 0..puff_count {
-                                    let col = self.rng.range_usize(owner.cells.len());
-                                    self.detached.push(DetachedFlake {
-                                        x: surface.rect.left as f32 + col as f32,
-                                        y: surface.rect.top as f32 + self.rng.range_f32(-3.0, 2.0),
-                                        vx: motion.vx.clamp(-400.0, 400.0) * 0.35
-                                            + self.rng.range_f32(-35.0, 35.0),
-                                        vy: self.rng.range_f32(6.0, 34.0),
-                                        radius: self.rng.range_f32(2.0, 3.8) * mon_scale,
-                                        sprite: if p_idx.is_multiple_of(2) { 0 } else { 6 },
-                                        alpha: 205,
-                                        ttl,
-                                        max_ttl: ttl,
-                                    });
+                            if motion.reversal_impulse > 0.0 {
+                                if same_size {
+                                    self.scratch_shaken.push((
+                                        surface.id,
+                                        motion.reversal_impulse,
+                                        motion.vx,
+                                        motion.vy,
+                                    ));
                                 }
+                                let shed_count = self.cascade.spawn_from_shake(
+                                    surface.rect.top,
+                                    surface.rect.left,
+                                    &mut owner.cells,
+                                    motion.reversal_impulse,
+                                    (motion.vx, motion.vy),
+                                    &mut self.rng,
+                                );
+                                if shed_count > 0 && !owner.cells.is_empty() {
+                                    // Round newly carved snowbank edges right away within caps.
+                                    let mut run_i = 0usize;
+                                    while run_i < owner.cells.len() {
+                                        if owner.caps[run_i] == 0 {
+                                            run_i += 1;
+                                            continue;
+                                        }
+                                        let r_start = run_i;
+                                        while run_i < owner.cells.len() && owner.caps[run_i] > 0 {
+                                            run_i += 1;
+                                        }
+                                        if run_i - r_start >= 2 {
+                                            relax_repose_pass(
+                                                &mut owner.cells,
+                                                &owner.caps,
+                                                r_start,
+                                                run_i,
+                                            );
+                                            relax_curvature_and_peaks(
+                                                &mut owner.cells,
+                                                &owner.caps,
+                                                r_start,
+                                                run_i,
+                                            );
+                                        }
+                                    }
+                                    if !self.paused {
+                                        let puff_count = shed_count.min(6);
+                                        let ttl = (self.config.detach_ttl_secs * 0.65).max(0.28);
+                                        for p_idx in 0..puff_count {
+                                            let col = self.rng.range_usize(owner.cells.len());
+                                            self.detached.push(DetachedFlake {
+                                                x: surface.rect.left as f32 + col as f32,
+                                                y: surface.rect.top as f32
+                                                    + self.rng.range_f32(-3.0, 2.0),
+                                                vx: motion.vx.clamp(-400.0, 400.0) * 0.30
+                                                    + self.rng.range_f32(-28.0, 28.0),
+                                                vy: self.rng.range_f32(8.0, 32.0),
+                                                radius: self.rng.range_f32(2.0, 3.6) * mon_scale,
+                                                sprite: if p_idx.is_multiple_of(2) { 0 } else { 6 },
+                                                alpha: 195,
+                                                ttl,
+                                                max_ttl: ttl,
+                                            });
+                                        }
+                                    }
+                                }
+                            } else if same_size {
+                                // Carry surviving icicles cleanly between shake reversals.
+                                self.scratch_gentle_dragged.push(surface.id);
                             }
 
-                            owner.caps.resize(width, 0);
                             owner.rect = surface.rect;
                             owner.anchor_left = surface.rect.left;
                             owner.anchor_top = surface.rect.top;
@@ -1103,22 +1149,59 @@ impl Simulation {
 
         if self.app_config.accumulation_enabled && self.cascade.clump_count() > 0 {
             let mut landed_hits: Vec<(WindowId, i32, u8)> = Vec::new();
-            self.cascade.step(
-                dt,
-                self.sim_time,
-                &self.wind_field,
-                &self.monitors,
-                &self.exposed_ledges,
+            self.scratch_clump_trails.clear();
+            self.cascade.step_with_trails(
+                CascadeStepEnv {
+                    dt,
+                    sim_time: self.sim_time,
+                    wind: &self.wind_field,
+                    monitors: &self.monitors,
+                    ledges: &self.exposed_ledges,
+                },
+                Some(TrailSink {
+                    rng: &mut self.rng,
+                    puffs: &mut self.scratch_clump_trails,
+                }),
                 |owner, hit_x, mass| {
                     landed_hits.push((owner, hit_x, mass));
                 },
             );
+            for p in self.scratch_clump_trails.drain(..) {
+                if self.detached.len() >= 420 {
+                    break;
+                }
+                let mon_scale =
+                    resolve_scale_for_point(&self.monitor_scales, self.display_scale, p.x, p.y);
+                self.detached.push(DetachedFlake {
+                    x: p.x,
+                    y: p.y,
+                    vx: p.vx,
+                    vy: p.vy,
+                    radius: p.radius * mon_scale,
+                    sprite: p.sprite,
+                    alpha: p.alpha,
+                    ttl: p.ttl,
+                    max_ttl: p.ttl.max(0.05),
+                });
+            }
             for (owner_id, hit_x, mass) in landed_hits {
                 if let Some(owner) = self.owners.get_mut(&owner_id) {
                     let ledge_y = owner.rect.top;
-                    let deposits = usize::from((mass / 2).clamp(1, 4));
-                    for _ in 0..deposits {
-                        deposit_and_relax(owner, hit_x);
+                    let left = owner.rect.left;
+                    let max_x = owner.rect.right.saturating_sub(1).max(left);
+                    let deposits = usize::from((mass / 6).clamp(2, 14));
+                    for dep_idx in 0..deposits {
+                        if self.config.auto_spawn {
+                            let jitter = if dep_idx == 0 {
+                                0
+                            } else {
+                                (self.rng.range_usize(9) as i32) - 4
+                            };
+                            let dep_x = hit_x.saturating_add(jitter).clamp(left, max_x);
+                            deposit_live_snow_pillow(owner, dep_x);
+                        } else {
+                            deposit_and_relax(owner, hit_x);
+                        }
                     }
                     if self.detached.len() < 400 {
                         let splash_count = if mass >= 10 { 3 } else { 2 };
@@ -5409,5 +5492,145 @@ mod tests {
             after_shake_mass > 0 && after_shake_mass < after_drag_mass,
             "HiDPI shake should shed progressively while preserving a snow remnant: after_drag={after_drag_mass}, after_shake={after_shake_mass}"
         );
+    }
+
+    #[test]
+    fn centered_shake_retains_rounded_remnant_across_60_30_10hz_and_two_speeds() {
+        for &snapshot_every in &[1usize, 2, 6] {
+            for &shake_hz in &[1.8_f32, 3.0] {
+                let mut sim = Simulation::new(0x0057_4631);
+                sim.set_runtime_density_scale(0.0);
+                let screen = monitor_1080p();
+                let front_id = WindowId(1);
+                let back_id = WindowId(2);
+                let mut front_rect = Rect::new(260, 150, 740, 350);
+                let back_rect = Rect::new(200, 440, 1080, 650);
+                let snapshot_dt = snapshot_every as f32 / 60.0;
+
+                sim.apply_scene_with_dt(
+                    Scene {
+                        monitors: vec![screen],
+                        surfaces: vec![
+                            WindowSurface::app(front_id, front_rect, true),
+                            WindowSurface::app(back_id, back_rect, true),
+                        ],
+                        cursor: None,
+                    },
+                    snapshot_dt,
+                );
+                if let Some(owner) = sim.owners.get_mut(&front_id) {
+                    owner.cells.fill(14);
+                }
+                let pre_shake_mass = sim.owner_drift_mass(front_id);
+                assert!(pre_shake_mass > 1000);
+
+                // Centered drag away from screen edges and still above back_rect.
+                let mut front_fx = front_rect.left as f32;
+                let mut front_fy = front_rect.top as f32;
+                for drag_frame in 0..90 {
+                    front_fx += 160.0 / 90.0;
+                    front_fy += 45.0 / 90.0;
+                    front_rect = Rect::new(
+                        front_fx.round() as i32,
+                        front_fy.round() as i32,
+                        front_fx.round() as i32 + 480,
+                        front_fy.round() as i32 + 200,
+                    );
+                    if drag_frame % snapshot_every == 0 {
+                        sim.apply_scene_with_dt(
+                            Scene {
+                                monitors: vec![screen],
+                                surfaces: vec![
+                                    WindowSurface::app(front_id, front_rect, true),
+                                    WindowSurface::app(back_id, back_rect, true),
+                                ],
+                                cursor: None,
+                            },
+                            snapshot_dt,
+                        );
+                    }
+                    sim.step(1.0 / 60.0);
+                }
+                let shake_origin = front_rect;
+
+                let mut peak_chunks = 0usize;
+                let mut max_detached = 0usize;
+                for frame_i in 0..150 {
+                    let t = frame_i as f32 / 60.0;
+                    let dx = (45.0 * (t * std::f32::consts::TAU * shake_hz).sin()).round() as i32;
+                    front_rect = Rect::new(
+                        shake_origin.left + dx,
+                        shake_origin.top,
+                        shake_origin.right + dx,
+                        shake_origin.bottom,
+                    );
+                    if frame_i % snapshot_every == 0 {
+                        sim.apply_scene_with_dt(
+                            Scene {
+                                monitors: vec![screen],
+                                surfaces: vec![
+                                    WindowSurface::app(front_id, front_rect, true),
+                                    WindowSurface::app(back_id, back_rect, true),
+                                ],
+                                cursor: None,
+                            },
+                            snapshot_dt,
+                        );
+                    }
+                    sim.step(1.0 / 60.0);
+                    peak_chunks = peak_chunks.max(sim.clump_count());
+                    max_detached = max_detached.max(sim.detached_count());
+                }
+
+                let post_shake_mass = sim.owner_drift_mass(front_id);
+                let pct = (post_shake_mass as f32 * 100.0) / pre_shake_mass as f32;
+                assert!(
+                    (20.0..=85.0).contains(&pct),
+                    "expected 20%..=85% rounded remnant for snap_every={snapshot_every} shake_hz={shake_hz}: init={pre_shake_mass}, post={post_shake_mass} ({pct:.1}%)"
+                );
+                assert!(
+                    peak_chunks > 0 && max_detached > 0,
+                    "expected visible falling chunks and powder trails for snap_every={snapshot_every} shake_hz={shake_hz}"
+                );
+
+                // Count comb slits inside front drift contour.
+                let front_segs: Vec<_> = sim
+                    .frame()
+                    .drifts
+                    .iter()
+                    .filter(|d| d.owner == front_id)
+                    .copied()
+                    .collect();
+                let mut comb_slits = 0usize;
+                for pair in front_segs.windows(2) {
+                    if pair[1].x0 - pair[0].x1() <= 3 {
+                        comb_slits += 1;
+                    }
+                }
+                assert_eq!(
+                    comb_slits, 0,
+                    "expected zero 1..=3px comb slits in shaken remnant (snap_every={snapshot_every}, shake_hz={shake_hz})"
+                );
+
+                // Close front directly above back -> surviving remnant deposits cleanly onto back.
+                let back_before = sim.owner_drift_mass(back_id);
+                sim.apply_scene_with_dt(
+                    Scene {
+                        monitors: vec![screen],
+                        surfaces: vec![WindowSurface::app(back_id, back_rect, true)],
+                        cursor: None,
+                    },
+                    snapshot_dt,
+                );
+                for _ in 0..90 {
+                    sim.step(1.0 / 60.0);
+                }
+                let back_after = sim.owner_drift_mass(back_id);
+                assert!(
+                    back_after > back_before + 100,
+                    "closing upper remnant above lower ledge must increase back drift mass: before={back_before}, after={back_after}"
+                );
+            }
+        }
     }
 }

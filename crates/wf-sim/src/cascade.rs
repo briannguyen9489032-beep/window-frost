@@ -32,6 +32,7 @@ pub struct WindowMotion {
     pub vx: f32,
     pub vy: f32,
     pub shake_impulse: f32,
+    pub reversal_impulse: f32,
     pub kind: MotionKind,
 }
 
@@ -41,6 +42,7 @@ impl Default for WindowMotion {
             vx: 0.0,
             vy: 0.0,
             shake_impulse: 0.0,
+            reversal_impulse: 0.0,
             kind: MotionKind::Stationary,
         }
     }
@@ -54,9 +56,38 @@ struct TrackedWindow {
     vx: f32,
     vy: f32,
     shake_impulse: f32,
+    shed_cooldown: f32,
     pending_dt: f32,
     stationary_time: f32,
     kind: MotionKind,
+}
+
+/// Short powder puff trailed by a falling shake chunk early in its descent.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClumpTrailPuff {
+    pub x: f32,
+    pub y: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub radius: f32,
+    pub sprite: u8,
+    pub alpha: u8,
+    pub ttl: f32,
+}
+
+/// Optional sink receiving early-descent powder trail puffs emitted by [`CascadeEngine::step_with_trails`].
+pub struct TrailSink<'a> {
+    pub rng: &'a mut SplitMix64,
+    pub puffs: &'a mut Vec<ClumpTrailPuff>,
+}
+
+/// Environment inputs for stepping falling snow clumps.
+pub struct CascadeStepEnv<'a> {
+    pub dt: f32,
+    pub sim_time: f32,
+    pub wind: &'a WindField,
+    pub monitors: &'a [Rect],
+    pub ledges: &'a [ExposedLedge],
 }
 
 /// Tracks per-window displacement, smoothed velocity, and back-and-forth shake energy
@@ -74,8 +105,20 @@ impl WindowMotionTracker {
         }
     }
 
-    /// Updates motion state for `id` given its latest `rect` and frame delta `dt` (seconds).
+    /// Updates motion state for `id` at `1.0x` display scale.
     pub fn update(&mut self, id: WindowId, rect: Rect, dt: f32) -> WindowMotion {
+        self.update_scaled(id, rect, dt, 1.0)
+    }
+
+    /// Updates motion state for `id` given its latest `rect`, frame delta `dt` (seconds), and
+    /// monitor display scale multiplier so shake/reversal sensitivity is DPI-independent.
+    pub fn update_scaled(
+        &mut self,
+        id: WindowId,
+        rect: Rect,
+        dt: f32,
+        display_scale: f32,
+    ) -> WindowMotion {
         let Some(entry) = self.windows.get_mut(&id) else {
             self.windows.insert(
                 id,
@@ -86,6 +129,7 @@ impl WindowMotionTracker {
                     vx: 0.0,
                     vy: 0.0,
                     shake_impulse: 0.0,
+                    shed_cooldown: 0.0,
                     pending_dt: 0.0,
                     stationary_time: 0.0,
                     kind: MotionKind::Stationary,
@@ -99,9 +143,17 @@ impl WindowMotionTracker {
                 vx: entry.vx,
                 vy: entry.vy,
                 shake_impulse: entry.shake_impulse,
+                reversal_impulse: 0.0,
                 kind: entry.kind,
             };
         }
+
+        entry.shed_cooldown = (entry.shed_cooldown - dt).max(0.0);
+        let scale = if display_scale.is_finite() && display_scale > 0.0 {
+            display_scale.clamp(0.75, 2.5)
+        } else {
+            1.0
+        };
 
         if rect.left == entry.prev_rect.left && rect.top == entry.prev_rect.top {
             let decay = (-dt * 8.0).exp();
@@ -130,6 +182,7 @@ impl WindowMotionTracker {
                 vx: entry.vx,
                 vy: entry.vy,
                 shake_impulse: entry.shake_impulse,
+                reversal_impulse: 0.0,
                 kind: entry.kind,
             };
         }
@@ -160,6 +213,7 @@ impl WindowMotionTracker {
                 vx: entry.vx,
                 vy: entry.vy,
                 shake_impulse: entry.shake_impulse,
+                reversal_impulse: 0.0,
                 kind: entry.kind,
             };
         }
@@ -175,17 +229,27 @@ impl WindowMotionTracker {
         entry.vy += alpha * (inst_vy - entry.vy);
 
         entry.shake_impulse *= (-eff_dt * 3.0).exp();
-        let prev_speed = prev_vx.hypot(prev_vy);
-        let inst_speed = inst_vx.hypot(inst_vy);
+        let norm_prev_speed = prev_vx.hypot(prev_vy) / scale;
+        let norm_inst_speed = inst_vx.hypot(inst_vy) / scale;
         let dot = inst_vx * prev_vx + inst_vy * prev_vy;
-        let dv = (inst_vx - prev_vx).hypot(inst_vy - prev_vy);
+        let norm_dv = (inst_vx - prev_vx).hypot(inst_vy - prev_vy) / scale;
 
-        if dot < 0.0 && prev_speed > 80.0 && inst_speed > 80.0 {
-            let reversal_boost = (dv / 1400.0).clamp(0.05, 0.95);
+        let is_reversal = dot < 0.0 && norm_prev_speed > 65.0 && norm_inst_speed > 65.0;
+        if is_reversal {
+            let reversal_boost = (norm_dv / 1100.0).clamp(0.18, 0.95);
             entry.shake_impulse = (entry.shake_impulse + reversal_boost).min(2.0);
-        } else if dv > 900.0 {
-            let jerk_boost = ((dv - 900.0) / 3000.0).clamp(0.0, 0.25);
+        } else if norm_dv > 900.0 {
+            let jerk_boost = ((norm_dv - 900.0) / 3000.0).clamp(0.0, 0.25);
             entry.shake_impulse = (entry.shake_impulse + jerk_boost).min(2.0);
+        }
+
+        let mut reversal_impulse = 0.0_f32;
+        if entry.shake_impulse >= 0.40
+            && entry.shed_cooldown <= 0.0
+            && (is_reversal || norm_dv > 750.0)
+        {
+            reversal_impulse = (entry.shake_impulse * 0.65).clamp(0.35, 1.0);
+            entry.shed_cooldown = 0.24;
         }
 
         entry.anchor_left = rect.left;
@@ -202,6 +266,7 @@ impl WindowMotionTracker {
             vx: entry.vx,
             vy: entry.vy,
             shake_impulse: entry.shake_impulse,
+            reversal_impulse,
             kind: entry.kind,
         }
     }
@@ -212,6 +277,7 @@ impl WindowMotionTracker {
             vx: entry.vx,
             vy: entry.vy,
             shake_impulse: entry.shake_impulse,
+            reversal_impulse: 0.0,
             kind: entry.kind,
         })
     }
@@ -249,6 +315,8 @@ struct ActiveClump {
     sprite: u8,
     mass: u8,
     ttl: f32,
+    trail_remaining: f32,
+    trail_accum: f32,
 }
 
 /// Manages falling snow clumps shed by closed, dragged, or shaken windows.
@@ -369,7 +437,7 @@ impl CascadeEngine {
     }
 
     /// Sheds chunks from `cells` proportional to `shake_impulse` with window `velocity = (vx, vy)`,
-    /// clears shed cells, and returns the number of clumps spawned.
+    /// carving smooth cosine crest scoops from the thickest regions and smoothing the remnant.
     pub fn spawn_from_shake(
         &mut self,
         top_y: i32,
@@ -392,52 +460,86 @@ impl CascadeEngine {
             return 0;
         }
 
-        let shed_ratio = (0.38 * shake_impulse.max(0.0)).min(0.42);
-        let target_shed_mass = (total_mass as f32 * shed_ratio).round() as u32;
+        let is_gentle = shake_impulse <= 0.15;
+        let shed_ratio = if is_gentle {
+            0.025
+        } else {
+            (0.09 + 0.07 * shake_impulse.max(0.0)).clamp(0.10, 0.18)
+        };
+        let target_shed_mass = (total_mass as f32 * shed_ratio).round().max(1.0) as u32;
         if target_shed_mass == 0 {
             return 0;
         }
 
-        let min_chunk_width = if target_shed_mass <= 40 {
+        let max_chunks = if is_gentle {
             1
+        } else if shake_impulse >= 0.80 {
+            4
         } else {
-            (cells.len() / remaining_cap).max(6)
+            3
+        }
+        .min(remaining_cap);
+
+        let min_span = if is_gentle {
+            8.min(cells.len().max(1))
+        } else if cells.len() >= 140 {
+            18
+        } else {
+            14.min(cells.len().max(1))
         };
-        let max_shake_clumps = remaining_cap.min(20);
-        let mut chunks: Vec<(usize, usize)> = Vec::new();
-        let mut i = 0usize;
-        while i < cells.len() {
-            if cells[i] == 0 {
-                i += 1;
+        let span_jitter = if is_gentle {
+            7
+        } else if cells.len() >= 140 {
+            19
+        } else {
+            15
+        };
+        let stride = (min_span / 2).max(2);
+
+        let mut candidates: Vec<(f32, usize, usize)> = Vec::new();
+        let mut pos = 0usize;
+        while pos < cells.len() {
+            if cells[pos] == 0 {
+                pos += 1;
                 continue;
             }
-            let start = i;
-            let desired_width = if target_shed_mass <= 40 {
-                2 + rng.range_usize(3)
-            } else {
-                min_chunk_width.max(6 + rng.range_usize(14))
-            };
-            let desired_mass = if target_shed_mass <= 40 {
-                target_shed_mass.max(TARGET_CLUMP_MASS)
-            } else {
-                TARGET_CLUMP_MASS * (1 + rng.range_usize(4) as u32)
-            };
-            let mut chunk_mass = 0u32;
-            while i < cells.len()
-                && cells[i] > 0
-                && (i - start) < desired_width
-                && chunk_mass < desired_mass
-            {
-                chunk_mass += u32::from(cells[i]);
-                i += 1;
+            let span_w = (min_span + rng.range_usize(span_jitter)).min(cells.len() - pos);
+            let mut end = pos + 1;
+            let mut sum_h = u32::from(cells[pos]);
+            let mut peak_h = cells[pos];
+            while end < pos + span_w && cells[end] > 0 {
+                sum_h += u32::from(cells[end]);
+                peak_h = peak_h.max(cells[end]);
+                end += 1;
             }
-            chunks.push((start, i));
+            let len = end - pos;
+            if peak_h >= 3 && len >= 2 {
+                let avg_h = (sum_h as f32) / (len as f32);
+                let score = avg_h * (0.80 + 0.40 * rng.next_f32());
+                candidates.push((score, pos, end));
+            }
+            pos += stride.min(len);
         }
 
-        // Deterministic Fisher-Yates shuffle so chunks break off unevenly across the ledge.
-        for idx in (1..chunks.len()).rev() {
-            let swap_idx = rng.range_usize(idx + 1);
-            chunks.swap(idx, swap_idx);
+        candidates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+
+        let min_gap = if cells.len() >= 48 { 8 } else { 2 };
+        let mut selected: Vec<(usize, usize)> = Vec::with_capacity(max_chunks);
+        for &(_, start, end) in &candidates {
+            if selected.len() >= max_chunks {
+                break;
+            }
+            let overlaps = selected.iter().any(|&(s, e)| {
+                let s_pad = s.saturating_sub(min_gap);
+                let e_pad = e.saturating_add(min_gap);
+                start < e_pad && end > s_pad
+            });
+            if !overlaps {
+                selected.push((start, end));
+            }
+        }
+        if selected.is_empty() && !candidates.is_empty() {
+            selected.push((candidates[0].1, candidates[0].2));
         }
 
         let safe_vx = if vx.is_finite() {
@@ -454,21 +556,49 @@ impl CascadeEngine {
         let mut shed_mass = 0u32;
         let mut spawned = 0usize;
 
-        for (start, end) in chunks {
+        for (start, end) in selected {
             if shed_mass >= target_shed_mass
-                || spawned >= max_shake_clumps
+                || spawned >= max_chunks
                 || self.clumps.len() >= MAX_CLUMPS
             {
                 break;
             }
+            let span_len = end.saturating_sub(start);
+            if span_len == 0 {
+                continue;
+            }
+            let bite_depth = if is_gentle {
+                0.35
+            } else {
+                rng.range_f32(0.45, 0.66)
+            };
             let mut chunk_mass = 0u32;
             let mut weighted_x = 0.0_f32;
-            for (col, slot) in cells[start..end].iter_mut().enumerate() {
-                let h = u32::from(*slot);
-                if h > 0 {
-                    chunk_mass += h;
-                    weighted_x += ((start + col) as f32) * (h as f32);
-                    *slot = 0;
+            for (k, slot) in cells[start..end].iter_mut().enumerate() {
+                if is_gentle && shed_mass + chunk_mass >= target_shed_mass {
+                    break;
+                }
+                let h = *slot;
+                if h == 0 {
+                    continue;
+                }
+                let min_keep = if h >= 4 { 2 } else { h.min(1) };
+                let avail = h.saturating_sub(min_keep);
+                if avail == 0 {
+                    continue;
+                }
+                let bell = 0.5
+                    - 0.5 * (((k as f32 + 0.5) / (span_len as f32)) * std::f32::consts::TAU).cos();
+                let mut cut = ((f32::from(h) * bite_depth * bell).round() as u8).min(avail);
+                if is_gentle {
+                    let rem_gentle = target_shed_mass.saturating_sub(shed_mass + chunk_mass);
+                    cut = cut.min(rem_gentle.min(u32::from(u8::MAX)) as u8);
+                }
+                if cut > 0 {
+                    *slot = h - cut;
+                    let c_u32 = u32::from(cut);
+                    chunk_mass += c_u32;
+                    weighted_x += ((start + k) as f32) * (c_u32 as f32);
                 }
             }
             if chunk_mass == 0 {
@@ -484,11 +614,44 @@ impl CascadeEngine {
             spawned += 1;
         }
 
+        if spawned > 0 && cells.len() >= 2 {
+            // Smooth carved shoulders immediately while keeping zero columns strictly untouched.
+            for _ in 0..2 {
+                for idx in 0..(cells.len() - 1) {
+                    let a = cells[idx];
+                    let b = cells[idx + 1];
+                    if a == 0 || b == 0 {
+                        continue;
+                    }
+                    if a > b + 1 {
+                        cells[idx] = a - 1;
+                        cells[idx + 1] = b + 1;
+                    } else if b > a + 1 {
+                        cells[idx + 1] = b - 1;
+                        cells[idx] = a + 1;
+                    }
+                }
+                for idx in (0..(cells.len() - 1)).rev() {
+                    let a = cells[idx];
+                    let b = cells[idx + 1];
+                    if a == 0 || b == 0 {
+                        continue;
+                    }
+                    if a > b + 1 {
+                        cells[idx] = a - 1;
+                        cells[idx + 1] = b + 1;
+                    } else if b > a + 1 {
+                        cells[idx + 1] = b - 1;
+                        cells[idx] = a + 1;
+                    }
+                }
+            }
+        }
+
         spawned
     }
 
-    /// Advances falling clumps by `dt` seconds, integrating gravity, wind drag, spin/stretch,
-    /// swept collision against `ledges` (invoking `on_land(owner, hit_x, mass)`), and bounds culling.
+    /// Advances falling clumps by `dt` seconds without emitting trail puffs.
     pub fn step(
         &mut self,
         dt: f32,
@@ -496,8 +659,37 @@ impl CascadeEngine {
         wind: &WindField,
         monitors: &[Rect],
         ledges: &[ExposedLedge],
+        on_land: impl FnMut(WindowId, i32, u8),
+    ) {
+        self.step_with_trails(
+            CascadeStepEnv {
+                dt,
+                sim_time,
+                wind,
+                monitors,
+                ledges,
+            },
+            None,
+            on_land,
+        );
+    }
+
+    /// Advances falling clumps, integrating gravity, wind drag, spin/stretch, early-descent
+    /// powder trail puffs into `trail_sink`, swept collision against `ledges`
+    /// (invoking `on_land(owner, hit_x, mass)`), and bounds culling.
+    pub fn step_with_trails(
+        &mut self,
+        env: CascadeStepEnv<'_>,
+        mut trail_sink: Option<TrailSink<'_>>,
         mut on_land: impl FnMut(WindowId, i32, u8),
     ) {
+        let CascadeStepEnv {
+            dt,
+            sim_time,
+            wind,
+            monitors,
+            ledges,
+        } = env;
         if !dt.is_finite() || dt <= 0.0 || self.clumps.is_empty() {
             return;
         }
@@ -505,6 +697,7 @@ impl CascadeEngine {
         let substeps = ((dt / 0.05).ceil() as usize).clamp(1, 32);
         let sub_dt = dt / (substeps as f32);
         let drag_blend = 1.0 - (-WIND_DRAG_RATE * sub_dt).exp();
+        let mut step_trails_emitted = 0usize;
 
         let mut i = 0usize;
         while i < self.clumps.len() {
@@ -535,6 +728,34 @@ impl CascadeEngine {
                 clump.y = new_y;
                 clump.angle_rad += clump.spin_rate * sub_dt;
                 clump.stretch = 1.0 + (clump.vy.abs() / 900.0).clamp(0.0, 0.22);
+
+                if clump.trail_remaining > 0.0 {
+                    clump.trail_remaining = (clump.trail_remaining - sub_dt).max(0.0);
+                    clump.trail_accum += sub_dt;
+                    if clump.trail_accum >= 0.045 {
+                        clump.trail_accum = (clump.trail_accum - 0.045).min(0.045);
+                        if step_trails_emitted < 16
+                            && let Some(sink) = trail_sink.as_mut()
+                        {
+                            let sprite = if (step_trails_emitted & 1) == 0 { 0 } else { 6 };
+                            let trail_r =
+                                (clump.radius * sink.rng.range_f32(0.34, 0.50)).clamp(1.6, 3.8);
+                            sink.puffs.push(ClumpTrailPuff {
+                                x: new_x - clump.vx.clamp(-200.0, 200.0) * 0.015
+                                    + sink.rng.range_f32(-2.5, 2.5),
+                                y: new_y - clump.vy.clamp(0.0, 200.0) * 0.015
+                                    + sink.rng.range_f32(-2.0, 1.5),
+                                vx: clump.vx * 0.28 + sink.rng.range_f32(-18.0, 18.0),
+                                vy: clump.vy * 0.18 + sink.rng.range_f32(-8.0, 14.0),
+                                radius: trail_r,
+                                sprite,
+                                alpha: 175,
+                                ttl: sink.rng.range_f32(0.26, 0.44),
+                            });
+                            step_trails_emitted += 1;
+                        }
+                    }
+                }
 
                 if new_y > prev_y
                     && let Some((owner, hit_x)) =
@@ -568,13 +789,14 @@ impl CascadeEngine {
         }
         const CLUMP_SPRITES: [u8; 4] = [0, 2, 5, 6];
         let clamped_mass = mass.min(u32::from(u8::MAX)) as u8;
-        let base_radius = (2.0 + (f32::from(clamped_mass)).sqrt() * 0.92).clamp(2.0, 7.6);
-        let radius = (base_radius * rng.range_f32(0.85, 1.18)).clamp(1.8, 8.4);
+        let base_radius = (2.4 + (f32::from(clamped_mass)).sqrt() * 0.78).clamp(2.4, 9.8);
+        let radius = (base_radius * rng.range_f32(0.88, 1.15)).clamp(2.2, 10.6);
         let angle_rad = rng.range_f32(0.0, std::f32::consts::TAU);
         let spin_rate = rng.range_f32(-5.5, 5.5);
         let stretch = rng.range_f32(0.88, 1.45);
         let alpha = (205.0 + rng.range_f32(0.0, 45.0)).round() as u8;
         let sprite = CLUMP_SPRITES[rng.range_usize(CLUMP_SPRITES.len())];
+        let trail_remaining = if clamped_mass >= 18 { 0.42 } else { 0.0 };
 
         self.clumps.push(ActiveClump {
             x,
@@ -589,6 +811,8 @@ impl CascadeEngine {
             sprite,
             mass: clamped_mass,
             ttl: DEFAULT_CLUMP_TTL_SECS,
+            trail_remaining,
+            trail_accum: 0.0,
         });
     }
 }
@@ -893,5 +1117,133 @@ mod tests {
             "shaken clumps must spawn below top_y with downward vy so they clear their own ledge"
         );
         assert_eq!(engine.clump_count(), spawned);
+    }
+
+    #[test]
+    fn reversal_shake_carves_few_distinct_chunks_without_comb_slits() {
+        let mut rng = SplitMix64::new(1337);
+        let mut engine = CascadeEngine::new();
+        let mut cells = vec![14u8; 320];
+        let initial_mass: u32 = cells.iter().map(|&h| u32::from(h)).sum();
+
+        let spawned = engine.spawn_from_shake(180, 200, &mut cells, 0.95, (420.0, 0.0), &mut rng);
+        assert!(
+            (2..=4).contains(&spawned),
+            "expected 2..=4 distinct chunks on shake reversal, got {spawned}"
+        );
+
+        let rem_mass: u32 = cells.iter().map(|&h| u32::from(h)).sum();
+        assert!(
+            rem_mass > (initial_mass * 70) / 100 && rem_mass < initial_mass,
+            "single reversal scoop should conserve rounded remnant: init={initial_mass}, rem={rem_mass}"
+        );
+
+        let min_rem = cells.iter().copied().min().unwrap_or(0);
+        assert!(
+            min_rem >= 2,
+            "smooth cosine bite must not punch 0px comb slits into thick bank, min_rem={min_rem}"
+        );
+
+        let max_diff = cells
+            .windows(2)
+            .map(|w| w[0].abs_diff(w[1]))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_diff <= 2,
+            "remnant contour should remain rounded after shake scoop, max_diff={max_diff}"
+        );
+
+        let mut frame_clumps = Vec::new();
+        engine.fill_frame_clumps(&mut frame_clumps);
+        assert!(
+            frame_clumps.iter().all(|c| c.radius >= 4.5),
+            "cohesive shake chunks should have substantial radii: {:?}",
+            frame_clumps.iter().map(|c| c.radius).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn falling_shake_chunks_emit_short_powder_trails() {
+        let mut rng = SplitMix64::new(4242);
+        let mut engine = CascadeEngine::new();
+        let mut cells = vec![14u8; 240];
+        let spawned = engine.spawn_from_shake(120, 100, &mut cells, 0.90, (360.0, 0.0), &mut rng);
+        assert!(spawned > 0);
+
+        let wind = WindField::new(0.0);
+        let monitors = [Rect::new(0, 0, 1920, 1080)];
+        let mut early_trails = 0usize;
+        let mut late_trails = 0usize;
+        let mut scratch = Vec::new();
+
+        for step_idx in 0..45 {
+            scratch.clear();
+            let sim_time = step_idx as f32 * (1.0 / 30.0);
+            engine.step_with_trails(
+                CascadeStepEnv {
+                    dt: 1.0 / 30.0,
+                    sim_time,
+                    wind: &wind,
+                    monitors: &monitors,
+                    ledges: &[],
+                },
+                Some(TrailSink {
+                    rng: &mut rng,
+                    puffs: &mut scratch,
+                }),
+                |_, _, _| {},
+            );
+            if step_idx < 14 {
+                early_trails += scratch.len();
+            } else if step_idx >= 18 {
+                late_trails += scratch.len();
+            }
+        }
+        assert!(
+            early_trails >= 4,
+            "expected falling shake chunks to emit short powder trails early in descent"
+        );
+        assert_eq!(
+            late_trails, 0,
+            "powder trail emission must stop after early tumble duration (~0.42s)"
+        );
+    }
+
+    #[test]
+    fn motion_tracker_normalizes_reversal_thresholds_at_200_percent_dpi() {
+        let mut tracker = WindowMotionTracker::new();
+        let dt = 1.0 / 30.0;
+        let id = WindowId(77);
+
+        // 450 logical px/s drag at 200% DPI = 900 physical px/s (30px/tick) -> stays GentleDrag, reversal_impulse = 0.
+        let mut rect = Rect::new(200, 200, 800, 600);
+        tracker.update_scaled(id, rect, dt, 2.0);
+        for _ in 0..10 {
+            rect = Rect::new(rect.left + 30, rect.top, rect.right + 30, rect.bottom);
+            let m = tracker.update_scaled(id, rect, dt, 2.0);
+            assert_eq!(m.kind, MotionKind::GentleDrag);
+            assert_eq!(m.reversal_impulse, 0.0);
+        }
+
+        // Now reverse sharply (-90 physical px = -45 logical px in one 30Hz step) -> emits discrete reversal_impulse.
+        let rev_rect = Rect::new(rect.left - 90, rect.top, rect.right - 90, rect.bottom);
+        let rev = tracker.update_scaled(id, rev_rect, dt, 2.0);
+        assert_eq!(rev.kind, MotionKind::VigorousShake);
+        assert!(rev.reversal_impulse > 0.0);
+
+        // Immediately following step within 240ms cooldown must suppress duplicate shed trigger.
+        let follow = tracker.update_scaled(
+            id,
+            Rect::new(
+                rev_rect.left + 90,
+                rev_rect.top,
+                rev_rect.right + 90,
+                rev_rect.bottom,
+            ),
+            dt,
+            2.0,
+        );
+        assert_eq!(follow.reversal_impulse, 0.0);
     }
 }

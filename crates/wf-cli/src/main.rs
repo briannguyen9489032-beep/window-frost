@@ -452,6 +452,9 @@ struct CaptureMotionOptions {
     winter_theme: WinterTheme,
     preset: WeatherPreset,
     frost: f32,
+    scale: f32,
+    shake_hz: f32,
+    shake_amp: f32,
     snapshot_every: usize,
     raw_out: Option<PathBuf>,
     storyboard_out: Option<PathBuf>,
@@ -464,6 +467,9 @@ impl Default for CaptureMotionOptions {
             winter_theme: WinterTheme::ClassicFrost,
             preset: WeatherPreset::WinterStorm,
             frost: DEFAULT_FROST_VIGNETTE,
+            scale: 1.0,
+            shake_hz: 2.2,
+            shake_amp: 45.0,
             snapshot_every: 2,
             raw_out: None,
             storyboard_out: None,
@@ -501,6 +507,29 @@ fn parse_capture_motion_args(args: &[String]) -> Result<CaptureMotionOptions, St
             }
             "--frost" => {
                 options.frost = parse_finite_f32_arg(args, &mut idx, "--frost")?;
+            }
+            "--scale" => {
+                let parsed = parse_finite_f32_arg(args, &mut idx, "--scale")?;
+                if parsed <= 0.0 {
+                    return Err(format!("--scale must be finite and > 0, got '{parsed}'"));
+                }
+                options.scale = parsed;
+            }
+            "--shake-hz" => {
+                let parsed = parse_finite_f32_arg(args, &mut idx, "--shake-hz")?;
+                if parsed <= 0.0 {
+                    return Err(format!("--shake-hz must be finite and > 0, got '{parsed}'"));
+                }
+                options.shake_hz = parsed;
+            }
+            "--shake-amp" => {
+                let parsed = parse_finite_f32_arg(args, &mut idx, "--shake-amp")?;
+                if parsed < 0.0 {
+                    return Err(format!(
+                        "--shake-amp must be finite and >= 0, got '{parsed}'"
+                    ));
+                }
+                options.shake_amp = parsed;
             }
             "--snapshot-every" => {
                 idx += 1;
@@ -600,11 +629,23 @@ fn capture_motion_sequence(
     let screen = Rect::new(0, 0, WIDTH as i32, HEIGHT as i32);
     let mut sim = Simulation::new(0x0057_4631);
     sim.set_monitor_bottom_fallback(true);
+    sim.set_display_scale(options.scale);
+    sim.set_monitor_scales(vec![(screen, options.scale)]);
     let _ = sim.apply_command(Command::SetPreset(options.preset));
     let _ = sim.apply_command(Command::SetTheme(options.winter_theme));
     let _ = sim.apply_command(Command::SetFrostVignette(options.frost));
 
-    let mut scene = build_scenario_scene(Scenario::FullShowcase, screen);
+    let front_id = WindowId(1);
+    let back_id = WindowId(2);
+    let taskbar =
+        WindowSurface::taskbar(WindowId(3), Rect::new(0, 672, 1280, 720), Edge::Top, true);
+    let front_surface = WindowSurface::app(front_id, Rect::new(260, 150, 740, 350), true);
+    let back_surface = WindowSurface::app(back_id, Rect::new(200, 440, 1080, 650), true);
+    let mut scene = Scene {
+        monitors: vec![screen],
+        surfaces: vec![taskbar, front_surface, back_surface],
+        cursor: None,
+    };
     let snapshot_dt = (options.snapshot_every as f32) / 60.0;
     sim.apply_scene_with_dt(scene.clone(), snapshot_dt);
 
@@ -643,14 +684,27 @@ fn capture_motion_sequence(
     let front_h = front_start.height();
     let mut shake_origin = front_start;
 
+    let initial_mass = sim.owner_drift_mass(front_id);
+    let mut post_drag_mass = initial_mass;
+    let mut post_shake_mass = initial_mass;
+    let mut remnant_slits = 0usize;
+    let mut peak_shake_clumps = 0usize;
+    let mut back_before_close = sim.owner_drift_mass(back_id);
+    let mut back_after_close = back_before_close;
+
     for frame_idx in 0..total_frames {
         let mut cursor_pos: Option<(i32, i32)> = None;
         let mut front_closed = false;
 
         if (180..360).contains(&frame_idx) {
-            // Phase B (3.0s..6.0s): steady 400 px/s right + slight downward drag.
-            front_fx += 400.0 / 60.0;
-            front_fy += 90.0 / 60.0;
+            // Phase B (3.0s..6.0s): centered drag away from screen walls and directly above back.
+            if frame_idx < 270 {
+                front_fx += 220.0 / 90.0;
+                front_fy += 45.0 / 90.0;
+            } else if frame_idx < 330 {
+                // -60 px over 60 frames.
+                front_fx -= 1.0;
+            }
             let new_left = (front_fx.round() as i32).clamp(screen.left, screen.right - front_w);
             let new_top = (front_fy.round() as i32).clamp(screen.top, screen.bottom - front_h);
             let rect = Rect::new(new_left, new_top, new_left + front_w, new_top + front_h);
@@ -659,13 +713,15 @@ fn capture_motion_sequence(
             }
             shake_origin = rect;
             cursor_pos = Some((rect.left + 160, rect.top + 16));
-            if (frame_idx - 180).is_multiple_of(options.snapshot_every) {
+            if (frame_idx - 180).is_multiple_of(options.snapshot_every) || frame_idx == 359 {
                 sim.apply_scene_with_dt(scene.clone(), snapshot_dt);
             }
         } else if (360..510).contains(&frame_idx) {
-            // Phase C (6.0s..8.5s): vigorous 2.5 Hz horizontal shake (+-45 px).
+            // Phase C (6.0s..8.5s): centered horizontal shake away from screen edges above back.
             let shake_t = (frame_idx - 360) as f32 / 60.0;
-            let dx = (45.0 * (shake_t * std::f32::consts::TAU * 2.5).sin()).round() as i32;
+            let dx = (options.shake_amp
+                * (shake_t * std::f32::consts::TAU * options.shake_hz).sin())
+            .round() as i32;
             let new_left =
                 (shake_origin.left + dx).clamp(screen.left, screen.right - shake_origin.width());
             let rect = Rect::new(
@@ -682,7 +738,7 @@ fn capture_motion_sequence(
                 sim.apply_scene_with_dt(scene.clone(), snapshot_dt);
             }
         } else if frame_idx == 510 {
-            // Phase D (8.5s): close/remove front window immediately.
+            // Phase D (8.5s): close/remove front window directly above back.
             if scene.surfaces.len() > 2 {
                 scene.surfaces.remove(1);
                 sim.apply_scene_with_dt(scene.clone(), snapshot_dt);
@@ -716,6 +772,31 @@ fn capture_motion_sequence(
         }
 
         sim.step(1.0 / 60.0);
+
+        if frame_idx == 359 {
+            post_drag_mass = sim.owner_drift_mass(front_id);
+        }
+        if (360..510).contains(&frame_idx) {
+            peak_shake_clumps = peak_shake_clumps.max(sim.frame().clumps.len());
+        }
+        if frame_idx == 509 {
+            post_shake_mass = sim.owner_drift_mass(front_id);
+            back_before_close = sim.owner_drift_mass(back_id);
+            let front_segs: Vec<_> = sim
+                .frame()
+                .drifts
+                .iter()
+                .filter(|d| d.owner == front_id)
+                .copied()
+                .collect();
+            remnant_slits = front_segs
+                .windows(2)
+                .filter(|pair| pair[1].x0 - pair[0].x1() <= 3)
+                .count();
+        }
+        if frame_idx == 559 {
+            back_after_close = sim.owner_drift_mass(back_id);
+        }
 
         overlay.fill(0);
         raster.draw(
@@ -780,6 +861,24 @@ fn capture_motion_sequence(
             total_frames
         );
     }
+    let init_f = initial_mass.max(1) as f32;
+    println!(
+        "capture-motion summary: snap_every={} shake_hz={:.2} shake_amp={:.1} scale={:.2} initial_mass={} post_drag_mass={} ({:.1}%) post_shake_mass={} ({:.1}%) peak_shake_clumps={} remnant_slits={} back_before_close={} back_after_close={} (+{})",
+        options.snapshot_every,
+        options.shake_hz,
+        options.shake_amp,
+        options.scale,
+        initial_mass,
+        post_drag_mass,
+        (post_drag_mass as f32 * 100.0) / init_f,
+        post_shake_mass,
+        (post_shake_mass as f32 * 100.0) / init_f,
+        peak_shake_clumps,
+        remnant_slits,
+        back_before_close,
+        back_after_close,
+        back_after_close.saturating_sub(back_before_close),
+    );
     Ok(())
 }
 
@@ -1151,6 +1250,12 @@ mod tests {
             "blizzard",
             "--frost",
             "0.45",
+            "--scale",
+            "2.0",
+            "--shake-hz",
+            "3.0",
+            "--shake-amp",
+            "40.0",
             "--snapshot-every",
             "6",
             "--raw-out",
@@ -1166,7 +1271,16 @@ mod tests {
         assert_eq!(parsed.winter_theme, WinterTheme::ArcticAurora);
         assert_eq!(parsed.preset, WeatherPreset::Blizzard);
         assert!((parsed.frost - 0.45).abs() <= f32::EPSILON);
+        assert!((parsed.scale - 2.0).abs() <= f32::EPSILON);
+        assert!((parsed.shake_hz - 3.0).abs() <= f32::EPSILON);
+        assert!((parsed.shake_amp - 40.0).abs() <= f32::EPSILON);
         assert_eq!(parsed.snapshot_every, 6);
+
+        let zero_hz: Vec<String> = ["--shake-hz", "0", "--storyboard-out", "a.png"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert!(parse_capture_motion_args(&zero_hz).is_err());
 
         let zero_snap: Vec<String> = ["--snapshot-every", "0", "--storyboard-out", "a.png"]
             .into_iter()
