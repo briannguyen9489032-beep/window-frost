@@ -1,6 +1,6 @@
 //! Procedural miniature winter companions: taskbar snowplow and 3-tier snowman.
 
-use wf_core::{BgraTarget, Facing, SnowmanState, SnowplowPose, SnowplowState};
+use wf_core::{BgraTarget, Facing, SnowmanPose, SnowmanState, SnowplowPose, SnowplowState};
 
 use crate::blend_premul_bgra;
 
@@ -239,6 +239,14 @@ pub fn draw_snowplow_scaled(plow: &SnowplowState, scale: f32, target: &mut BgraT
     }
 
     draw_plow_headlight_cone(&mut canvas, anchor_x, anchor_y, dir, scale);
+    draw_ground_contact_shadow(
+        &mut canvas,
+        anchor_x + dir * (-2.7 * scale),
+        anchor_y,
+        11.0 * scale,
+        1.5 * scale,
+        64.0,
+    );
     draw_plow_beacon(
         &mut canvas,
         anchor_x,
@@ -749,10 +757,23 @@ pub fn draw_snowman_scaled(snowman: &SnowmanState, scale: f32, target: &mut Bgra
 
     let rx0 = r0 * spread_x;
     let ry0 = r0 * squash_y;
-    let cx0 = anchor_x;
+    let pose_wobble = match snowman.pose {
+        SnowmanPose::Rolling => (f64::from(snowman.sway_phase) * 3.0).sin() * 1.6 * scale,
+        SnowmanPose::Stacking => (f64::from(snowman.sway_phase) * 2.5).sin() * 0.9 * scale,
+        SnowmanPose::Idle | SnowmanPose::Melting => 0.0,
+    };
+    let cx0 = anchor_x + pose_wobble * 0.4;
     let cy0 = anchor_y - ry0 - 0.5;
 
-    // Tier 0: Base snowball.
+    // Ground contact shadow + Tier 0 base snowball strictly above baseline_y.
+    draw_ground_contact_shadow(
+        &mut canvas,
+        cx0,
+        anchor_y,
+        rx0 * 1.15,
+        2.0 * scale,
+        68.0 * alpha_scale,
+    );
     draw_shaded_snowball(&mut canvas, cx0, cy0, rx0, ry0, anchor_y, alpha_scale);
 
     if tiers < 2 || r1 <= 0.0 {
@@ -761,7 +782,7 @@ pub fn draw_snowman_scaled(snowman: &SnowmanState, scale: f32, target: &mut Bgra
 
     let rx1 = r1 * spread_x;
     let ry1 = r1 * squash_y;
-    let cx1 = anchor_x + sway * (r1 * 0.09).min(1.5 * scale);
+    let cx1 = anchor_x + pose_wobble * 0.75 + sway * (r1 * 0.09).min(1.5 * scale);
     let cy1 = cy0 - ry0 * 0.78 - ry1 * 0.78;
 
     let torso = SnowballGeom {
@@ -785,7 +806,7 @@ pub fn draw_snowman_scaled(snowman: &SnowmanState, scale: f32, target: &mut Bgra
 
     let rx2 = r2 * spread_x;
     let ry2 = r2 * squash_y;
-    let cx2 = anchor_x + sway * (r2 * 0.18).min(2.6 * scale);
+    let cx2 = anchor_x + pose_wobble + sway * (r2 * 0.18).min(2.6 * scale);
     let cy2 = cy1 - ry1 * 0.78 - ry2 * 0.78;
 
     let neck_y = cy1 - ry1 * 0.76;
@@ -798,7 +819,13 @@ pub fn draw_snowman_scaled(snowman: &SnowmanState, scale: f32, target: &mut Bgra
         scale,
         alpha_scale,
     };
-    draw_snowman_scarf(&mut canvas, &head, neck_y, snowman.scarf_color);
+    draw_snowman_scarf(
+        &mut canvas,
+        &head,
+        neck_y,
+        snowman.scarf_color,
+        snowman.sway_phase,
+    );
     draw_shaded_snowball(&mut canvas, cx2, cy2, rx2, ry2, anchor_y, alpha_scale);
     draw_snowman_face(&mut canvas, &head);
     draw_snowman_hat(&mut canvas, &head, snowman.hat_style, snowman.scarf_color);
@@ -914,21 +941,65 @@ fn draw_coal_buttons(canvas: &mut Canvas<'_, '_>, torso: &SnowballGeom) {
     }
 }
 
+fn draw_ground_contact_shadow(
+    canvas: &mut Canvas<'_, '_>,
+    cx: f64,
+    anchor_y: f64,
+    half_w: f64,
+    drop_h: f64,
+    max_alpha: f64,
+) {
+    if half_w <= 0.0 || drop_h <= 0.0 || max_alpha <= 0.0 {
+        return;
+    }
+    let Some((x0, y0, x1, y1)) = canvas.clip_box(
+        cx - half_w - 1.0,
+        anchor_y - drop_h - 1.0,
+        cx + half_w + 1.0,
+        anchor_y,
+    ) else {
+        return;
+    };
+    for ly in y0..y1 {
+        let py = f64::from(ly) + 0.5;
+        if py > anchor_y {
+            continue;
+        }
+        let y_from_top = py - (anchor_y - drop_h);
+        if y_from_top <= 0.0 {
+            continue;
+        }
+        let v_cov = (y_from_top / drop_h).clamp(0.0, 1.0);
+        for lx in x0..x1 {
+            let dx = ((f64::from(lx) + 0.5) - cx).abs() / half_w;
+            if dx >= 1.0 {
+                continue;
+            }
+            let h_cov = (1.0 - dx * dx).powf(1.4);
+            let a = (v_cov * h_cov * max_alpha).round().clamp(0.0, 255.0) as u8;
+            canvas.blend(lx, ly, 92, 72, 58, a);
+        }
+    }
+}
+
 fn draw_snowman_scarf(
     canvas: &mut Canvas<'_, '_>,
     head: &SnowballGeom,
     neck_y: f64,
     scarf_color: u8,
+    sway_phase: f32,
 ) {
     let (main_rgb, stripe_rgb) = scarf_palette(scarf_color);
     let a = (255.0 * head.alpha_scale).clamp(0.0, 255.0).round() as u8;
     let band_r = (head.ry * 0.26).clamp(0.9 * head.scale, 2.4 * head.scale);
 
-    // Trailing scarf tail draping down the side opposite `facing`.
+    // Trailing scarf tail draping down the side opposite `facing` with gentle wind flutter.
+    let flutter_x = (f64::from(sway_phase) * 2.0).sin() * 2.1 * head.scale;
+    let flutter_y = (f64::from(sway_phase) * 2.0 + 0.8).cos() * 0.9 * head.scale;
     let tail_ax = head.cx - head.dir * head.rx * 0.68;
     let tail_ay = neck_y + band_r * 0.4;
-    let tail_bx = head.cx - head.dir * head.rx * 1.15;
-    let tail_by = neck_y + head.ry * 1.35;
+    let tail_bx = head.cx - head.dir * head.rx * 1.15 + flutter_x;
+    let tail_by = neck_y + head.ry * 1.35 + flutter_y;
     canvas.fill_capsule_aa(
         [tail_ax, tail_ay],
         [tail_bx, tail_by],

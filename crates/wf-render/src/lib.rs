@@ -76,9 +76,9 @@ impl SoftwareRasterizer {
             flake.alpha
         };
         let (shadow_weight, sb, sg, sr) = match flake.depth {
-            DepthLayer::Near => (34u16, 196u8, 168u8, 144u8),
-            DepthLayer::Mid => (52u16, 182u8, 152u8, 128u8),
-            DepthLayer::Far => (44u16, 188u8, 162u8, 138u8),
+            DepthLayer::Near => (84u16, 174u8, 138u8, 106u8),
+            DepthLayer::Mid => (108u16, 162u8, 124u8, 92u8),
+            DepthLayer::Far => (84u16, 170u8, 134u8, 102u8),
         };
         let has_shadow = r >= 1.2;
         let rot = if flake.rotation_rad.is_finite() && flake.rotation_rad.abs() > 1e-4 {
@@ -1712,7 +1712,7 @@ mod tests {
                 radius: 4.0,
                 sprite: 3,
                 alpha: 220,
-                depth: DepthLayer::Mid,
+                depth: wf_core::DepthLayer::Mid,
                 rotation_rad: 0.7,
                 flutter_phase_rad: 0.1,
             },
@@ -2159,8 +2159,6 @@ mod tests {
 
     #[test]
     fn mid_crystal_flutter_phase_modulates_shimmer_cleanly() {
-        use wf_core::DepthLayer;
-
         let mut raster = SoftwareRasterizer::new();
         let screen = Rect::new(0, 0, 24, 24);
         let stride = 24 * 4;
@@ -2173,7 +2171,7 @@ mod tests {
             radius: 4.0,
             sprite: 1,
             alpha: 220,
-            depth: DepthLayer::Mid,
+            depth: wf_core::DepthLayer::Mid,
             rotation_rad: 0.0,
             flutter_phase_rad: 0.0,
         };
@@ -2216,5 +2214,54 @@ mod tests {
                 .sum()
         };
         assert!(alpha_sum(&bright_bytes) > alpha_sum(&dim_bytes));
+    }
+
+    #[test]
+    fn ambient_flakes_remain_legible_when_composited_over_pure_white() {
+        let screen = Rect::new(0, 0, 32, 32);
+        let stride = 32 * 4;
+        let mut bytes = vec![0u8; 32 * stride];
+        let mut raster = SoftwareRasterizer::new();
+
+        let flake = Flake {
+            x: 16.0,
+            y: 16.0,
+            radius: 4.0,
+            alpha: 220,
+            depth: wf_core::DepthLayer::Mid,
+            sprite: 1,
+            rotation_rad: 0.0,
+            flutter_phase_rad: 0.0,
+        };
+        raster.draw(
+            Frame {
+                flakes: &[flake],
+                ..Frame::empty()
+            },
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut bytes,
+            },
+        );
+        assert_premul_invariant(&bytes);
+
+        let min_r_over_white = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] > 0)
+            .map(|px| {
+                let r_pre = u16::from(px[2]);
+                let a = px[3];
+                let bg = (255u16 * u16::from(255u8.saturating_sub(a)) + 127) / 255;
+                r_pre.saturating_add(bg).min(255) as u8
+            })
+            .min()
+            .unwrap_or(255);
+        assert!(
+            min_r_over_white < 225,
+            "expected readable winter-slate shadow edge over pure #FFFFFF, got min_r={min_r_over_white}"
+        );
     }
 }

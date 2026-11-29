@@ -25,6 +25,8 @@ pub const BASE_TIER_RADII: [f32; 3] = [10.0, 7.5, 5.2];
 
 const PLOW_OFFSCREEN_MARGIN: f32 = 32.0;
 const PLOW_SPEED_PX_PER_SEC: f32 = 72.0;
+const PLOW_BLADE_OFFSET_PX: f32 = 16.0;
+const PLOW_TURNAROUND_PAUSE_SECS: f32 = 0.35;
 const PLOW_TREAD_RAD_PER_PX: f32 = 0.28;
 const PLOW_BEACON_RAD_PER_SEC: f32 = 5.2;
 const PLOW_SNOWMAN_BUFFER_PX: f32 = 30.0;
@@ -93,6 +95,7 @@ struct SnowplowAgent {
     tread_phase: f32,
     beacon_phase: f32,
     cleared_cursor_x: i32,
+    turnaround_remaining: f32,
 }
 
 impl SnowplowAgent {
@@ -109,6 +112,7 @@ impl SnowplowAgent {
             tread_phase: 0.0,
             beacon_phase: 0.0,
             cleared_cursor_x,
+            turnaround_remaining: 0.0,
         }
     }
 
@@ -370,8 +374,9 @@ impl ToysEngine {
         }
 
         let top_idx = visible_count - 1;
-        let (puff_x, puff_y) = snowman.tier_center(top_idx);
-        let puff_radius = snowman.tier_radii[top_idx];
+        let (puff_x, raw_puff_y) = snowman.tier_center(top_idx);
+        let puff_y = snowman.baseline_y - (snowman.baseline_y - raw_puff_y) * scale;
+        let puff_radius = snowman.tier_radii[top_idx] * scale;
 
         snowman.visible_tiers = snowman.visible_tiers.saturating_sub(1);
         snowman.knocked = true;
@@ -448,17 +453,30 @@ impl ToysEngine {
         plow.cleared_cursor_x = plow
             .cleared_cursor_x
             .clamp(updated_span.x0, updated_span.x1);
+        plow.beacon_phase = (plow.beacon_phase + dt * PLOW_BEACON_RAD_PER_SEC).rem_euclid(TAU);
+
+        if plow.turnaround_remaining > 0.0 {
+            plow.turnaround_remaining = (plow.turnaround_remaining - dt).max(0.0);
+            if plow.turnaround_remaining <= 0.0 {
+                plow.facing = match plow.facing {
+                    Facing::Right => Facing::Left,
+                    Facing::Left => Facing::Right,
+                };
+                plow.pose = SnowplowPose::Exiting;
+            }
+            return;
+        }
 
         let prev_x = plow.x;
-        let step_px = PLOW_SPEED_PX_PER_SEC * dt;
+        let step_px = PLOW_SPEED_PX_PER_SEC * self.ui_scale * dt;
         plow.tread_phase = (plow.tread_phase + step_px * PLOW_TREAD_RAD_PER_PX).rem_euclid(TAU);
-        plow.beacon_phase = (plow.beacon_phase + dt * PLOW_BEACON_RAD_PER_SEC).rem_euclid(TAU);
 
         match plow.facing {
             Facing::Right => plow.x += step_px,
             Facing::Left => plow.x -= step_px,
         }
 
+        let blade_offset = PLOW_BLADE_OFFSET_PX * self.ui_scale;
         if let Some(snowman) = self.snowman.as_ref().filter(|m| {
             m.visible_tiers > 0
                 && (updated_span.baseline_y as f32 - m.baseline_y).abs()
@@ -466,41 +484,86 @@ impl ToysEngine {
         }) {
             let buffer = PLOW_SNOWMAN_BUFFER_PX * self.ui_scale;
             match plow.facing {
-                Facing::Right if prev_x <= snowman.x && plow.x >= snowman.x - buffer => {
+                Facing::Right
+                    if plow.pose != SnowplowPose::Exiting
+                        && prev_x <= snowman.x
+                        && plow.x >= snowman.x - buffer =>
+                {
                     plow.x = snowman.x - buffer;
-                    plow.facing = Facing::Left;
-                    if plow.pose == SnowplowPose::Entering {
-                        plow.pose = SnowplowPose::Exiting;
-                    } else if plow.pose == SnowplowPose::Plowing {
-                        plow.cleared_cursor_x = plow
-                            .cleared_cursor_x
-                            .min(plow.x.floor() as i32)
+                    if plow.pose == SnowplowPose::Plowing {
+                        let reach = ((plow.x + blade_offset).floor() as i32 + 1)
+                            .min(snowman.x.floor() as i32)
                             .clamp(updated_span.x0, updated_span.x1);
+                        if reach > plow.cleared_cursor_x {
+                            let cleared_mass =
+                                clear_columns(updated_span.owner, plow.cleared_cursor_x, reach);
+                            self.last_clear_span =
+                                Some((updated_span.owner, plow.cleared_cursor_x, reach));
+                            plow.cleared_cursor_x = reach;
+                            if cleared_mass > 0 {
+                                spawn_plow_spray(
+                                    plow.x + blade_offset,
+                                    updated_span.baseline_y as f32,
+                                    plow.facing,
+                                    cleared_mass,
+                                    self.ui_scale,
+                                    rng,
+                                    out_spray,
+                                );
+                            }
+                        }
                     }
+                    plow.turnaround_remaining = PLOW_TURNAROUND_PAUSE_SECS;
+                    return;
                 }
-                Facing::Left if prev_x >= snowman.x && plow.x <= snowman.x + buffer => {
+                Facing::Left
+                    if plow.pose != SnowplowPose::Exiting
+                        && prev_x >= snowman.x
+                        && plow.x <= snowman.x + buffer =>
+                {
                     plow.x = snowman.x + buffer;
-                    plow.facing = Facing::Right;
-                    if plow.pose == SnowplowPose::Entering {
-                        plow.pose = SnowplowPose::Exiting;
-                    } else if plow.pose == SnowplowPose::Plowing {
-                        plow.cleared_cursor_x = plow
-                            .cleared_cursor_x
-                            .max(plow.x.ceil() as i32)
+                    if plow.pose == SnowplowPose::Plowing {
+                        let reach = ((plow.x - blade_offset).floor() as i32)
+                            .max(snowman.x.ceil() as i32 + 1)
                             .clamp(updated_span.x0, updated_span.x1);
+                        if reach < plow.cleared_cursor_x {
+                            let cleared_mass =
+                                clear_columns(updated_span.owner, reach, plow.cleared_cursor_x);
+                            self.last_clear_span =
+                                Some((updated_span.owner, reach, plow.cleared_cursor_x));
+                            plow.cleared_cursor_x = reach;
+                            if cleared_mass > 0 {
+                                spawn_plow_spray(
+                                    plow.x - blade_offset,
+                                    updated_span.baseline_y as f32,
+                                    plow.facing,
+                                    cleared_mass,
+                                    self.ui_scale,
+                                    rng,
+                                    out_spray,
+                                );
+                            }
+                        }
                     }
+                    plow.turnaround_remaining = PLOW_TURNAROUND_PAUSE_SECS;
+                    return;
                 }
                 _ => {}
             }
         }
 
+        let blade_x = match plow.facing {
+            Facing::Right => plow.x + blade_offset,
+            Facing::Left => plow.x - blade_offset,
+        };
+
         if plow.pose == SnowplowPose::Entering {
             match plow.facing {
-                Facing::Right if plow.x >= updated_span.x0 as f32 => {
+                Facing::Right if blade_x >= updated_span.x0 as f32 => {
                     plow.pose = SnowplowPose::Plowing;
                     plow.cleared_cursor_x = updated_span.x0;
                 }
-                Facing::Left if plow.x <= updated_span.x1 as f32 => {
+                Facing::Left if blade_x <= updated_span.x1 as f32 => {
                     plow.pose = SnowplowPose::Plowing;
                     plow.cleared_cursor_x = updated_span.x1;
                 }
@@ -512,11 +575,11 @@ impl ToysEngine {
             let mut swept: Option<(i32, i32)> = None;
             match plow.facing {
                 Facing::Right => {
-                    let finish_plowing = plow.x >= updated_span.x1 as f32;
+                    let finish_plowing = blade_x >= updated_span.x1 as f32;
                     let reach = if finish_plowing {
                         updated_span.x1
                     } else {
-                        (plow.x.floor() as i32 + 1).clamp(updated_span.x0, updated_span.x1)
+                        (blade_x.floor() as i32 + 1).clamp(updated_span.x0, updated_span.x1)
                     };
                     if reach > plow.cleared_cursor_x {
                         swept = Some((plow.cleared_cursor_x, reach));
@@ -527,11 +590,11 @@ impl ToysEngine {
                     }
                 }
                 Facing::Left => {
-                    let finish_plowing = plow.x <= updated_span.x0 as f32;
+                    let finish_plowing = blade_x <= updated_span.x0 as f32;
                     let reach = if finish_plowing {
                         updated_span.x0
                     } else {
-                        (plow.x.floor() as i32).clamp(updated_span.x0, updated_span.x1)
+                        (blade_x.floor() as i32).clamp(updated_span.x0, updated_span.x1)
                     };
                     if reach < plow.cleared_cursor_x {
                         swept = Some((reach, plow.cleared_cursor_x));
@@ -550,10 +613,11 @@ impl ToysEngine {
                 let cleared_mass = clear_columns(updated_span.owner, cx0, cx1);
                 if cleared_mass > 0 {
                     spawn_plow_spray(
-                        plow.x,
+                        blade_x,
                         updated_span.baseline_y as f32,
                         plow.facing,
                         cleared_mass,
+                        self.ui_scale,
                         rng,
                         out_spray,
                     );
@@ -562,9 +626,10 @@ impl ToysEngine {
         }
 
         if plow.pose == SnowplowPose::Exiting {
+            let exit_margin = PLOW_OFFSCREEN_MARGIN * self.ui_scale;
             let exited = match plow.facing {
-                Facing::Right => plow.x >= updated_span.x1 as f32 + PLOW_OFFSCREEN_MARGIN,
-                Facing::Left => plow.x <= updated_span.x0 as f32 - PLOW_OFFSCREEN_MARGIN,
+                Facing::Right => plow.x >= updated_span.x1 as f32 + exit_margin,
+                Facing::Left => plow.x <= updated_span.x0 as f32 - exit_margin,
             };
             if exited {
                 self.snowplow = None;
@@ -772,6 +837,7 @@ fn spawn_plow_spray(
     baseline_y: f32,
     facing: Facing,
     cleared_mass: u32,
+    ui_scale: f32,
     rng: &mut SplitMix64,
     out_spray: &mut Vec<ToySprayParticle>,
 ) {
@@ -780,14 +846,15 @@ fn spawn_plow_spray(
         Facing::Right => 1.0,
         Facing::Left => -1.0,
     };
+    let s = ui_scale.clamp(0.75, 2.5);
     for _ in 0..count {
         let max_ttl = rng.range_f32(0.45, 0.90);
         out_spray.push(ToySprayParticle {
-            x: blade_x + rng.range_f32(-3.0, 3.0),
-            y: baseline_y - rng.range_f32(2.0, 6.0),
-            vx: dir * rng.range_f32(18.0, 72.0) + rng.range_f32(-18.0, 18.0),
-            vy: rng.range_f32(-145.0, -68.0),
-            radius: rng.range_f32(1.4, 3.1),
+            x: blade_x + rng.range_f32(-3.0, 3.0) * s,
+            y: baseline_y - rng.range_f32(2.0, 6.0) * s,
+            vx: dir * rng.range_f32(18.0, 72.0) * s + rng.range_f32(-18.0, 18.0) * s,
+            vy: rng.range_f32(-145.0, -68.0) * s,
+            radius: rng.range_f32(1.4, 3.1) * s,
             sprite: (rng.next_u64() % 4) as u8,
             alpha: 235,
             ttl: max_ttl,
@@ -1333,5 +1400,124 @@ mod tests {
                 assert_eq!(p.facing, Facing::Right);
             }
         }
+    }
+
+    #[test]
+    fn snowplow_clears_at_front_blade_tip_and_pauses_before_reversing_at_snowman() {
+        let mut engine = ToysEngine::new();
+        let mut rng = SplitMix64::new(77);
+        let s = span(70, 100, 500, 1040);
+        let mut cells = vec![4u8; s.width() as usize];
+        let mut spray = Vec::new();
+        let mut plows = Vec::new();
+        let mut snowmen = Vec::new();
+
+        engine.trigger_snowplow_for_test(s, Facing::Right);
+        let mut first_plow_frame = None;
+        for _ in 0..40 {
+            engine.step_toys(
+                0.05,
+                &[s],
+                &[0],
+                |_, cx0, cx1| clear_cell_slice(s.x0, &mut cells, cx0, cx1),
+                &mut rng,
+                &mut spray,
+            );
+            engine.fill_frame(&mut plows, &mut snowmen);
+            if let Some(p) = plows.first()
+                && p.pose == SnowplowPose::Plowing
+                && !spray.is_empty()
+            {
+                first_plow_frame = Some((*p, spray[0]));
+                break;
+            }
+        }
+        let (p, first_spray) =
+            first_plow_frame.expect("snowplow should clear and spray at blade tip");
+        let blade_tip = p.x + PLOW_BLADE_OFFSET_PX;
+        assert!(
+            (first_spray.x - blade_tip).abs() <= 5.0,
+            "expected spray at front blade tip x={blade_tip}, got {}",
+            first_spray.x
+        );
+        assert!(
+            p.x < s.x0 as f32,
+            "cab should still be trailing left edge when blade enters"
+        );
+
+        // Now place snowman ahead and verify brief pause before facing flips and Exiting starts.
+        let mut pause_engine = ToysEngine::new();
+        pause_engine.step_toys(0.05, &[s], &[0], |_, _, _| 0, &mut rng, &mut spray);
+        pause_engine.fill_frame(&mut plows, &mut snowmen);
+        let m_x = snowmen[0].x;
+        pause_engine.trigger_snowplow_for_test(s, Facing::Right);
+
+        let mut stopped_at_x = None;
+        let mut paused_ticks = 0usize;
+        let mut flipped_after_pause = false;
+        for _ in 0..200 {
+            pause_engine.step_toys(0.05, &[s], &[0], |_, _, _| 0, &mut rng, &mut spray);
+            pause_engine.fill_frame(&mut plows, &mut snowmen);
+            let Some(cur) = plows.first() else {
+                break;
+            };
+            if (cur.x - (m_x - PLOW_SNOWMAN_BUFFER_PX)).abs() < 1e-2 && cur.facing == Facing::Right
+            {
+                stopped_at_x = Some(cur.x);
+                paused_ticks += 1;
+            } else if stopped_at_x.is_some() && cur.facing == Facing::Left {
+                assert_eq!(cur.pose, SnowplowPose::Exiting);
+                flipped_after_pause = true;
+                break;
+            }
+        }
+        assert!(
+            paused_ticks >= 3,
+            "expected brief turnaround pause before flipping, got {paused_ticks}"
+        );
+        assert!(
+            flipped_after_pause,
+            "expected snowplow to flip into Exiting after pause"
+        );
+    }
+
+    #[test]
+    fn snowman_cursor_knock_spawns_puff_at_scaled_tier_height_on_hidpi() {
+        let mut engine = ToysEngine::new();
+        engine.set_ui_scale(2.0);
+        let mut rng = SplitMix64::new(888);
+        let s = span(71, 0, 500, 1000);
+        let mut spray = Vec::new();
+        let mut plows = Vec::new();
+        let mut snowmen = Vec::new();
+
+        for _ in 0..80 {
+            engine.step_toys(0.05, &[s], &[0], |_, _, _| 0, &mut rng, &mut spray);
+        }
+        engine.fill_frame(&mut plows, &mut snowmen);
+        let m = snowmen[0];
+        assert_eq!(m.visible_tiers, 3);
+        let mx = m.x.round() as i32;
+        // At 2.0x scale, baseline 1000 -> head sits ~75..85 px above baseline (~y=920).
+        let hit = engine.apply_cursor_knock(
+            Some(CursorSample {
+                x: mx + 30,
+                y: 920,
+                active: true,
+            }),
+            Some(CursorSample {
+                x: mx - 30,
+                y: 920,
+                active: true,
+            }),
+            &mut rng,
+            &mut spray,
+        );
+        assert!(hit);
+        let avg_y = spray.iter().map(|p| p.y).sum::<f32>() / spray.len() as f32;
+        assert!(
+            avg_y < 945.0,
+            "expected HiDPI knock puff near scaled head height (<945), got avg_y={avg_y}"
+        );
     }
 }
