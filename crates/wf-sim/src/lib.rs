@@ -147,6 +147,13 @@ pub struct Simulation {
     scratch_gentle_dragged: Vec<WindowId>,
     scratch_shaken: Vec<(WindowId, f32, f32, f32)>,
     scratch_closed_vel: Vec<(WindowId, f32, f32)>,
+    scratch_hits: Vec<(WindowId, i32)>,
+    scratch_respawns: Vec<usize>,
+    scratch_removals: Vec<usize>,
+    scratch_owner_order: Vec<(usize, WindowId)>,
+    scratch_active_ids: HashSet<WindowId>,
+    scratch_vanished_ids: Vec<WindowId>,
+    scratch_landed_hits: Vec<(WindowId, i32, u32)>,
     frame_flakes: Vec<Flake>,
     frame_drifts: Vec<DriftSegment>,
     frame_drift_contour: Vec<u8>,
@@ -209,6 +216,13 @@ impl Simulation {
             scratch_gentle_dragged: Vec::new(),
             scratch_shaken: Vec::new(),
             scratch_closed_vel: Vec::new(),
+            scratch_hits: Vec::new(),
+            scratch_respawns: Vec::new(),
+            scratch_removals: Vec::new(),
+            scratch_owner_order: Vec::new(),
+            scratch_active_ids: HashSet::new(),
+            scratch_vanished_ids: Vec::new(),
+            scratch_landed_hits: Vec::new(),
             frame_flakes: Vec::new(),
             frame_drifts: Vec::new(),
             frame_drift_contour: Vec::new(),
@@ -696,22 +710,25 @@ impl Simulation {
             }
         }
 
-        let active_ids: HashSet<WindowId> = effective_scene
-            .surfaces
-            .iter()
-            .filter(|s| s.can_settle && !s.rect.is_empty())
-            .map(|s| s.id)
-            .collect();
+        let mut active_ids = std::mem::take(&mut self.scratch_active_ids);
+        active_ids.clear();
+        for s in &effective_scene.surfaces {
+            if s.can_settle && !s.rect.is_empty() {
+                active_ids.insert(s.id);
+            }
+        }
 
         if !self.paused && self.app_config.accumulation_enabled {
-            let mut vanished: Vec<WindowId> = self
-                .owners
-                .keys()
-                .copied()
-                .filter(|id| !active_ids.contains(id))
-                .collect();
+            let mut vanished = std::mem::take(&mut self.scratch_vanished_ids);
+            vanished.clear();
+            vanished.extend(
+                self.owners
+                    .keys()
+                    .copied()
+                    .filter(|id| !active_ids.contains(id)),
+            );
             vanished.sort_unstable();
-            for id in vanished {
+            for &id in &vanished {
                 if let Some(owner) = self.owners.get(&id)
                     && owner.cells.iter().any(|&h| h > 0)
                 {
@@ -730,6 +747,7 @@ impl Simulation {
                     );
                 }
             }
+            self.scratch_vanished_ids = vanished;
         }
 
         // Record final tracked velocity of vanishing windows before purging motion_tracker,
@@ -744,6 +762,7 @@ impl Simulation {
         }
         self.owners.retain(|id, _| active_ids.contains(id));
         self.motion_tracker.retain(|id| active_ids.contains(id));
+        self.scratch_active_ids = active_ids;
         self.scratch_gentle_dragged.clear();
         self.scratch_shaken.clear();
 
@@ -1271,7 +1290,8 @@ impl Simulation {
         }
 
         if self.app_config.accumulation_enabled && self.cascade.clump_count() > 0 {
-            let mut landed_hits: Vec<(WindowId, i32, u32)> = Vec::new();
+            let mut landed_hits = std::mem::take(&mut self.scratch_landed_hits);
+            landed_hits.clear();
             self.scratch_clump_trails.clear();
             self.cascade.step_with_trails(
                 CascadeStepEnv {
@@ -1305,7 +1325,7 @@ impl Simulation {
                     max_ttl: p.ttl.max(0.05),
                 });
             }
-            for (owner_id, hit_x, mass) in landed_hits {
+            for &(owner_id, hit_x, mass) in &landed_hits {
                 if let Some(owner) = self.owners.get_mut(&owner_id) {
                     let ledge_y = owner.rect.top;
                     let hit_scale = resolve_scale_for_point(
@@ -1349,6 +1369,7 @@ impl Simulation {
                     }
                 }
             }
+            self.scratch_landed_hits = landed_hits;
         }
 
         let snowfall_active = self.config.auto_spawn || !self.ambient.is_empty();
@@ -1652,9 +1673,12 @@ impl Simulation {
 
     fn step_ambient(&mut self, dt: f32) {
         let auto_spawn = self.config.auto_spawn;
-        let mut hits: Vec<(WindowId, i32)> = Vec::new();
-        let mut respawns: Vec<usize> = Vec::new();
-        let mut removals: Vec<usize> = Vec::new();
+        let mut hits = std::mem::take(&mut self.scratch_hits);
+        let mut respawns = std::mem::take(&mut self.scratch_respawns);
+        let mut removals = std::mem::take(&mut self.scratch_removals);
+        hits.clear();
+        respawns.clear();
+        removals.clear();
 
         for (idx, flake) in self.ambient.iter_mut().enumerate() {
             let prev_x = flake.x;
@@ -1798,7 +1822,7 @@ impl Simulation {
             }
         }
 
-        for (owner_id, hit_x) in hits {
+        for &(owner_id, hit_x) in &hits {
             if let Some(owner) = self.owners.get_mut(&owner_id) {
                 if auto_spawn {
                     let hit_scale = resolve_scale_for_point(
@@ -1814,15 +1838,19 @@ impl Simulation {
             }
         }
 
-        for idx in respawns {
+        for &idx in &respawns {
             if let Some(new_flake) = self.spawn_random_flake(false) {
                 self.ambient[idx] = new_flake;
             }
         }
 
-        for idx in removals.into_iter().rev() {
+        for &idx in removals.iter().rev() {
             self.ambient.swap_remove(idx);
         }
+
+        self.scratch_hits = hits;
+        self.scratch_respawns = respawns;
+        self.scratch_removals = removals;
     }
 
     fn sync_ambient_population(&mut self) {
@@ -2186,19 +2214,18 @@ impl Simulation {
     }
 
     fn melt_active_drifts(&mut self) {
-        let mut owner_ids: Vec<WindowId> = self
-            .owners
-            .iter()
-            .filter_map(|(&id, owner)| {
-                (!owner.moving && !owner.cells.is_empty() && owner.cells.iter().any(|&h| h > 0))
-                    .then_some(id)
-            })
-            .collect();
+        let mut owner_ids = std::mem::take(&mut self.scratch_owner_ids);
+        owner_ids.clear();
+        owner_ids.extend(self.owners.iter().filter_map(|(&id, owner)| {
+            (!owner.moving && !owner.cells.is_empty() && owner.cells.iter().any(|&h| h > 0))
+                .then_some(id)
+        }));
         if owner_ids.is_empty() {
+            self.scratch_owner_ids = owner_ids;
             return;
         }
         owner_ids.sort_unstable();
-        for owner_id in owner_ids {
+        for &owner_id in &owner_ids {
             let Some(owner) = self.owners.get_mut(&owner_id) else {
                 continue;
             };
@@ -2223,6 +2250,7 @@ impl Simulation {
                 owner.cells[idx] = h - 1;
             }
         }
+        self.scratch_owner_ids = owner_ids;
     }
 
     fn rebuild_frame(&mut self) {
@@ -2262,21 +2290,18 @@ impl Simulation {
         self.frame_drift_contour.clear();
         self.frame_drift_overhangs.clear();
         let scene_ref = self.last_effective_scene.as_ref();
-        let mut owner_ids: Vec<(usize, WindowId)> = self
-            .owners
-            .keys()
-            .copied()
-            .map(|id| {
-                let z_idx = scene_ref
-                    .and_then(|scene| scene.surfaces.iter().position(|s| s.id == id))
-                    .unwrap_or(usize::MAX);
-                (z_idx, id)
-            })
-            .collect();
+        let mut owner_ids = std::mem::take(&mut self.scratch_owner_order);
+        owner_ids.clear();
+        owner_ids.extend(self.owners.keys().copied().map(|id| {
+            let z_idx = scene_ref
+                .and_then(|scene| scene.surfaces.iter().position(|s| s.id == id))
+                .unwrap_or(usize::MAX);
+            (z_idx, id)
+        }));
         // Sort back-to-front so frontmost drifts render last.
         owner_ids.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
-        for (owner_z_idx, owner_id) in owner_ids {
+        for &(owner_z_idx, owner_id) in &owner_ids {
             let owner = &self.owners[&owner_id];
             if owner.cells.is_empty() {
                 continue;
@@ -2339,6 +2364,7 @@ impl Simulation {
                 ));
             }
         }
+        self.scratch_owner_order = owner_ids;
     }
 }
 
@@ -7043,5 +7069,207 @@ mod tests {
         let cap_2x = sim.drift_cap_for_scale(2.0);
         assert_eq!(cap_at_seam, cap_1x);
         assert!(cap_1x < cap_2x);
+    }
+
+    #[test]
+    fn long_run_10000_step_deterministic_stability_with_toys_icicles_and_closes() {
+        fn run_soak(seed: u64) -> (Vec<DriftSegment>, Vec<Icicle>, usize, usize) {
+            let m_left = Rect::new(0, 0, 1920, 1080);
+            let m_right = Rect::new(1920, 0, 5760, 2160);
+            let mut sim = Simulation::new(seed);
+            sim.set_display_scale(1.0);
+            sim.set_monitor_scales(vec![(m_left, 1.0), (m_right, 2.0)]);
+            let _ = sim.apply_command(Command::SetPreset(wf_core::WeatherPreset::WinterStorm));
+            let _ = sim.apply_command(Command::SetToysEnabled(true));
+            let _ = sim.apply_command(Command::SetIciclesEnabled(true));
+
+            let mut win1_closed = false;
+            for tick in 0..10_000usize {
+                if tick == 4_000 {
+                    win1_closed = true;
+                } else if tick == 6_000 {
+                    win1_closed = false;
+                }
+                let x_shift = ((tick / 60) % 10) as i32 * 4;
+                let mut surfaces = vec![
+                    WindowSurface::taskbar(
+                        WindowId(1),
+                        Rect::new(0, 1032, 1920, 1080),
+                        Edge::Top,
+                        true,
+                    ),
+                    WindowSurface::taskbar(
+                        WindowId(2),
+                        Rect::new(1920, 2064, 5760, 2160),
+                        Edge::Top,
+                        true,
+                    ),
+                    WindowSurface::app(
+                        WindowId(20),
+                        Rect::new(1600 + x_shift, 300, 2400 + x_shift, 700),
+                        true,
+                    ),
+                ];
+                if !win1_closed {
+                    surfaces.push(WindowSurface::app(
+                        WindowId(10),
+                        Rect::new(220, 180, 760, 500),
+                        true,
+                    ));
+                }
+                sim.apply_scene_with_dt(
+                    Scene {
+                        monitors: vec![m_left, m_right],
+                        surfaces,
+                        cursor: None,
+                    },
+                    1.0 / 60.0,
+                );
+                if tick % 300 == 120 {
+                    let _ = sim.apply_command(Command::TriggerSnowman);
+                } else if tick % 300 == 240 {
+                    let _ = sim.apply_command(Command::TriggerSnowplow);
+                }
+                if tick % 400 == 50 {
+                    sim.apply_cursor(
+                        Some(CursorSample {
+                            x: 300 + ((tick % 50) as i32) * 8,
+                            y: 180,
+                            active: true,
+                        }),
+                        1.0 / 60.0,
+                    );
+                }
+                sim.step(1.0 / 60.0);
+                let frame = sim.frame();
+                assert!(
+                    frame
+                        .flakes
+                        .iter()
+                        .all(|f| f.x.is_finite() && f.y.is_finite() && f.radius.is_finite())
+                );
+                assert!(frame.clumps.len() <= cascade::MAX_CLUMPS);
+                assert!(
+                    frame
+                        .icicles
+                        .iter()
+                        .all(|ic| ic.x.is_finite() && ic.length.is_finite())
+                );
+                assert!(
+                    frame
+                        .snowplows
+                        .iter()
+                        .all(|p| p.x.is_finite() && p.baseline_y.is_finite())
+                );
+                assert!(
+                    frame
+                        .snowmen
+                        .iter()
+                        .all(|m| m.x.is_finite() && m.baseline_y.is_finite())
+                );
+            }
+            let frame = sim.frame();
+            (
+                frame.drifts.to_vec(),
+                frame.icicles.to_vec(),
+                frame.flakes.len(),
+                frame.clumps.len(),
+            )
+        }
+
+        let run_a = run_soak(0xA10_10000);
+        let run_b = run_soak(0xA10_10000);
+        assert_eq!(
+            run_a, run_b,
+            "10,000-step soak must remain bit-deterministic"
+        );
+    }
+
+    #[test]
+    fn fifty_window_icicle_stress_respects_bounds_and_caps() {
+        let screen = Rect::new(0, 0, 3840, 2160);
+        let mut sim = Simulation::new(0x50_1C1C);
+        sim.set_display_scale(2.0);
+        sim.set_monitor_scales(vec![(screen, 2.0)]);
+        let _ = sim.apply_command(Command::SetIciclesEnabled(true));
+
+        let surfaces: Vec<WindowSurface> = (0..50usize)
+            .map(|i| {
+                let col = (i % 10) as i32;
+                let row = (i / 10) as i32;
+                let l = 40 + col * 360;
+                let t = 40 + row * 380;
+                WindowSurface::app(
+                    WindowId(100 + i as u64),
+                    Rect::new(l, t, l + 320, t + 300),
+                    true,
+                )
+            })
+            .collect();
+        sim.apply_scene(Scene {
+            monitors: vec![screen],
+            surfaces: surfaces.clone(),
+            cursor: None,
+        });
+        for _ in 0..400 {
+            sim.step(1.0 / 30.0);
+        }
+        assert!(!sim.frame().icicles.is_empty());
+        assert!(sim.frame().icicles.iter().all(|ic| {
+            ic.length.is_finite()
+                && ic.length > 0.0
+                && screen.contains(ic.x.round() as i32, ic.root_y)
+        }));
+
+        // Drop half the windows cleanly -> snapped icicles convert to finite shards without panic.
+        sim.apply_scene(Scene {
+            monitors: vec![screen],
+            surfaces: surfaces.into_iter().step_by(2).collect(),
+            cursor: None,
+        });
+        sim.step(1.0 / 30.0);
+        assert!(
+            sim.frame()
+                .shards
+                .iter()
+                .all(|s| s.x.is_finite() && s.y.is_finite() && s.length.is_finite())
+        );
+    }
+
+    #[test]
+    fn thousand_flake_blizzard_budget_maintains_bounds_and_invariants() {
+        let m4k = Rect::new(0, 0, 3840, 2160);
+        let mut sim = Simulation::with_config(
+            0xB112_1000,
+            SimConfig {
+                flakes_per_megapixel: 480.0,
+                min_flakes: 220,
+                max_flakes: 1000,
+                ..SimConfig::default()
+            },
+        );
+        sim.apply_scene(Scene {
+            monitors: vec![m4k],
+            surfaces: vec![WindowSurface::app(
+                WindowId(1),
+                Rect::new(300, 300, 1200, 900),
+                true,
+            )],
+            cursor: None,
+        });
+        for _ in 0..300 {
+            sim.step(1.0 / 60.0);
+        }
+        let ambient_count = sim.ambient_flake_count();
+        assert!(
+            (500..=1000).contains(&ambient_count),
+            "expected ~1000 ambient flakes on 4K blizzard budget, got {ambient_count}"
+        );
+        assert!(
+            sim.frame().flakes.iter().all(|f| f.x.is_finite()
+                && f.y.is_finite()
+                && f.radius > 0.0
+                && f.radius.is_finite())
+        );
     }
 }

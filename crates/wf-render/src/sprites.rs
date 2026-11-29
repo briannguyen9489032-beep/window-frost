@@ -72,6 +72,33 @@ pub(crate) fn build_sprite_halos(
     halos
 }
 
+/// Computes each sprite's rotation-invariant squared UV radius bound (including bilinear filter
+/// margin) so pixels outside the circle are guaranteed to sample zero alpha.
+pub(crate) fn compute_sprite_max_uv_radius_sq(
+    sprites: &[SpriteMask; SPRITE_COUNT],
+) -> [f32; SPRITE_COUNT] {
+    let mut bounds = [0.5_f32; SPRITE_COUNT];
+    for (idx, sprite) in sprites.iter().enumerate() {
+        let mut max_r_sq = 0.0_f32;
+        for y in 0..SPRITE_SIZE {
+            let dy = y as f32 - 15.5;
+            for x in 0..SPRITE_SIZE {
+                if sprite[y * SPRITE_SIZE + x] != 0 {
+                    let dx = x as f32 - 15.5;
+                    let r_sq = dx * dx + dy * dy;
+                    if r_sq > max_r_sq {
+                        max_r_sq = r_sq;
+                    }
+                }
+            }
+        }
+        let r_with_margin = max_r_sq.sqrt() + 1.5;
+        let uv_r = r_with_margin / (SPRITE_SIZE as f32);
+        bounds[idx] = (uv_r * uv_r).min(0.5);
+    }
+    bounds
+}
+
 /// Returns soft 3D bottom-right snow-belly `(B, G, R)` shading per theme and depth layer.
 #[inline]
 pub(crate) fn flake_shade_bgr(theme: WinterTheme, depth: DepthLayer) -> (u8, u8, u8) {
