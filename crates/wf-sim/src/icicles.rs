@@ -74,6 +74,19 @@ pub fn compute_exposed_bottom_edges_scaled(
     } else {
         1.0
     };
+    let max_scene_scale = monitor_scales
+        .iter()
+        .map(|&(_, s)| {
+            if s.is_finite() {
+                s.clamp(0.75, 2.5)
+            } else {
+                1.0
+            }
+        })
+        .fold(fallback_scale, f32::max);
+    let max_scene_edge_len = (f32::from(base_max_length) * max_scene_scale)
+        .round()
+        .clamp(1.0, 120.0) as u16;
     let mut edges: Vec<ExposedBottomEdge> = Vec::new();
     let mut x_cuts: Vec<i32> = Vec::new();
     let mut events: Vec<(i32, i8, u16)> = Vec::new();
@@ -92,19 +105,7 @@ pub fn compute_exposed_bottom_edges_scaled(
         }
         let left = surface.rect.left;
         let right = surface.rect.right;
-        let mid_x = left as f32 + (surface.rect.width() as f32) * 0.5;
-        let edge_scale =
-            crate::resolve_scale_for_point(monitor_scales, fallback_scale, mid_x, y as f32)
-                .clamp(0.75, 2.5);
-        let ui_scale_milli = if (edge_scale - 1.0).abs() <= 1e-4 {
-            0
-        } else {
-            (edge_scale * 1000.0).round() as u16
-        };
-        let edge_max_len = (f32::from(base_max_length) * edge_scale)
-            .round()
-            .clamp(1.0, 120.0) as u16;
-        let max_y = i64::from(y) + i64::from(edge_max_len);
+        let max_y = i64::from(y) + i64::from(max_scene_edge_len);
 
         x_cuts.clear();
         x_cuts.push(left);
@@ -139,7 +140,8 @@ pub fn compute_exposed_bottom_edges_scaled(
             let cap = if front.rect.top <= y {
                 0u16
             } else {
-                (i64::from(front.rect.top) - i64::from(y)).clamp(0, i64::from(edge_max_len)) as u16
+                (i64::from(front.rect.top) - i64::from(y)).clamp(0, i64::from(max_scene_edge_len))
+                    as u16
             };
             x_cuts.push(fx0);
             x_cuts.push(fx1);
@@ -178,6 +180,19 @@ pub fn compute_exposed_bottom_edges_scaled(
             if ax >= bx || zero_count > 0 {
                 continue;
             }
+
+            let mid_x = (i64::from(ax) + i64::from(bx)) as f32 * 0.5;
+            let edge_scale =
+                crate::resolve_scale_for_point(monitor_scales, fallback_scale, mid_x, y as f32)
+                    .clamp(0.75, 2.5);
+            let ui_scale_milli = if (edge_scale - 1.0).abs() <= 1e-4 {
+                0
+            } else {
+                (edge_scale * 1000.0).round() as u16
+            };
+            let edge_max_len = (f32::from(base_max_length) * edge_scale)
+                .round()
+                .clamp(1.0, 120.0) as u16;
 
             let mut clearance =
                 monitor_downward_clearance(&scene.monitors, ax, y, edge_max_len, &mut y_spans);

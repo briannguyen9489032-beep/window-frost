@@ -236,7 +236,27 @@ pub(crate) fn draw_sculpted_drift_with_scratch(
     smooth_scratch.clear();
     smooth_scratch.reserve(pad_end - pad_start);
     for col_idx in pad_start..pad_end {
-        smooth_scratch.push(compute_smoothed_height_f32(heights, col_idx));
+        let mut h = compute_smoothed_height_f32(heights, col_idx);
+        if heights.len() >= 16 {
+            let last_col = heights.len() - 1;
+            if heights[0] >= 4 {
+                let shoulder_w = (f32::from(heights[0]) * 0.65).clamp(4.0, 12.0);
+                let dist_left = col_idx as f32;
+                if dist_left < shoulder_w {
+                    let frac = ((dist_left + 0.5) / shoulder_w).clamp(0.0, 1.0);
+                    h *= (frac * std::f32::consts::FRAC_PI_2).sin();
+                }
+            }
+            if heights[last_col] >= 4 {
+                let shoulder_w = (f32::from(heights[last_col]) * 0.65).clamp(4.0, 12.0);
+                let dist_right = (last_col - col_idx) as f32;
+                if dist_right < shoulder_w {
+                    let frac = ((dist_right + 0.5) / shoulder_w).clamp(0.0, 1.0);
+                    h *= (frac * std::f32::consts::FRAC_PI_2).sin();
+                }
+            }
+        }
+        smooth_scratch.push(h);
     }
     let scratch_len = smooth_scratch.len();
 
@@ -1153,6 +1173,56 @@ mod tests {
         assert!(
             reversals <= 2,
             "expected zero sawtooth staircase sign-flipping across interior columns, reversals={reversals}, lumas={lumas:?}"
+        );
+    }
+
+    #[test]
+    fn tall_window_corner_drift_rounds_open_shoulders_without_exceeding_raw_height() {
+        use super::draw_sculpted_drift_with_theme;
+        use wf_core::WinterTheme;
+
+        let screen = Rect::new(0, 0, 80, 48);
+        let stride = 80 * 4;
+        let heights = [24u8; 48];
+        let drift = DriftSegment {
+            owner: WindowId(88),
+            x0: 16,
+            y: 44,
+            contour_start: 0,
+            contour_len: heights.len() as u32,
+        };
+        let mut overlay = vec![0u8; 48 * stride];
+        draw_sculpted_drift_with_theme(
+            &drift,
+            &heights,
+            WinterTheme::ClassicFrost,
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut overlay,
+            },
+        );
+        assert_premul_invariant(&overlay);
+
+        // Strictly zero alpha above raw height = 24 (rows 0..20) and below baseline y = 44.
+        for y in 0..20 {
+            for x in 16..64 {
+                assert_eq!(overlay[y * stride + x * 4 + 3], 0);
+            }
+        }
+
+        let top_painted_row = |x: usize| -> usize {
+            (0..44usize)
+                .find(|&y| overlay[y * stride + x * 4 + 3] > 0)
+                .unwrap_or(44)
+        };
+        // Corners (x=16, x=63) round down visibly lower than the interior crest (x=40).
+        let left_corner_top = top_painted_row(16);
+        let center_top = top_painted_row(40);
+        let right_corner_top = top_painted_row(63);
+        assert!(
+            left_corner_top >= center_top + 6 && right_corner_top >= center_top + 6,
+            "expected rounded snowbank corners lower than interior crest: left={left_corner_top}, center={center_top}, right={right_corner_top}"
         );
     }
 }

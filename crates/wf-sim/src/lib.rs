@@ -22,7 +22,7 @@ use cascade::{
 use cursor::{BrushedParticle, CursorBrushEngine};
 use icicles::IcicleEngine;
 pub use occlusion::{
-    DEFAULT_MAX_DRIFT_HEIGHT, ExposedLedge, compute_exposed_ledges,
+    DEFAULT_MAX_DRIFT_HEIGHT, ExposedLedge, compute_exposed_ledges, compute_exposed_ledges_scaled,
     compute_exposed_ledges_with_limit,
 };
 use rng::SplitMix64;
@@ -1105,8 +1105,12 @@ impl Simulation {
             }
         }
 
-        self.exposed_ledges =
-            compute_exposed_ledges_with_limit(&effective_scene, self.max_scene_drift_limit());
+        self.exposed_ledges = compute_exposed_ledges_scaled(
+            &effective_scene,
+            self.max_scene_drift_limit(),
+            &self.monitor_scales,
+            self.display_scale,
+        );
 
         self.taskbar_spans.clear();
         if self.app_config.taskbar_snow_enabled {
@@ -1289,14 +1293,12 @@ impl Simulation {
                 if self.detached.len() >= 420 {
                     break;
                 }
-                let mon_scale =
-                    resolve_scale_for_point(&self.monitor_scales, self.display_scale, p.x, p.y);
                 self.detached.push(DetachedFlake {
                     x: p.x,
                     y: p.y,
                     vx: p.vx,
                     vy: p.vy,
-                    radius: p.radius * mon_scale,
+                    radius: p.radius,
                     sprite: p.sprite,
                     alpha: p.alpha,
                     ttl: p.ttl,
@@ -2061,8 +2063,12 @@ impl Simulation {
             return;
         };
 
-        self.exposed_ledges =
-            compute_exposed_ledges_with_limit(scene, self.max_scene_drift_limit());
+        self.exposed_ledges = compute_exposed_ledges_scaled(
+            scene,
+            self.max_scene_drift_limit(),
+            &self.monitor_scales,
+            self.display_scale,
+        );
         self.taskbar_spans.clear();
         if self.app_config.taskbar_snow_enabled {
             for ledge in &self.exposed_ledges {
@@ -6890,6 +6896,126 @@ mod tests {
         assert_eq!(
             high_after, high_before,
             "high window icicles must remain untouched by taskbar snowplow"
+        );
+    }
+
+    #[test]
+    fn window_straddling_100_and_200_dpi_seam_gets_independent_drift_caps_and_icicle_scales() {
+        let mut sim = Simulation::new(0x100_200_5E4);
+        let mon_1x = Rect::new(0, 0, 1000, 1000);
+        let mon_2x = Rect::new(1000, 0, 2000, 1000);
+        sim.set_display_scale(1.0);
+        sim.set_monitor_scales(vec![(mon_1x, 1.0), (mon_2x, 2.0)]);
+
+        // Single window straddles [600, 1400) evenly across the 1000px DPI seam.
+        let straddler = WindowSurface::app(WindowId(1), Rect::new(600, 200, 1400, 450), true);
+        sim.apply_scene(Scene {
+            monitors: vec![mon_1x, mon_2x],
+            surfaces: vec![straddler],
+            cursor: None,
+        });
+
+        let _ = sim.apply_command(Command::SetPreset(wf_core::WeatherPreset::Blizzard));
+        let _ = sim.apply_command(Command::SetSnowDepth(1.0));
+        let _ = sim.apply_command(Command::SetIntensity(1.0));
+        for _ in 0..720 {
+            sim.step(1.0 / 30.0);
+        }
+
+        let ledges = sim.exposed_ledges();
+        assert!(
+            ledges.iter().any(|l| l.x1 <= 1000) && ledges.iter().any(|l| l.x0 >= 1000),
+            "expected straddling window top ledge to split at 1000px DPI seam, got {ledges:?}"
+        );
+
+        let owner = sim.owners.get(&WindowId(1)).expect("straddler owner pile");
+        let left_cap = *owner.caps[..400].iter().max().unwrap_or(&0);
+        let right_cap = *owner.caps[400..].iter().max().unwrap_or(&0);
+        assert!(
+            right_cap >= left_cap * 2 - 2 && right_cap > left_cap,
+            "expected right 2.0x half cap ({right_cap}) ~2x left 1.0x half cap ({left_cap})"
+        );
+
+        let frame = sim.frame();
+        let left_ic_max = frame
+            .icicles
+            .iter()
+            .filter(|ic| ic.owner == WindowId(1) && ic.x < 1000.0)
+            .map(|ic| ic.length)
+            .fold(0.0_f32, f32::max);
+        let right_ic_max = frame
+            .icicles
+            .iter()
+            .filter(|ic| ic.owner == WindowId(1) && ic.x >= 1000.0)
+            .map(|ic| ic.length)
+            .fold(0.0_f32, f32::max);
+        assert!(
+            left_ic_max > 0.0 && right_ic_max > 44.0 && right_ic_max > left_ic_max,
+            "expected right 2.0x icicles ({right_ic_max}) taller than left 1.0x icicles ({left_ic_max})"
+        );
+    }
+
+    #[test]
+    fn cascade_trail_powder_scales_once_not_squared_at_200_dpi() {
+        let mut sim = Simulation::with_config(
+            0x200_74A1,
+            SimConfig {
+                auto_spawn: false,
+                ..SimConfig::default()
+            },
+        );
+        let monitor = Rect::new(0, 0, 1920, 1080);
+        sim.set_display_scale(2.0);
+        sim.set_monitor_scales(vec![(monitor, 2.0)]);
+
+        let id = WindowId(5);
+        let top_w = 520;
+        sim.apply_scene(Scene {
+            monitors: vec![monitor],
+            surfaces: vec![WindowSurface::app(
+                id,
+                Rect::new(400, 200, 400 + top_w, 400),
+                true,
+            )],
+            cursor: None,
+        });
+        {
+            let owner = sim.owners.get_mut(&id).expect("owner pile");
+            owner.cells.fill(24);
+        }
+
+        // Shake the 2.0x window vigorously so shake chunks fall and emit powder trail flakes.
+        for i in 1..=6 {
+            let x = if i % 2 == 1 { 560 } else { 400 };
+            sim.apply_scene_with_dt(
+                Scene {
+                    monitors: vec![monitor],
+                    surfaces: vec![WindowSurface::app(
+                        id,
+                        Rect::new(x, 200, x + top_w, 400),
+                        true,
+                    )],
+                    cursor: None,
+                },
+                1.0 / 30.0,
+            );
+        }
+
+        let mut observed_radii = Vec::new();
+        for _ in 0..20 {
+            sim.step(1.0 / 30.0);
+            for d in &sim.detached {
+                observed_radii.push(d.radius);
+            }
+        }
+        assert!(
+            !observed_radii.is_empty(),
+            "expected shake chunks to emit detached powder trails"
+        );
+        let max_r = observed_radii.iter().copied().fold(0.0_f32, f32::max);
+        assert!(
+            max_r <= 4.5,
+            "2.0x trail powder radius must scale 2x (<= 4.5), not 4x (up to 8.8): max_r={max_r}"
         );
     }
 }

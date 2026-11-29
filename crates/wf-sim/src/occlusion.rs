@@ -25,14 +25,31 @@ pub fn compute_exposed_ledges(scene: &Scene) -> Vec<ExposedLedge> {
 
 /// Computes all unoccluded top-edge segments bounded by `max_drift_height`.
 pub fn compute_exposed_ledges_with_limit(scene: &Scene, max_drift_height: u8) -> Vec<ExposedLedge> {
+    compute_exposed_ledges_scaled(scene, max_drift_height, &[], 1.0)
+}
+
+/// Computes all unoccluded top-edge segments bounded by `max_drift_height`, splitting segments across
+/// monitor DPI seams when `monitor_scales` assigns different display scales.
+pub fn compute_exposed_ledges_scaled(
+    scene: &Scene,
+    max_drift_height: u8,
+    monitor_scales: &[(wf_core::Rect, f32)],
+    default_scale: f32,
+) -> Vec<ExposedLedge> {
     if max_drift_height == 0 {
         return Vec::new();
     }
 
+    let fallback_scale = if default_scale.is_finite() {
+        default_scale.clamp(0.75, 2.5)
+    } else {
+        1.0
+    };
     let mut ledges: Vec<ExposedLedge> = Vec::new();
     let mut x_cuts: Vec<i32> = Vec::new();
     let mut events: Vec<(i32, i8, u8)> = Vec::new();
     let mut y_spans: Vec<(i32, i32)> = Vec::new();
+    let mut last_scale_milli: Option<u16> = None;
 
     for (z_index, surface) in scene.surfaces.iter().enumerate() {
         if !surface.can_settle || surface.rect.is_empty() {
@@ -133,12 +150,22 @@ pub fn compute_exposed_ledges_with_limit(scene: &Scene, max_drift_height: u8) ->
                 }
             }
 
+            let seg_scale_milli = if monitor_scales.is_empty() {
+                0u16
+            } else {
+                let mid_x = (i64::from(ax) + i64::from(bx)) as f32 * 0.5;
+                let s =
+                    crate::resolve_scale_for_point(monitor_scales, fallback_scale, mid_x, y as f32);
+                (s * 1000.0).round() as u16
+            };
+
             if let Some(prev) = ledges.last_mut()
                 && prev.owner == surface.id
                 && prev.z_index == z_index
                 && prev.y == y
                 && prev.x1 == ax
                 && prev.max_height == clearance
+                && last_scale_milli == Some(seg_scale_milli)
             {
                 prev.x1 = bx;
             } else {
@@ -150,6 +177,7 @@ pub fn compute_exposed_ledges_with_limit(scene: &Scene, max_drift_height: u8) ->
                     y,
                     max_height: clearance,
                 });
+                last_scale_milli = Some(seg_scale_milli);
             }
         }
     }

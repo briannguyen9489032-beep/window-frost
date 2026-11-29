@@ -11,6 +11,8 @@ struct Canvas<'a, 'b> {
     h: i32,
     screen_left: f64,
     screen_top: f64,
+    min_px: Option<f64>,
+    max_px: Option<f64>,
     max_py: Option<f64>,
 }
 
@@ -36,8 +38,16 @@ impl<'a, 'b> Canvas<'a, 'b> {
             h,
             screen_left,
             screen_top,
+            min_px: None,
+            max_px: None,
             max_py: None,
         })
+    }
+
+    #[inline]
+    fn set_x_bounds(&mut self, min_px: f64, max_px: f64) {
+        self.min_px = Some(min_px);
+        self.max_px = Some(max_px);
     }
 
     #[inline]
@@ -55,13 +65,21 @@ impl<'a, 'b> Canvas<'a, 'b> {
         if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
             return None;
         }
+        let x0_clamped = match self.min_px {
+            Some(min_px) => x0.max(min_px),
+            None => x0,
+        };
+        let x1_clamped = match self.max_px {
+            Some(max_px) => x1.min(max_px),
+            None => x1,
+        };
         let y1_clamped = match self.max_py {
             Some(max_py) => y1.min(max_py),
             None => y1,
         };
-        let lx0 = x0.floor().clamp(0.0, f64::from(self.w)) as i32;
+        let lx0 = x0_clamped.floor().clamp(0.0, f64::from(self.w)) as i32;
         let ly0 = y0.floor().clamp(0.0, f64::from(self.h)) as i32;
-        let lx1 = x1.ceil().clamp(0.0, f64::from(self.w)) as i32;
+        let lx1 = x1_clamped.ceil().clamp(0.0, f64::from(self.w)) as i32;
         let ly1 = y1_clamped.ceil().clamp(0.0, f64::from(self.h)) as i32;
         if lx1 <= lx0 || ly1 <= ly0 {
             None
@@ -73,6 +91,17 @@ impl<'a, 'b> Canvas<'a, 'b> {
     #[inline]
     fn blend(&mut self, lx: i32, ly: i32, b: u8, g: u8, r: u8, a: u8) {
         if a == 0 || lx < 0 || ly < 0 || lx >= self.w || ly >= self.h {
+            return;
+        }
+        let px_center = f64::from(lx) + 0.5;
+        if let Some(min_px) = self.min_px
+            && px_center < min_px
+        {
+            return;
+        }
+        if let Some(max_px) = self.max_px
+            && px_center > max_px
+        {
             return;
         }
         if let Some(max_py) = self.max_py
@@ -222,6 +251,11 @@ pub fn draw_snowplow_scaled(plow: &SnowplowState, scale: f32, target: &mut BgraT
     let scale = f64::from(scale).clamp(0.75, 2.5);
     let (anchor_x, anchor_y) = canvas.to_local(f64::from(plow.x), f64::from(plow.baseline_y));
     canvas.set_max_y(anchor_y);
+    if plow.clip_x0 < plow.clip_x1 {
+        let min_local_x = f64::from(plow.clip_x0) - canvas.screen_left;
+        let max_local_x = f64::from(plow.clip_x1) - canvas.screen_left;
+        canvas.set_x_bounds(min_local_x, max_local_x);
+    }
     let dir = facing_sign(plow.facing);
 
     // Quick coarse cull before layer passes.
@@ -1402,6 +1436,9 @@ mod tests {
             pose: SnowplowPose::Plowing,
             tread_phase: 0.4,
             beacon_phase: 1.1,
+            clip_x0: i32::MIN,
+            clip_x1: i32::MAX,
+            ui_scale: 0.0,
         };
         let left_plow = SnowplowState {
             facing: Facing::Left,
@@ -1457,6 +1494,9 @@ mod tests {
             pose: SnowplowPose::Entering,
             tread_phase: 0.0,
             beacon_phase: -std::f32::consts::FRAC_PI_2,
+            clip_x0: i32::MIN,
+            clip_x1: i32::MAX,
+            ui_scale: 0.0,
         };
         let state_b = SnowplowState {
             tread_phase: 1.0,
@@ -1504,6 +1544,7 @@ mod tests {
                 sway_phase: 0.4,
                 scarf_color: 2,
                 hat_style,
+                ui_scale: 0.0,
             };
             draw_snowman(
                 &state,
@@ -1551,6 +1592,7 @@ mod tests {
                 sway_phase: 0.4,
                 scarf_color: 0,
                 hat_style: 0,
+                ui_scale: 0.0,
             },
             &mut BgraTarget {
                 screen,
@@ -1601,6 +1643,9 @@ mod tests {
                 pose: SnowplowPose::Plowing,
                 tread_phase: 0.0,
                 beacon_phase: 0.0,
+                clip_x0: i32::MIN,
+                clip_x1: i32::MAX,
+                ui_scale: 0.0,
             },
             SnowplowState {
                 x: -34.0,
@@ -1609,6 +1654,9 @@ mod tests {
                 pose: SnowplowPose::Exiting,
                 tread_phase: 0.0,
                 beacon_phase: 0.0,
+                clip_x0: i32::MIN,
+                clip_x1: i32::MAX,
+                ui_scale: 0.0,
             },
             SnowplowState {
                 x: 200.0,
@@ -1617,6 +1665,9 @@ mod tests {
                 pose: SnowplowPose::Plowing,
                 tread_phase: 0.0,
                 beacon_phase: 0.0,
+                clip_x0: i32::MIN,
+                clip_x1: i32::MAX,
+                ui_scale: 0.0,
             },
         ];
         for plow in &invalid_plows {
@@ -1642,6 +1693,7 @@ mod tests {
                 sway_phase: 0.0,
                 scarf_color: 0,
                 hat_style: 0,
+                ui_scale: 0.0,
             },
             SnowmanState {
                 x: -34.0,
@@ -1654,6 +1706,7 @@ mod tests {
                 sway_phase: 0.0,
                 scarf_color: 1,
                 hat_style: 1,
+                ui_scale: 0.0,
             },
             SnowmanState {
                 x: -34.0,
@@ -1666,6 +1719,7 @@ mod tests {
                 sway_phase: 0.0,
                 scarf_color: 3,
                 hat_style: 0,
+                ui_scale: 0.0,
             },
             SnowmanState {
                 x: 200.0,
@@ -1678,6 +1732,7 @@ mod tests {
                 sway_phase: 0.0,
                 scarf_color: 4,
                 hat_style: 1,
+                ui_scale: 0.0,
             },
         ];
         for snowman in &invalid_snowmen {
@@ -1706,6 +1761,9 @@ mod tests {
                 pose: SnowplowPose::Plowing,
                 tread_phase: 0.5,
                 beacon_phase: 0.8,
+                clip_x0: i32::MIN,
+                clip_x1: i32::MAX,
+                ui_scale: 0.0,
             },
             &mut BgraTarget {
                 screen,
@@ -1725,6 +1783,7 @@ mod tests {
                 sway_phase: 1.0,
                 scarf_color: 4,
                 hat_style: 1,
+                ui_scale: 0.0,
             },
             &mut BgraTarget {
                 screen,
@@ -1749,6 +1808,9 @@ mod tests {
                 pose: SnowplowPose::Plowing,
                 tread_phase: 0.0,
                 beacon_phase: 0.0,
+                clip_x0: i32::MIN,
+                clip_x1: i32::MAX,
+                ui_scale: 0.0,
             },
             &mut BgraTarget {
                 screen: Rect::new(0, 0, 1, 2),
@@ -1768,6 +1830,7 @@ mod tests {
                 sway_phase: 0.0,
                 scarf_color: 0,
                 hat_style: 0,
+                ui_scale: 0.0,
             },
             &mut BgraTarget {
                 screen: Rect::new(0, 0, 1, 2),
@@ -1794,6 +1857,9 @@ mod tests {
                 pose: SnowplowPose::Plowing,
                 tread_phase: 0.7,
                 beacon_phase: 1.2,
+                clip_x0: i32::MIN,
+                clip_x1: i32::MAX,
+                ui_scale: 0.0,
             };
             draw_snowplow(
                 &plow,
@@ -1832,6 +1898,7 @@ mod tests {
                 sway_phase: 0.3,
                 scarf_color: 1,
                 hat_style: 0,
+                ui_scale: 0.0,
             };
             draw_snowman(
                 &snowman,
@@ -1874,6 +1941,9 @@ mod tests {
             pose: SnowplowPose::Plowing,
             tread_phase: 0.4,
             beacon_phase: 1.0,
+            clip_x0: i32::MIN,
+            clip_x1: i32::MAX,
+            ui_scale: 0.0,
         };
         let snowman = SnowmanState {
             x: 100.0,
@@ -1886,6 +1956,7 @@ mod tests {
             sway_phase: 0.2,
             scarf_color: 0,
             hat_style: 1,
+            ui_scale: 0.0,
         };
 
         let mut prev_plow_count = 0usize;
@@ -1949,6 +2020,9 @@ mod tests {
             pose: SnowplowPose::Entering,
             tread_phase: 0.0,
             beacon_phase: 0.0,
+            clip_x0: i32::MIN,
+            clip_x1: i32::MAX,
+            ui_scale: 0.0,
         };
         draw_snowplow(
             &base,
@@ -1994,6 +2068,7 @@ mod tests {
             sway_phase: 0.0,
             scarf_color: 0,
             hat_style: 0,
+            ui_scale: 0.0,
         };
 
         let mut scarf_frames = Vec::new();
@@ -2113,6 +2188,7 @@ mod tests {
             sway_phase: 0.0,
             scarf_color: 0,
             hat_style: 0,
+            ui_scale: 0.0,
         };
         let mut early_buf = vec![0u8; 96 * stride];
         draw_snowman_scaled_with_wind(
@@ -2170,6 +2246,7 @@ mod tests {
             sway_phase: std::f32::consts::TAU - 1e-4,
             scarf_color: 0,
             hat_style: 0,
+            ui_scale: 0.0,
         };
 
         let mut before_wrap = vec![0u8; 96 * stride];
@@ -2209,6 +2286,49 @@ mod tests {
         assert!(
             max_diff <= 2,
             "expected continuous scarf wrap across TAU at fractional wind, got max channel diff={max_diff}"
+        );
+    }
+
+    #[test]
+    fn snowplow_horizontal_clip_bounds_prevent_bleed_outside_span() {
+        let screen = Rect::new(0, 0, 160, 64);
+        let stride = 160 * 4;
+        let mut bytes = vec![0u8; 64 * stride];
+        let plow = SnowplowState {
+            x: 48.0,
+            baseline_y: 56.0,
+            facing: Facing::Right,
+            pose: SnowplowPose::Entering,
+            tread_phase: 0.2,
+            beacon_phase: 0.8,
+            clip_x0: 60,
+            clip_x1: 120,
+            ui_scale: 0.0,
+        };
+        draw_snowplow(
+            &plow,
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut bytes,
+            },
+        );
+        assert_premul_invariant(&bytes);
+
+        let mut inside_visible = 0usize;
+        for y in 0..64 {
+            for x in 0..160 {
+                let a = bytes[y * stride + x * 4 + 3];
+                if !(60..120).contains(&x) {
+                    assert_eq!(a, 0, "snowplow bled outside [60, 120) at (x={x}, y={y})");
+                } else if a > 0 {
+                    inside_visible += 1;
+                }
+            }
+        }
+        assert!(
+            inside_visible > 0,
+            "expected blade/headlight cone inside [60, 120) to render visibly"
         );
     }
 }

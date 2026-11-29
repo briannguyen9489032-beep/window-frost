@@ -392,6 +392,15 @@ impl CascadeEngine {
         }
         let remaining_cap = MAX_CLUMPS.saturating_sub(self.clumps.len());
         if remaining_cap == 0 {
+            if !self.clumps.is_empty() {
+                let n = self.clumps.len() as u32;
+                let base_add = total_mass / n;
+                let extra = (total_mass % n) as usize;
+                for (i, clump) in self.clumps.iter_mut().enumerate() {
+                    let add = base_add + u32::from(i < extra);
+                    clump.mass = clump.mass.saturating_add(add);
+                }
+            }
             return;
         }
 
@@ -428,7 +437,7 @@ impl CascadeEngine {
                 break;
             }
             if height == 0 {
-                if acc_mass > 0 {
+                if acc_mass > 0 && self.clumps.len() + 1 < MAX_CLUMPS {
                     flush(self, &mut acc_mass, &mut weighted_x, rng);
                     next_target = ((mass_per_clump as f32) * rng.range_f32(0.65, 1.45))
                         .round()
@@ -459,6 +468,11 @@ impl CascadeEngine {
         }
 
         flush(self, &mut acc_mass, &mut weighted_x, rng);
+        if consumed_mass < total_mass
+            && let Some(last) = self.clumps.last_mut()
+        {
+            last.mass = last.mass.saturating_add(total_mass - consumed_mass);
+        }
     }
 
     /// Sheds chunks from `cells` proportional to `shake_impulse` with window `velocity = (vx, vy)`,
@@ -1332,5 +1346,31 @@ mod tests {
         engine.spawn_from_closed_pile_scaled(200, 0, &cells, 2.0, &mut rng);
         assert!(engine.clump_count() <= MAX_CLUMPS);
         assert_eq!(engine.total_active_mass(), total_input_mass);
+    }
+
+    #[test]
+    fn closing_sparse_or_simultaneous_piles_under_pool_saturation_conserves_total_mass() {
+        let mut rng = SplitMix64::new(0x51A7_0512);
+        let sparse_cells: Vec<u8> = (0..1200).map(|i| if i % 2 == 0 { 8 } else { 0 }).collect();
+        let sparse_mass: u64 = sparse_cells.iter().map(|&h| u64::from(h)).sum();
+
+        // 1) Near-full pool with only 1 free slot left: fragmented sparse bank must merge & conserve all mass.
+        let mut engine_one_slot = CascadeEngine::new();
+        for i in 0..(MAX_CLUMPS - 1) {
+            engine_one_slot.spawn_from_closed_pile(100, (i as i32) * 10, &[1], &mut rng);
+        }
+        assert_eq!(engine_one_slot.clump_count(), MAX_CLUMPS - 1);
+        let pre_one = engine_one_slot.total_active_mass();
+        engine_one_slot.spawn_from_closed_pile_scaled(220, 0, &sparse_cells, 1.5, &mut rng);
+        assert_eq!(engine_one_slot.clump_count(), MAX_CLUMPS);
+        assert_eq!(engine_one_slot.total_active_mass(), pre_one + sparse_mass);
+
+        // 2) Completely full pool (0 free slots left): closing another window still preserves total active mass.
+        let pre_zero = engine_one_slot.total_active_mass();
+        let extra = vec![12u8; 250];
+        let extra_mass: u64 = extra.iter().map(|&h| u64::from(h)).sum();
+        engine_one_slot.spawn_from_closed_pile_scaled(300, 100, &extra, 1.0, &mut rng);
+        assert_eq!(engine_one_slot.clump_count(), MAX_CLUMPS);
+        assert_eq!(engine_one_slot.total_active_mass(), pre_zero + extra_mass);
     }
 }

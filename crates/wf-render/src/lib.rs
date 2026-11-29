@@ -148,7 +148,7 @@ impl SoftwareRasterizer {
         let start_x = cx0 as f32 + 0.5;
         let start_du = (start_x - cx_f32) * inv_diam;
         let start_du_outer = (start_x - sdx_f32 - cx_f32) * outer_inv_diam;
-        let dir_dt_dx = 0.65 * inv_diam;
+        let dir_dt_dx_fp = (0.65 * inv_diam * 65536.0) as i32;
 
         let tb_u32 = u32::from(tint_b);
         let tg_u32 = u32::from(tint_g);
@@ -167,7 +167,7 @@ impl SoftwareRasterizer {
                 * 65536.0) as i32;
             let mut ty_fp = (((start_du * sin_a + dv_fill * cos_a) * (SPRITE_SIZE as f32) + 15.5)
                 * 65536.0) as i32;
-            let mut dir_t = start_du * 0.65 + dv_fill * 0.95 + 0.5;
+            let mut dir_t_fp = ((start_du * 0.65 + dv_fill * 0.95 + 0.5) * 65536.0) as i32;
 
             let row_offset = (ly as usize) * target.stride;
 
@@ -202,38 +202,21 @@ impl SoftwareRasterizer {
                                 >> 24)
                                 .min(255) as u8;
                         let fill_a = div255_round(u16::from(fill_mask) * eff_alpha_u16);
-
-                        let offset = row_offset + (lx as usize) * 4;
-                        if shadow_a > 0 {
-                            blend_premul_bgra(
-                                &mut target.bytes[offset..offset + 4],
-                                hb,
-                                hg,
-                                hr,
-                                shadow_a,
-                            );
-                        }
-                        if fill_a > 0 {
-                            let t = dir_t.clamp(0.0, 1.0);
-                            let shade_q = ((t * t * (3.0 - 2.0 * t)) * 256.0 + 0.5) as u32;
-                            let inv_q = 256 - shade_q;
-                            let fb = ((tb_u32 * inv_q + sb_u32 * shade_q + 128) >> 8) as u8;
-                            let fg = ((tg_u32 * inv_q + sg_u32 * shade_q + 128) >> 8) as u8;
-                            let fr = ((tr_u32 * inv_q + sr_u32 * shade_q + 128) >> 8) as u8;
-                            blend_premul_bgra(
-                                &mut target.bytes[offset..offset + 4],
-                                fb,
-                                fg,
-                                fr,
-                                fill_a,
-                            );
-                        }
+                        blend_flake_pixel_fused(
+                            &mut target.bytes[row_offset + (lx as usize) * 4..][..4],
+                            [hb, hg, hr],
+                            shadow_a,
+                            fill_a,
+                            dir_t_fp,
+                            [tb_u32, tg_u32, tr_u32],
+                            [sb_u32, sg_u32, sr_u32],
+                        );
                     }
 
                     du_fill += inv_diam;
                     tx_fp = tx_fp.wrapping_add(dtx_dx_fp);
                     ty_fp = ty_fp.wrapping_add(dty_dx_fp);
-                    dir_t += dir_dt_dx;
+                    dir_t_fp = dir_t_fp.wrapping_add(dir_dt_dx_fp);
                 }
             } else {
                 let dv_sh_outer = (py - cy_f32) * outer_inv_diam - sdy_outer_inv;
@@ -266,38 +249,21 @@ impl SoftwareRasterizer {
                                 >> 24)
                                 .min(255) as u8;
                         let fill_a = div255_round(u16::from(fill_mask) * eff_alpha_u16);
-
-                        let offset = row_offset + (lx as usize) * 4;
-                        if shadow_a > 0 {
-                            blend_premul_bgra(
-                                &mut target.bytes[offset..offset + 4],
-                                hb,
-                                hg,
-                                hr,
-                                shadow_a,
-                            );
-                        }
-                        if fill_a > 0 {
-                            let t = dir_t.clamp(0.0, 1.0);
-                            let shade_q = ((t * t * (3.0 - 2.0 * t)) * 256.0 + 0.5) as u32;
-                            let inv_q = 256 - shade_q;
-                            let fb = ((tb_u32 * inv_q + sb_u32 * shade_q + 128) >> 8) as u8;
-                            let fg = ((tg_u32 * inv_q + sg_u32 * shade_q + 128) >> 8) as u8;
-                            let fr = ((tr_u32 * inv_q + sr_u32 * shade_q + 128) >> 8) as u8;
-                            blend_premul_bgra(
-                                &mut target.bytes[offset..offset + 4],
-                                fb,
-                                fg,
-                                fr,
-                                fill_a,
-                            );
-                        }
+                        blend_flake_pixel_fused(
+                            &mut target.bytes[row_offset + (lx as usize) * 4..][..4],
+                            [hb, hg, hr],
+                            shadow_a,
+                            fill_a,
+                            dir_t_fp,
+                            [tb_u32, tg_u32, tr_u32],
+                            [sb_u32, sg_u32, sr_u32],
+                        );
                     }
 
                     du_fill += inv_diam;
                     tx_fp = tx_fp.wrapping_add(dtx_dx_fp);
                     ty_fp = ty_fp.wrapping_add(dty_dx_fp);
-                    dir_t += dir_dt_dx;
+                    dir_t_fp = dir_t_fp.wrapping_add(dir_dt_dx_fp);
                     du_sh_outer += outer_inv_diam;
                     otx_fp = otx_fp.wrapping_add(odtx_dx_fp);
                     oty_fp = oty_fp.wrapping_add(odty_dx_fp);
@@ -345,10 +311,20 @@ impl SoftwareRasterizer {
             clump::draw_cascade_clump(clump, target);
         }
         for plow in frame.snowplows {
-            toy::draw_snowplow_scaled(plow, ui_scale, target);
+            let plow_scale = if plow.ui_scale.is_finite() && plow.ui_scale > 0.0 {
+                plow.ui_scale.clamp(0.75, 2.5)
+            } else {
+                ui_scale
+            };
+            toy::draw_snowplow_scaled(plow, plow_scale, target);
         }
         for snowman in frame.snowmen {
-            toy::draw_snowman_scaled_with_wind(snowman, ui_scale, frame.wind, target);
+            let man_scale = if snowman.ui_scale.is_finite() && snowman.ui_scale > 0.0 {
+                snowman.ui_scale.clamp(0.75, 2.5)
+            } else {
+                ui_scale
+            };
+            toy::draw_snowman_scaled_with_wind(snowman, man_scale, frame.wind, target);
         }
         for flake in frame.flakes {
             if flake.depth != DepthLayer::Far {
@@ -357,7 +333,7 @@ impl SoftwareRasterizer {
         }
     }
 
-    /// Rasterizes `frame` into `target` using 64x64 tile-grid dirty tracking and static corner-frost
+    /// Rasterizes `frame` into `target` using 32x32 tile-grid dirty tracking and static corner-frost
     /// retention, clearing only previously occupied tiles on incremental frames.
     ///
     /// Returns the changed screen-space rectangle when pixels were cleared or drawn,
@@ -846,21 +822,34 @@ fn collect_dynamic_tiles_and_bounds(
         {
             continue;
         }
-        let scale = f64::from(ui_scale);
+        let plow_scale = if plow.ui_scale.is_finite() && plow.ui_scale > 0.0 {
+            plow.ui_scale.clamp(0.75, 2.5)
+        } else {
+            ui_scale
+        };
+        let scale = f64::from(plow_scale);
         let local_x = f64::from(plow.x) - screen_left;
         let local_y = f64::from(plow.baseline_y) - screen_top;
-        expand_bounds(
-            &mut bounds,
-            mark_local_f64_rect(
-                screen,
-                tile_cols,
-                out_mask,
-                local_x - 38.0 * scale - 2.0,
-                local_y - 32.0 * scale - 2.0,
-                local_x + 38.0 * scale + 2.0,
-                local_y + 2.0,
-            ),
-        );
+        let mut lx0 = local_x - 38.0 * scale - 2.0;
+        let mut lx1 = local_x + 38.0 * scale + 2.0;
+        if plow.clip_x0 < plow.clip_x1 {
+            lx0 = lx0.max(f64::from(plow.clip_x0) - screen_left);
+            lx1 = lx1.min(f64::from(plow.clip_x1) - screen_left);
+        }
+        if lx1 > lx0 {
+            expand_bounds(
+                &mut bounds,
+                mark_local_f64_rect(
+                    screen,
+                    tile_cols,
+                    out_mask,
+                    lx0,
+                    local_y - 32.0 * scale - 2.0,
+                    lx1,
+                    local_y + 2.0,
+                ),
+            );
+        }
     }
 
     for snowman in frame.snowmen {
@@ -878,7 +867,12 @@ fn collect_dynamic_tiles_and_bounds(
         if tiers == 0 || melt >= 1.0 || r0 <= 0.0 {
             continue;
         }
-        let scale = f64::from(ui_scale);
+        let man_scale = if snowman.ui_scale.is_finite() && snowman.ui_scale > 0.0 {
+            snowman.ui_scale.clamp(0.75, 2.5)
+        } else {
+            ui_scale
+        };
+        let scale = f64::from(man_scale);
         let r1 = f64::from(snowman.tier_radii[1]).max(0.0);
         let r2 = f64::from(snowman.tier_radii[2]).max(0.0);
         let max_r = r0.max(r1).max(r2);
@@ -986,31 +980,82 @@ fn premul_channel(channel: u8, alpha: u8) -> u8 {
     div255_round(u16::from(channel) * u16::from(alpha))
 }
 
-#[inline]
-pub(crate) fn blend_premul_bgra(dst: &mut [u8], src_b: u8, src_g: u8, src_r: u8, src_a: u8) {
-    let pb = premul_channel(src_b, src_a);
-    let pg = premul_channel(src_g, src_a);
-    let pr = premul_channel(src_r, src_a);
-
+#[inline(always)]
+fn blend_premul_src_over_bgra(dst: &mut [u8], sb: u8, sg: u8, sr: u8, sa: u8) {
+    if sa == 0 {
+        return;
+    }
     if dst[3] == 0 {
-        dst[0] = pb.min(src_a);
-        dst[1] = pg.min(src_a);
-        dst[2] = pr.min(src_a);
-        dst[3] = src_a;
+        dst[0] = sb.min(sa);
+        dst[1] = sg.min(sa);
+        dst[2] = sr.min(sa);
+        dst[3] = sa;
         return;
     }
 
-    let inv_a = 255 - u16::from(src_a);
-    let out_b = (u16::from(pb) + u16::from(div255_round(u16::from(dst[0]) * inv_a))).min(255) as u8;
-    let out_g = (u16::from(pg) + u16::from(div255_round(u16::from(dst[1]) * inv_a))).min(255) as u8;
-    let out_r = (u16::from(pr) + u16::from(div255_round(u16::from(dst[2]) * inv_a))).min(255) as u8;
-    let out_a =
-        (u16::from(src_a) + u16::from(div255_round(u16::from(dst[3]) * inv_a))).min(255) as u8;
+    let inv_a = 255 - u16::from(sa);
+    let out_b = (u16::from(sb) + u16::from(div255_round(u16::from(dst[0]) * inv_a))).min(255) as u8;
+    let out_g = (u16::from(sg) + u16::from(div255_round(u16::from(dst[1]) * inv_a))).min(255) as u8;
+    let out_r = (u16::from(sr) + u16::from(div255_round(u16::from(dst[2]) * inv_a))).min(255) as u8;
+    let out_a = (u16::from(sa) + u16::from(div255_round(u16::from(dst[3]) * inv_a))).min(255) as u8;
 
     dst[0] = out_b.min(out_a);
     dst[1] = out_g.min(out_a);
     dst[2] = out_r.min(out_a);
     dst[3] = out_a;
+}
+
+#[inline(always)]
+fn blend_flake_pixel_fused(
+    dst: &mut [u8],
+    halo_bgr: [u8; 3],
+    shadow_a: u8,
+    fill_a: u8,
+    dir_t_fp: i32,
+    tint_bgr: [u32; 3],
+    shade_bgr: [u32; 3],
+) {
+    if fill_a == 0 {
+        if shadow_a > 0 {
+            blend_premul_bgra(dst, halo_bgr[0], halo_bgr[1], halo_bgr[2], shadow_a);
+        }
+        return;
+    }
+
+    let q = (dir_t_fp.clamp(0, 65_536) >> 8) as u32;
+    let shade_q = (q * q * (768 - 2 * q) + 32_768) >> 16;
+    let inv_q = 256 - shade_q;
+    let fb = ((tint_bgr[0] * inv_q + shade_bgr[0] * shade_q + 128) >> 8) as u8;
+    let fg = ((tint_bgr[1] * inv_q + shade_bgr[1] * shade_q + 128) >> 8) as u8;
+    let fr = ((tint_bgr[2] * inv_q + shade_bgr[2] * shade_q + 128) >> 8) as u8;
+
+    if shadow_a == 0 {
+        blend_premul_bgra(dst, fb, fg, fr, fill_a);
+        return;
+    }
+
+    let pfb = u16::from(premul_channel(fb, fill_a));
+    let pfg = u16::from(premul_channel(fg, fill_a));
+    let pfr = u16::from(premul_channel(fr, fill_a));
+    let psb = premul_channel(halo_bgr[0], shadow_a);
+    let psg = premul_channel(halo_bgr[1], shadow_a);
+    let psr = premul_channel(halo_bgr[2], shadow_a);
+
+    let inv_fa = 255 - u16::from(fill_a);
+    let ca =
+        (u16::from(fill_a) + u16::from(div255_round(u16::from(shadow_a) * inv_fa))).min(255) as u8;
+    let cb = ((pfb + u16::from(div255_round(u16::from(psb) * inv_fa))).min(u16::from(ca))) as u8;
+    let cg = ((pfg + u16::from(div255_round(u16::from(psg) * inv_fa))).min(u16::from(ca))) as u8;
+    let cr = ((pfr + u16::from(div255_round(u16::from(psr) * inv_fa))).min(u16::from(ca))) as u8;
+    blend_premul_src_over_bgra(dst, cb, cg, cr, ca);
+}
+
+#[inline]
+pub(crate) fn blend_premul_bgra(dst: &mut [u8], src_b: u8, src_g: u8, src_r: u8, src_a: u8) {
+    let pb = premul_channel(src_b, src_a);
+    let pg = premul_channel(src_g, src_a);
+    let pr = premul_channel(src_r, src_a);
+    blend_premul_src_over_bgra(dst, pb, pg, pr, src_a);
 }
 
 #[cfg(test)]
@@ -1538,6 +1583,9 @@ mod tests {
             pose: SnowplowPose::Plowing,
             tread_phase: 0.5,
             beacon_phase: 1.0,
+            clip_x0: i32::MIN,
+            clip_x1: i32::MAX,
+            ui_scale: 0.0,
         }];
         let snowmen = [SnowmanState {
             x: 270.0,
@@ -1550,6 +1598,7 @@ mod tests {
             sway_phase: 0.2,
             scarf_color: 0,
             hat_style: 1,
+            ui_scale: 0.0,
         }];
         let flakes = [
             Flake {
@@ -1661,6 +1710,9 @@ mod tests {
             pose: SnowplowPose::Plowing,
             tread_phase: 0.3,
             beacon_phase: 1.1,
+            clip_x0: i32::MIN,
+            clip_x1: i32::MAX,
+            ui_scale: 0.0,
         }];
         let snowmen_a = [SnowmanState {
             x: -40.0,
@@ -1673,6 +1725,7 @@ mod tests {
             sway_phase: 0.5,
             scarf_color: 2,
             hat_style: 1,
+            ui_scale: 0.0,
         }];
         let flakes_a = [Flake {
             x: -25.0,
@@ -1759,6 +1812,9 @@ mod tests {
             pose: SnowplowPose::Entering,
             tread_phase: 1.4,
             beacon_phase: 2.3,
+            clip_x0: i32::MIN,
+            clip_x1: i32::MAX,
+            ui_scale: 0.0,
         }];
         let snowmen_b = [SnowmanState {
             x: -100.0,
@@ -1771,6 +1827,7 @@ mod tests {
             sway_phase: 1.1,
             scarf_color: 4,
             hat_style: 0,
+            ui_scale: 0.0,
         }];
         let flakes_b = [Flake::basic(-15.0, -30.0, 3.5, 2, 230)];
         let frame_b = Frame {
@@ -2061,6 +2118,9 @@ mod tests {
             pose: SnowplowPose::Plowing,
             tread_phase: 0.6,
             beacon_phase: 0.8,
+            clip_x0: i32::MIN,
+            clip_x1: i32::MAX,
+            ui_scale: 0.0,
         }];
         let snowmen = [SnowmanState {
             x: 190.0,
@@ -2073,6 +2133,7 @@ mod tests {
             sway_phase: 0.3,
             scarf_color: 1,
             hat_style: 1,
+            ui_scale: 0.0,
         }];
         let flakes = [
             Flake {
@@ -2181,6 +2242,9 @@ mod tests {
             pose: SnowplowPose::Plowing,
             tread_phase: 0.5,
             beacon_phase: 1.2,
+            clip_x0: i32::MIN,
+            clip_x1: i32::MAX,
+            ui_scale: 0.0,
         }];
         let snowmen = [SnowmanState {
             x: -70.0,
@@ -2193,6 +2257,7 @@ mod tests {
             sway_phase: 0.4,
             scarf_color: 2,
             hat_style: 0,
+            ui_scale: 0.0,
         }];
         let flakes = [Flake {
             x: -110.0,
@@ -2880,5 +2945,81 @@ mod tests {
             None
         );
         assert_eq!(dirty_bytes, full_bytes);
+    }
+
+    #[test]
+    fn toys_use_per_toy_ui_scale_over_frame_ui_scale_on_mixed_dpi_targets() {
+        use super::{DirtyTracker, toy};
+        use wf_core::{Facing, SnowmanPose, SnowmanState, SnowplowPose, SnowplowState};
+
+        let mut raster = SoftwareRasterizer::new();
+        let screen = Rect::new(0, 0, 160, 120);
+        let stride = 160 * 4;
+        let plow = SnowplowState {
+            x: 48.0,
+            baseline_y: 100.0,
+            facing: Facing::Right,
+            pose: SnowplowPose::Plowing,
+            tread_phase: 0.4,
+            beacon_phase: 0.9,
+            clip_x0: 10,
+            clip_x1: 150,
+            ui_scale: 1.0,
+        };
+        let snowman = SnowmanState {
+            x: 112.0,
+            baseline_y: 100.0,
+            facing: Facing::Left,
+            pose: SnowmanPose::Idle,
+            visible_tiers: 3,
+            tier_radii: [10.0, 7.5, 5.2],
+            melt: 0.0,
+            sway_phase: 0.2,
+            scarf_color: 1,
+            hat_style: 1,
+            ui_scale: 1.0,
+        };
+
+        let mut ref_bytes = vec![0u8; 120 * stride];
+        let mut ref_target = BgraTarget {
+            screen,
+            stride,
+            bytes: &mut ref_bytes,
+        };
+        toy::draw_snowplow_scaled(&plow, 1.0, &mut ref_target);
+        toy::draw_snowman_scaled_with_wind(&snowman, 1.0, 0.0, &mut ref_target);
+
+        let frame_on_2x_target = Frame {
+            snowplows: &[plow],
+            snowmen: &[snowman],
+            ui_scale: 2.0,
+            ..Frame::empty()
+        };
+        let mut draw_bytes = vec![0u8; 120 * stride];
+        raster.draw(
+            frame_on_2x_target,
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut draw_bytes,
+            },
+        );
+        assert_eq!(
+            draw_bytes, ref_bytes,
+            "expected per-toy 1.0x ui_scale to override Frame::ui_scale = 2.0"
+        );
+
+        let mut dirty_bytes = vec![0u8; 120 * stride];
+        let mut dirty = DirtyTracker::default();
+        let _ = raster.draw_dirty(
+            frame_on_2x_target,
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut dirty_bytes,
+            },
+            &mut dirty,
+        );
+        assert_eq!(dirty_bytes, ref_bytes);
     }
 }

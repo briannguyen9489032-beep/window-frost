@@ -199,7 +199,7 @@ fn corner_theme_rgb(
     glint_hash: u64,
 ) -> ([f64; 3], [f64; 3]) {
     match theme {
-        WinterTheme::ClassicFrost => ([178.0, 212.0, 244.0], [246.0, 252.0, 255.0]),
+        WinterTheme::ClassicFrost => ([146.0, 180.0, 218.0], [250.0, 254.0, 255.0]),
         WinterTheme::ArcticAurora => {
             let aurora = 0.5 + 0.5 * (theta * 2.5 + r_norm * 3.2).sin();
             let mist = lerp_rgb([148.0, 236.0, 224.0], [164.0, 246.0, 206.0], aurora);
@@ -1352,5 +1352,43 @@ mod tests {
                 assert_eq!(tiled_copy_buf, ref_buf);
             }
         }
+    }
+
+    #[test]
+    fn classic_frost_is_perceptibly_visible_over_win11_light_backdrop() {
+        let screen = Rect::new(0, 0, 320, 240);
+        let stride = 320 * 4;
+        let mut frost_buf = vec![0u8; 240 * stride];
+        draw_corner_frost(
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut frost_buf,
+            },
+            0.30,
+            1.5,
+            WinterTheme::ClassicFrost,
+        );
+
+        let bg = [237u8, 244u8, 252u8]; // Win11 Light backdrop (#EDF4FC)
+        let mut max_channel_delta = 0u8;
+        for px in frost_buf.as_chunks::<4>().0 {
+            let a = px[3];
+            if a == 0 {
+                continue;
+            }
+            let inv = u16::from(255u8 - a);
+            let out_r = (u16::from(px[2]) + (u16::from(bg[0]) * inv + 127) / 255).min(255) as u8;
+            let out_g = (u16::from(px[1]) + (u16::from(bg[1]) * inv + 127) / 255).min(255) as u8;
+            let out_b = (u16::from(px[0]) + (u16::from(bg[2]) * inv + 127) / 255).min(255) as u8;
+            max_channel_delta = max_channel_delta
+                .max(out_r.abs_diff(bg[0]))
+                .max(out_g.abs_diff(bg[1]))
+                .max(out_b.abs_diff(bg[2]));
+        }
+        assert!(
+            max_channel_delta >= 6,
+            "expected ClassicFrost over #EDF4FC light sky to produce >= 6 RGB delta, got {max_channel_delta}"
+        );
     }
 }

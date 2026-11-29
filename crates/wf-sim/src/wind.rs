@@ -222,11 +222,9 @@ impl WindField {
             WindMode::Calm => w * CALM_WIND_PX_PER_SEC,
             WindMode::Steady => w * BASE_WIND_PX_PER_SEC,
             WindMode::Gusty => {
-                let surge_mean = if abs_w > 0.02 {
-                    w.signum() * 0.35 * (18.0 + abs_w * 95.0)
-                } else {
-                    0.0
-                };
+                let t = (abs_w / 0.08).clamp(0.0, 1.0);
+                let blend = t * t * (3.0 - 2.0 * t);
+                let surge_mean = w.signum() * blend * 0.35 * (18.0 + abs_w * 95.0);
                 w * BASE_WIND_PX_PER_SEC + surge_mean
             }
             WindMode::Swirling => w * SWIRLING_WIND_PX_PER_SEC,
@@ -603,16 +601,24 @@ mod tests {
         let mut field = WindField::new(-0.10);
         field.set_mode(WindMode::Gusty);
         let mut prev = field.sample_vx(1.0, 500.0, 300.0, DepthLayer::Mid);
+        let mut prev_rep = field.representative_vx(DepthLayer::Mid);
         for step in 1..=40 {
             let w = -0.10 + (step as f32) * 0.005;
             field.set_wind(w);
             let cur = field.sample_vx(1.0, 500.0, 300.0, DepthLayer::Mid);
+            let cur_rep = field.representative_vx(DepthLayer::Mid);
             let delta = (cur - prev).abs();
+            let rep_delta = (cur_rep - prev_rep).abs();
             assert!(
                 delta <= 6.0,
                 "unexpected discontinuous Gusty jump at wind={w:.3}: prev={prev:.2}, cur={cur:.2}, delta={delta:.2}"
             );
+            assert!(
+                rep_delta <= 2.5,
+                "unexpected discontinuous Gusty representative_vx jump at wind={w:.3}: prev={prev_rep:.2}, cur={cur_rep:.2}, delta={rep_delta:.2}"
+            );
             prev = cur;
+            prev_rep = cur_rep;
         }
     }
 }

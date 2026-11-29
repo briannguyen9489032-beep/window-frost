@@ -176,6 +176,9 @@ impl SnowplowAgent {
             pose: self.pose,
             tread_phase: self.tread_phase,
             beacon_phase: self.beacon_phase,
+            clip_x0: self.span.x0,
+            clip_x1: self.span.x1,
+            ui_scale: self.ui_scale,
         }
     }
 }
@@ -263,6 +266,7 @@ impl SnowmanAgent {
             sway_phase: self.sway_phase,
             scarf_color: self.scarf_color,
             hat_style: self.hat_style,
+            ui_scale: self.ui_scale,
         }
     }
 
@@ -288,7 +292,7 @@ pub struct ToysEngine {
     snowman: Option<SnowmanAgent>,
     snowplow_cooldown: f32,
     snowman_cooldown: f32,
-    followup_facing: Option<Facing>,
+    followup_target: Option<(WindowId, Facing)>,
     last_clear_span: Option<(WindowId, i32, i32)>,
 }
 
@@ -308,7 +312,7 @@ impl ToysEngine {
             snowman: None,
             snowplow_cooldown: 0.0,
             snowman_cooldown: 0.0,
-            followup_facing: None,
+            followup_target: None,
             last_clear_span: None,
         }
     }
@@ -337,7 +341,7 @@ impl ToysEngine {
     pub fn clear(&mut self) {
         self.snowplow = None;
         self.snowman = None;
-        self.followup_facing = None;
+        self.followup_target = None;
         self.last_clear_span = None;
     }
 
@@ -348,7 +352,7 @@ impl ToysEngine {
         }
         self.snowplow = Some(SnowplowAgent::new(span, facing, self.ui_scale));
         self.snowplow_cooldown = 0.0;
-        self.followup_facing = None;
+        self.followup_target = None;
         self.last_clear_span = None;
     }
 
@@ -588,14 +592,26 @@ impl ToysEngine {
     {
         if self.snowplow.is_none() {
             self.snowplow_cooldown = (self.snowplow_cooldown - dt).max(0.0);
-            if self.snowplow_cooldown <= 0.0
-                && let Some(span) = pick_plow_span(spans, span_drift_masses)
-            {
-                let facing = self
-                    .followup_facing
-                    .take()
-                    .unwrap_or_else(|| pick_plow_facing(span, self.snowman.as_ref(), Some(rng)));
-                self.snowplow = Some(SnowplowAgent::new(span, facing, self.ui_scale));
+            if self.snowplow_cooldown <= 0.0 {
+                let target_hint = self.followup_target.take();
+                let chosen = if let Some((target_owner, target_facing)) = target_hint
+                    && let Some(pinned_span) = spans.iter().enumerate().find_map(|(idx, &span)| {
+                        (span.owner == target_owner
+                            && span.width() >= MIN_TOY_SPAN_WIDTH
+                            && span_drift_masses.get(idx).copied().unwrap_or(0)
+                                >= PLOW_DRIFT_MASS_THRESHOLD)
+                            .then_some(span)
+                    }) {
+                    Some((pinned_span, target_facing))
+                } else {
+                    pick_plow_span(spans, span_drift_masses).map(|span| {
+                        let facing = pick_plow_facing(span, self.snowman.as_ref(), Some(rng));
+                        (span, facing)
+                    })
+                };
+                if let Some((span, facing)) = chosen {
+                    self.snowplow = Some(SnowplowAgent::new(span, facing, self.ui_scale));
+                }
             }
         }
 
@@ -819,10 +835,10 @@ impl ToysEngine {
                     .unwrap_or(0);
                 if plow.turned_around_for_snowman && remaining_mass >= PLOW_DRIFT_MASS_THRESHOLD {
                     self.snowplow_cooldown = PLOW_FOLLOWUP_COOLDOWN_SECS;
-                    self.followup_facing = Some(plow.facing);
+                    self.followup_target = Some((updated_span.owner, plow.facing));
                 } else {
                     self.snowplow_cooldown = PLOW_COOLDOWN_SECS;
-                    self.followup_facing = None;
+                    self.followup_target = None;
                 }
                 self.snowplow = None;
             }

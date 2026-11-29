@@ -151,6 +151,11 @@ pub struct SnowplowState {
     pub pose: SnowplowPose,
     pub tread_phase: f32,
     pub beacon_phase: f32,
+    /// Exposed taskbar/ledge horizontal clip bounds `[clip_x0, clip_x1)` (`clip_x0 >= clip_x1` means unclipped).
+    pub clip_x0: i32,
+    pub clip_x1: i32,
+    /// Per-toy resolved monitor DPI scale (`<= 0.0` falls back to `Frame::ui_scale`).
+    pub ui_scale: f32,
 }
 
 /// Lifecycle phase for the autonomous taskbar snowman companion.
@@ -176,6 +181,8 @@ pub struct SnowmanState {
     pub sway_phase: f32,
     pub scarf_color: u8,
     pub hat_style: u8,
+    /// Per-toy resolved monitor DPI scale (`<= 0.0` falls back to `Frame::ui_scale`).
+    pub ui_scale: f32,
 }
 
 /// Borrowed simulation output for a single rendered frame.
