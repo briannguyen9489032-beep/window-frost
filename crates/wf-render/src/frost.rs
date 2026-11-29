@@ -12,6 +12,8 @@ struct FrostCacheEntry {
     key: FrostCacheKey,
     rects: [Rect; 4],
     tiles: [Vec<u8>; 4],
+    premul_intensity_u16: Option<u16>,
+    premul_tiles: [Vec<u8>; 4],
 }
 
 /// Bounded 8-entry LRU cache of pre-rendered straight-BGRA corner frost base tiles keyed by
@@ -197,7 +199,7 @@ fn corner_theme_rgb(
     glint_hash: u64,
 ) -> ([f64; 3], [f64; 3]) {
     match theme {
-        WinterTheme::ClassicFrost => ([214.0, 238.0, 255.0], [248.0, 253.0, 255.0]),
+        WinterTheme::ClassicFrost => ([178.0, 212.0, 244.0], [246.0, 252.0, 255.0]),
         WinterTheme::ArcticAurora => {
             let aurora = 0.5 + 0.5 * (theta * 2.5 + r_norm * 3.2).sin();
             let mist = lerp_rgb([148.0, 236.0, 224.0], [164.0, 246.0, 206.0], aurora);
@@ -305,8 +307,14 @@ fn sample_corner_pixel_base(params: &CornerBaseParams, dx: f64, dy: f64) -> [u8;
     [b, g, r, base_a]
 }
 
+#[inline(always)]
+pub(crate) fn div255_round(x: u16) -> u8 {
+    let t = u32::from(x) + 128;
+    ((t + (t >> 8)) >> 8) as u8
+}
+
 #[inline]
-fn intensity_to_u16(intensity: f32) -> u16 {
+pub(crate) fn intensity_to_u16(intensity: f32) -> u16 {
     (intensity.clamp(0.0, 1.0) * 255.0).round() as u16
 }
 
@@ -316,14 +324,14 @@ fn composite_straight_pixel(dst: &mut [u8], straight: [u8; 4], intensity_u16: u1
     if base_a == 0 {
         return;
     }
-    let src_a = ((u16::from(base_a) * intensity_u16 + 127) / 255) as u8;
+    let src_a = div255_round(u16::from(base_a) * intensity_u16);
     if src_a == 0 {
         return;
     }
     let a_u16 = u16::from(src_a);
-    let pb = ((u16::from(straight[0]) * a_u16 + 127) / 255) as u8;
-    let pg = ((u16::from(straight[1]) * a_u16 + 127) / 255) as u8;
-    let pr = ((u16::from(straight[2]) * a_u16 + 127) / 255) as u8;
+    let pb = div255_round(u16::from(straight[0]) * a_u16);
+    let pg = div255_round(u16::from(straight[1]) * a_u16);
+    let pr = div255_round(u16::from(straight[2]) * a_u16);
     blend_premul_src_over(dst, pb, pg, pr, src_a);
 }
 
@@ -332,10 +340,11 @@ fn composite_straight_pixel(dst: &mut [u8], straight: [u8; 4], intensity_u16: u1
 #[inline]
 fn blend_premul_src_over(dst: &mut [u8], pb: u8, pg: u8, pr: u8, src_a: u8) {
     let inv_a = 255 - u16::from(src_a);
-    let out_a = (u16::from(src_a) + (u16::from(dst[3]) * inv_a + 127) / 255).min(255) as u8;
-    let out_b = (u16::from(pb) + (u16::from(dst[0]) * inv_a + 127) / 255).min(255) as u8;
-    let out_g = (u16::from(pg) + (u16::from(dst[1]) * inv_a + 127) / 255).min(255) as u8;
-    let out_r = (u16::from(pr) + (u16::from(dst[2]) * inv_a + 127) / 255).min(255) as u8;
+    let out_a =
+        (u16::from(src_a) + u16::from(div255_round(u16::from(dst[3]) * inv_a))).min(255) as u8;
+    let out_b = (u16::from(pb) + u16::from(div255_round(u16::from(dst[0]) * inv_a))).min(255) as u8;
+    let out_g = (u16::from(pg) + u16::from(div255_round(u16::from(dst[1]) * inv_a))).min(255) as u8;
+    let out_r = (u16::from(pr) + u16::from(div255_round(u16::from(dst[2]) * inv_a))).min(255) as u8;
 
     dst[0] = out_b.min(out_a);
     dst[1] = out_g.min(out_a);
@@ -399,24 +408,14 @@ pub fn draw_corner_frost(
     }
 }
 
-/// Renders organic corner frost using [`CornerFrostCache`] so repeated frames with unchanged
-/// dimensions, UI scale, and theme composite cached straight-BGRA base tiles scaled by
-/// `intensity` with pure integer math. Produces bit-for-bit identical output to
-/// [`draw_corner_frost`].
-pub fn draw_corner_frost_cached(
-    target: &mut BgraTarget<'_>,
-    intensity: f32,
+fn ensure_entry_and_premul(
+    cache: &mut CornerFrostCache,
+    target_w: i32,
+    target_h: i32,
     ui_scale: f32,
     theme: WinterTheme,
-    cache: &mut CornerFrostCache,
-) {
-    if !intensity.is_finite() || !ui_scale.is_finite() || intensity <= 0.005 {
-        return;
-    }
-    let Some((target_w, target_h)) = validate_target(target) else {
-        return;
-    };
-
+    intensity_u16: u16,
+) -> &FrostCacheEntry {
     let clamped_scale = ui_scale.clamp(0.75, 2.5);
     let key: FrostCacheKey = (target_w, target_h, clamped_scale.to_bits(), theme);
     let entry_idx = if let Some(pos) = cache.entries.iter().position(|e| e.key == key) {
@@ -464,12 +463,71 @@ pub fn draw_corner_frost_cached(
         if cache.entries.len() >= MAX_FROST_CACHE_ENTRIES {
             cache.entries.remove(0);
         }
-        cache.entries.push(FrostCacheEntry { key, rects, tiles });
+        cache.entries.push(FrostCacheEntry {
+            key,
+            rects,
+            tiles,
+            premul_intensity_u16: None,
+            premul_tiles: Default::default(),
+        });
         cache.entries.len() - 1
     };
 
+    let entry = &mut cache.entries[entry_idx];
+    if entry.premul_intensity_u16 != Some(intensity_u16) {
+        for (src, dst) in entry.tiles.iter().zip(entry.premul_tiles.iter_mut()) {
+            dst.resize(src.len(), 0);
+            for (s_px, d_px) in src
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+            {
+                let base_a = s_px[3];
+                if base_a == 0 {
+                    *d_px = [0, 0, 0, 0];
+                    continue;
+                }
+                let src_a = div255_round(u16::from(base_a) * intensity_u16);
+                if src_a == 0 {
+                    *d_px = [0, 0, 0, 0];
+                    continue;
+                }
+                let a_u16 = u16::from(src_a);
+                *d_px = [
+                    div255_round(u16::from(s_px[0]) * a_u16),
+                    div255_round(u16::from(s_px[1]) * a_u16),
+                    div255_round(u16::from(s_px[2]) * a_u16),
+                    src_a,
+                ];
+            }
+        }
+        entry.premul_intensity_u16 = Some(intensity_u16);
+    }
+
+    &cache.entries[entry_idx]
+}
+
+/// Renders organic corner frost using [`CornerFrostCache`] so repeated frames with unchanged
+/// dimensions, UI scale, and theme composite cached premultiplied-BGRA tiles scaled by
+/// `intensity` with pure integer math. Produces bit-for-bit identical output to
+/// [`draw_corner_frost`].
+pub fn draw_corner_frost_cached(
+    target: &mut BgraTarget<'_>,
+    intensity: f32,
+    ui_scale: f32,
+    theme: WinterTheme,
+    cache: &mut CornerFrostCache,
+) {
+    if !intensity.is_finite() || !ui_scale.is_finite() || intensity <= 0.005 {
+        return;
+    }
+    let Some((target_w, target_h)) = validate_target(target) else {
+        return;
+    };
+
     let intensity_u16 = intensity_to_u16(intensity);
-    let entry = &cache.entries[entry_idx];
+    let entry = ensure_entry_and_premul(cache, target_w, target_h, ui_scale, theme, intensity_u16);
 
     for (corner_idx, rect) in entry.rects.iter().enumerate() {
         if rect.is_empty() {
@@ -477,7 +535,7 @@ pub fn draw_corner_frost_cached(
         }
         let tile_w = rect.width() as usize;
         let tile_h = rect.height() as usize;
-        let tile = &entry.tiles[corner_idx];
+        let tile = &entry.premul_tiles[corner_idx];
         if tile.len() < tile_w * tile_h * 4 {
             continue;
         }
@@ -489,19 +547,111 @@ pub fn draw_corner_frost_cached(
             let tile_row = ty * tile_w * 4;
             for tx in 0..tile_w {
                 let tile_off = tile_row + tx * 4;
-                let straight = [
+                let src_a = tile[tile_off + 3];
+                if src_a == 0 {
+                    continue;
+                }
+                let dst_off = row_offset + tx * 4;
+                blend_premul_src_over(
+                    &mut target.bytes[dst_off..dst_off + 4],
                     tile[tile_off],
                     tile[tile_off + 1],
                     tile[tile_off + 2],
-                    tile[tile_off + 3],
-                ];
-                let dst_off = row_offset + tx * 4;
-                composite_straight_pixel(
-                    &mut target.bytes[dst_off..dst_off + 4],
-                    straight,
-                    intensity_u16,
+                    src_a,
                 );
             }
+        }
+    }
+}
+
+/// Fast-copies cached premultiplied corner frost tiles into an already-zeroed `target`.
+pub(crate) fn copy_corner_frost_cached_onto_zeroed(
+    target: &mut BgraTarget<'_>,
+    intensity: f32,
+    ui_scale: f32,
+    theme: WinterTheme,
+    cache: &mut CornerFrostCache,
+) {
+    if !intensity.is_finite() || !ui_scale.is_finite() || intensity <= 0.005 {
+        return;
+    }
+    let Some((target_w, target_h)) = validate_target(target) else {
+        return;
+    };
+
+    let intensity_u16 = intensity_to_u16(intensity);
+    let entry = ensure_entry_and_premul(cache, target_w, target_h, ui_scale, theme, intensity_u16);
+
+    for (corner_idx, rect) in entry.rects.iter().enumerate() {
+        if rect.is_empty() {
+            continue;
+        }
+        let tile_w = rect.width() as usize;
+        let tile_h = rect.height() as usize;
+        let tile = &entry.premul_tiles[corner_idx];
+        if tile.len() < tile_w * tile_h * 4 {
+            continue;
+        }
+        let row_bytes = tile_w * 4;
+        let lx0 = rect.left as usize;
+        let ly0 = rect.top as usize;
+
+        for ty in 0..tile_h {
+            let dst_off = (ly0 + ty) * target.stride + lx0 * 4;
+            let src_off = ty * row_bytes;
+            target.bytes[dst_off..dst_off + row_bytes]
+                .copy_from_slice(&tile[src_off..src_off + row_bytes]);
+        }
+    }
+}
+
+/// Fast-copies only the portions of cached premultiplied corner frost intersecting `clip_local`
+/// (in local `[0, width) x [0, height)` pixel coordinates) onto already-zeroed destination rows.
+pub(crate) fn copy_corner_frost_clipped_onto_zeroed(
+    target: &mut BgraTarget<'_>,
+    clip_local: Rect,
+    intensity: f32,
+    ui_scale: f32,
+    theme: WinterTheme,
+    cache: &mut CornerFrostCache,
+) {
+    if clip_local.is_empty()
+        || !intensity.is_finite()
+        || !ui_scale.is_finite()
+        || intensity <= 0.005
+    {
+        return;
+    }
+    let Some((target_w, target_h)) = validate_target(target) else {
+        return;
+    };
+    let Some(clipped_arg) = clip_local.intersect(Rect::new(0, 0, target_w, target_h)) else {
+        return;
+    };
+
+    let intensity_u16 = intensity_to_u16(intensity);
+    let entry = ensure_entry_and_premul(cache, target_w, target_h, ui_scale, theme, intensity_u16);
+
+    for (corner_idx, rect) in entry.rects.iter().enumerate() {
+        let Some(ix) = rect.intersect(clipped_arg) else {
+            continue;
+        };
+        let tile_w = rect.width() as usize;
+        let tile_h = rect.height() as usize;
+        let tile = &entry.premul_tiles[corner_idx];
+        if tile.len() < tile_w * tile_h * 4 {
+            continue;
+        }
+        let copy_bytes = (ix.width() as usize) * 4;
+        let tx0 = (ix.left - rect.left) as usize;
+        let lx0 = ix.left as usize;
+
+        for gy in ix.top..ix.bottom {
+            let ty = (gy - rect.top) as usize;
+            let src_off = (ty * tile_w + tx0) * 4;
+            let dst_off = (gy as usize) * target.stride + lx0 * 4;
+            target.bytes[dst_off..dst_off + copy_bytes]
+                .copy_from_slice(&tile[src_off..src_off + copy_bytes]);
         }
     }
 }
@@ -1134,5 +1284,73 @@ mod tests {
             max_step <= 8,
             "expected smooth corner frost gradient without concentric ring bands, max diagonal alpha step={max_step}"
         );
+    }
+
+    #[test]
+    fn fast_zeroed_and_tiled_copies_match_draw_corner_frost_bit_for_bit() {
+        use super::{copy_corner_frost_cached_onto_zeroed, copy_corner_frost_clipped_onto_zeroed};
+
+        let screen = Rect::new(-160, 0, 160, 180); // 320x180
+        let w = screen.width();
+        let h = screen.height();
+        let stride = (w as usize) * 4 + 8;
+        let mut cache = CornerFrostCache::default();
+
+        for (idx, theme) in WinterTheme::ALL.iter().copied().enumerate() {
+            for intensity in [0.35_f32, 0.80_f32] {
+                let scale = if idx.is_multiple_of(2) { 1.0 } else { 1.5 };
+                let mut ref_buf = vec![0u8; (h as usize) * stride];
+                let mut full_copy_buf = vec![0u8; (h as usize) * stride];
+                let mut tiled_copy_buf = vec![0u8; (h as usize) * stride];
+
+                draw_corner_frost(
+                    &mut BgraTarget {
+                        screen,
+                        stride,
+                        bytes: &mut ref_buf,
+                    },
+                    intensity,
+                    scale,
+                    theme,
+                );
+                copy_corner_frost_cached_onto_zeroed(
+                    &mut BgraTarget {
+                        screen,
+                        stride,
+                        bytes: &mut full_copy_buf,
+                    },
+                    intensity,
+                    scale,
+                    theme,
+                    &mut cache,
+                );
+
+                // Reconstruct across 64x64 disjoint local tiles.
+                let mut y = 0;
+                while y < h {
+                    let mut x = 0;
+                    while x < w {
+                        let clip = Rect::new(x, y, (x + 64).min(w), (y + 64).min(h));
+                        copy_corner_frost_clipped_onto_zeroed(
+                            &mut BgraTarget {
+                                screen,
+                                stride,
+                                bytes: &mut tiled_copy_buf,
+                            },
+                            clip,
+                            intensity,
+                            scale,
+                            theme,
+                            &mut cache,
+                        );
+                        x += 64;
+                    }
+                    y += 64;
+                }
+
+                assert_eq!(full_copy_buf, ref_buf);
+                assert_eq!(tiled_copy_buf, ref_buf);
+            }
+        }
     }
 }

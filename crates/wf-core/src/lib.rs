@@ -136,6 +136,22 @@ pub trait Rasterizer {
         dirty.last_bounds = Some(screen);
         true
     }
+
+    /// Draws `frame` into a persistent `target` using `dirty` state, returning the modified
+    /// screen-space rectangle when presentation is required.
+    fn draw_tracked_rect(
+        &mut self,
+        frame: Frame<'_>,
+        target: BgraTarget<'_>,
+        dirty: &mut DirtyRegionState,
+    ) -> Option<Rect> {
+        let screen = target.screen;
+        if self.draw_tracked(frame, target, dirty) {
+            Some(screen)
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(test)]

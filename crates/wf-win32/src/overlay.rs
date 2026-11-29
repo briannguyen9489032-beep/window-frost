@@ -17,17 +17,30 @@ pub(crate) fn frame_for_monitor<'a>(frame: Frame<'a>, ui_scale: f32) -> Frame<'a
     }
 }
 
-/// Rasterizes `frame` into a caller-provided BGRA slice using `dirty` tracking, returning
-/// `true` when pixels changed and window presentation is required.
-pub(crate) fn render_tracked_into_slice<R: Rasterizer>(
+pub(crate) fn dirty_rect_to_window_local(screen: Rect, dirty: Option<Rect>) -> Option<[i32; 4]> {
+    let clipped = dirty?.intersect(screen)?;
+    if clipped == screen {
+        return None;
+    }
+    Some([
+        clipped.left - screen.left,
+        clipped.top - screen.top,
+        clipped.right - screen.left,
+        clipped.bottom - screen.top,
+    ])
+}
+
+/// Rasterizes `frame` into a caller-provided BGRA slice using `dirty` tracking, returning the
+/// modified screen-space rectangle when window presentation is required.
+pub(crate) fn render_tracked_rect_into_slice<R: Rasterizer>(
     rasterizer: &mut R,
     frame: Frame<'_>,
     screen: Rect,
     stride: usize,
     bytes: &mut [u8],
     dirty: &mut DirtyRegionState,
-) -> bool {
-    rasterizer.draw_tracked(
+) -> Option<Rect> {
+    rasterizer.draw_tracked_rect(
         frame,
         BgraTarget {
             screen,
@@ -38,6 +51,18 @@ pub(crate) fn render_tracked_into_slice<R: Rasterizer>(
     )
 }
 
+#[cfg(test)]
+pub(crate) fn render_tracked_into_slice<R: Rasterizer>(
+    rasterizer: &mut R,
+    frame: Frame<'_>,
+    screen: Rect,
+    stride: usize,
+    bytes: &mut [u8],
+    dirty: &mut DirtyRegionState,
+) -> bool {
+    render_tracked_rect_into_slice(rasterizer, frame, screen, stride, bytes, dirty).is_some()
+}
+
 #[cfg(windows)]
 mod imp {
     use std::ffi::c_void;
@@ -46,7 +71,7 @@ mod imp {
 
     use wf_core::{DirtyRegionState, Frame, Rasterizer, Rect};
     use windows::Win32::Foundation::{
-        COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM,
+        COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
     };
     use windows::Win32::Graphics::Gdi::{
         AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
@@ -57,13 +82,13 @@ mod imp {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, RegisterClassExW, SW_HIDE,
         SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindow,
-        ULW_ALPHA, UpdateLayeredWindow, WM_DISPLAYCHANGE, WM_DPICHANGED, WNDCLASSEXW,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-        WS_POPUP,
+        ULW_ALPHA, UPDATELAYEREDWINDOWINFO, UpdateLayeredWindowIndirect, WM_DISPLAYCHANGE,
+        WM_DPICHANGED, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
     use windows::core::{PCWSTR, w};
 
-    use super::render_tracked_into_slice;
+    use super::{dirty_rect_to_window_local, render_tracked_rect_into_slice};
     use crate::error::Win32Error;
 
     const OVERLAY_CLASS_NAME: PCWSTR = w!("WindowFrostOverlayClass");
@@ -241,7 +266,7 @@ mod imp {
 
             // Initialize fully transparent; show without activating only when visible.
             overlay.clear_transparent();
-            overlay.present()?;
+            overlay.present(None)?;
             if visible {
                 overlay.set_visible(true);
             }
@@ -262,11 +287,11 @@ mod imp {
             rasterizer: &mut R,
             frame: Frame<'_>,
         ) -> Result<(), Win32Error> {
-            let changed = {
+            let changed_rect = {
                 // SAFETY: `self.bits_ptr` points to the live top-down DIB allocation of `self.byte_len`
                 // bytes created by `CreateDIBSection` and is exclusively borrowed via `&mut self`.
                 let bytes = unsafe { std::slice::from_raw_parts_mut(self.bits_ptr, self.byte_len) };
-                render_tracked_into_slice(
+                render_tracked_rect_into_slice(
                     rasterizer,
                     super::frame_for_monitor(frame, self.ui_scale),
                     self.screen,
@@ -275,13 +300,13 @@ mod imp {
                     &mut self.dirty,
                 )
             };
-            if changed {
-                self.present()?;
+            if let Some(dirty_rect) = changed_rect {
+                self.present(Some(dirty_rect))?;
             }
             Ok(())
         }
 
-        fn present(&self) -> Result<(), Win32Error> {
+        fn present(&self, dirty_screen_rect: Option<Rect>) -> Result<(), Win32Error> {
             let pt_dst = POINT {
                 x: self.screen.left,
                 y: self.screen.top,
@@ -297,23 +322,36 @@ mod imp {
                 SourceConstantAlpha: 255,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
+            let dirty_local = dirty_rect_to_window_local(self.screen, dirty_screen_rect).map(
+                |[left, top, right, bottom]| RECT {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                },
+            );
+            let info = UPDATELAYEREDWINDOWINFO {
+                cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+                hdcDst: HDC::default(),
+                pptDst: &pt_dst,
+                psize: &size,
+                hdcSrc: self.mem_dc,
+                pptSrc: &pt_src,
+                crKey: COLORREF(0),
+                pblend: &blend,
+                dwFlags: ULW_ALPHA,
+                prcDirty: dirty_local
+                    .as_ref()
+                    .map_or(std::ptr::null(), std::ptr::from_ref),
+            };
 
             // SAFETY: `self.hwnd` is a valid `WS_EX_LAYERED` window and `self.mem_dc` has the
-            // matching `size` DIB selected; `pt_dst`, `pt_src`, `size`, and `blend` live on stack.
-            unsafe {
-                UpdateLayeredWindow(
-                    self.hwnd,
-                    None,
-                    Some(&pt_dst),
-                    Some(&size),
-                    Some(self.mem_dc),
-                    Some(&pt_src),
-                    COLORREF(0),
-                    Some(&blend),
-                    ULW_ALPHA,
-                )
-            }
-            .map_err(|e| Win32Error::from_windows("UpdateLayeredWindow failed", e))
+            // matching `size` DIB selected; all pointer fields inside `info` live on stack for the
+            // full duration of the synchronous `UpdateLayeredWindowIndirect` call, and `prcDirty`
+            // is strictly clipped within `[0, size.cx] x [0, size.cy]`.
+            unsafe { UpdateLayeredWindowIndirect(self.hwnd, &info) }
+                .ok()
+                .map_err(|e| Win32Error::from_windows("UpdateLayeredWindowIndirect failed", e))
         }
 
         fn set_visible(&self, visible: bool) {
@@ -642,5 +680,28 @@ mod tests {
         assert_eq!(recorder.seen, vec![(primary, 1.0), (secondary, 2.0)]);
         assert_eq!(frame_for_monitor(shared_frame, f32::NAN).ui_scale, 1.0);
         assert_eq!(frame_for_monitor(shared_frame, 0.0).ui_scale, 1.0);
+    }
+
+    #[test]
+    fn dirty_rect_to_window_local_clips_negative_origins_and_treats_fullscreen_as_none() {
+        use super::dirty_rect_to_window_local;
+
+        let monitor = Rect::new(-1920, -1080, 0, 0);
+        assert_eq!(dirty_rect_to_window_local(monitor, None), None);
+        assert_eq!(dirty_rect_to_window_local(monitor, Some(monitor)), None);
+        assert_eq!(
+            dirty_rect_to_window_local(monitor, Some(Rect::new(10, 10, 50, 50))),
+            None
+        );
+
+        // Crosses monitor edge -> clipped cleanly to window-local [0, 1920] x [0, 1080].
+        assert_eq!(
+            dirty_rect_to_window_local(monitor, Some(Rect::new(-1940, -200, -1800, 50))),
+            Some([0, 880, 120, 1080])
+        );
+        assert_eq!(
+            dirty_rect_to_window_local(monitor, Some(Rect::new(-100, -500, -20, -400))),
+            Some([1820, 580, 1900, 680])
+        );
     }
 }

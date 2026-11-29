@@ -3,12 +3,16 @@
 use crate::config::WinterTheme;
 use crate::{Rect, WindowId};
 
-/// Tracks the previous rendered screen and dirty bounding box for a persistent target buffer.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Tracks the previous rendered screen, tile bitmask, and dirty bounding box for a persistent target buffer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DirtyRegionState {
     pub last_screen: Option<Rect>,
     pub last_bounds: Option<Rect>,
     pub last_frost_rects: [Rect; 4],
+    pub prev_tiles: Vec<u64>,
+    pub tile_cols: u16,
+    pub tile_rows: u16,
+    pub last_frost_key: Option<(u32, u8, u16)>,
 }
 
 impl DirtyRegionState {
@@ -17,6 +21,10 @@ impl DirtyRegionState {
         self.last_screen = None;
         self.last_bounds = None;
         self.last_frost_rects = [Rect::default(); 4];
+        self.prev_tiles.clear();
+        self.tile_cols = 0;
+        self.tile_rows = 0;
+        self.last_frost_key = None;
     }
 }
 
@@ -241,10 +249,18 @@ mod tests {
         state.last_screen = Some(Rect::new(0, 0, 1920, 1080));
         state.last_bounds = Some(Rect::new(10, 20, 30, 40));
         state.last_frost_rects = [sample_rect; 4];
+        state.prev_tiles = vec![0xABCD_EF01];
+        state.tile_cols = 30;
+        state.tile_rows = 17;
+        state.last_frost_key = Some((1.0f32.to_bits(), 0, 128));
 
         state.invalidate();
         assert_eq!(state.last_screen, None);
         assert_eq!(state.last_bounds, None);
         assert_eq!(state.last_frost_rects, [Rect::default(); 4]);
+        assert!(state.prev_tiles.is_empty());
+        assert_eq!(state.tile_cols, 0);
+        assert_eq!(state.tile_rows, 0);
+        assert_eq!(state.last_frost_key, None);
     }
 }

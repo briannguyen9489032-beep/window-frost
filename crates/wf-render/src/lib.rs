@@ -9,7 +9,7 @@ pub mod toy;
 
 use sprites::{
     SPRITE_COUNT, SPRITE_SIZE, SpriteMask, build_sprite_halos, build_sprites, flake_halo_bgr,
-    flake_shade_bgr, flake_tint_bgr, sample_sprite_bilinear_texel,
+    flake_shade_bgr, flake_tint_bgr, sample_sprite_bilinear_fp16,
 };
 use wf_core::{
     BgraTarget, DepthLayer, DirtyRegionState, Flake, Frame, Rasterizer, Rect, WinterTheme,
@@ -19,12 +19,16 @@ use wf_core::{
 /// full-frame buffer clears can be skipped on sparse updates.
 pub type DirtyTracker = DirtyRegionState;
 
+const DIRTY_TILE_SIZE: i32 = 32;
+
 /// Software rasterizer producing premultiplied BGRA pixels for layered windows.
 #[derive(Debug, Clone)]
 pub struct SoftwareRasterizer {
     sprites: [SpriteMask; SPRITE_COUNT],
     halos: [SpriteMask; SPRITE_COUNT],
     frost_cache: frost::CornerFrostCache,
+    tile_mask_scratch: Vec<u64>,
+    drift_smooth_scratch: Vec<f32>,
 }
 
 impl Default for SoftwareRasterizer {
@@ -42,6 +46,8 @@ impl SoftwareRasterizer {
             sprites,
             halos,
             frost_cache: frost::CornerFrostCache::default(),
+            tile_mask_scratch: Vec::new(),
+            drift_smooth_scratch: Vec::new(),
         }
     }
 
@@ -125,10 +131,10 @@ impl SoftwareRasterizer {
         } else {
             (0.0f32, 1.0f32)
         };
-        let dtx_dx = cos_a * tex_scale;
-        let dty_dx = sin_a * tex_scale;
-        let odtx_dx = cos_a * outer_tex_scale;
-        let odty_dx = sin_a * outer_tex_scale;
+        let dtx_dx_fp = (cos_a * tex_scale * 65536.0) as i32;
+        let dty_dx_fp = (sin_a * tex_scale * 65536.0) as i32;
+        let odtx_dx_fp = (cos_a * outer_tex_scale * 65536.0) as i32;
+        let odty_dx_fp = (sin_a * outer_tex_scale * 65536.0) as i32;
 
         let sdx_f32 = shadow_dx as f32;
         let sdy_f32 = shadow_dy as f32;
@@ -136,8 +142,8 @@ impl SoftwareRasterizer {
         let sdy_inv = sdy_f32 * inv_diam;
         let sdy_outer_inv = sdy_f32 * outer_inv_diam;
 
-        let sh_dtx = (-sdx_f32 * cos_a + sdy_f32 * sin_a) * tex_scale;
-        let sh_dty = (-sdx_f32 * sin_a - sdy_f32 * cos_a) * tex_scale;
+        let sh_dtx_fp = (((-sdx_f32 * cos_a + sdy_f32 * sin_a) * tex_scale) * 65536.0) as i32;
+        let sh_dty_fp = (((-sdx_f32 * sin_a - sdy_f32 * cos_a) * tex_scale) * 65536.0) as i32;
 
         let start_x = cx0 as f32 + 0.5;
         let start_du = (start_x - cx_f32) * inv_diam;
@@ -157,8 +163,10 @@ impl SoftwareRasterizer {
             let fill_row_in = (-0.5..0.5).contains(&dv_fill);
 
             let mut du_fill = start_du;
-            let mut tx = (start_du * cos_a - dv_fill * sin_a) * (SPRITE_SIZE as f32) + 15.5;
-            let mut ty = (start_du * sin_a + dv_fill * cos_a) * (SPRITE_SIZE as f32) + 15.5;
+            let mut tx_fp = (((start_du * cos_a - dv_fill * sin_a) * (SPRITE_SIZE as f32) + 15.5)
+                * 65536.0) as i32;
+            let mut ty_fp = (((start_du * sin_a + dv_fill * cos_a) * (SPRITE_SIZE as f32) + 15.5)
+                * 65536.0) as i32;
             let mut dir_t = start_du * 0.65 + dv_fill * 0.95 + 0.5;
 
             let row_offset = (ly as usize) * target.stride;
@@ -171,13 +179,17 @@ impl SoftwareRasterizer {
                 }
                 for lx in cx0..cx1 {
                     let fill_mask = if fill_row_in && (-0.5..0.5).contains(&du_fill) {
-                        sample_sprite_bilinear_texel(sprite, tx, ty)
+                        sample_sprite_bilinear_fp16(sprite, tx_fp, ty_fp)
                     } else {
                         0
                     };
                     let du_sh = du_fill - sdx_inv;
                     let shadow_mask = if sh_row_in && (-0.5..0.5).contains(&du_sh) {
-                        sample_sprite_bilinear_texel(sprite, tx + sh_dtx, ty + sh_dty)
+                        sample_sprite_bilinear_fp16(
+                            sprite,
+                            tx_fp.wrapping_add(sh_dtx_fp),
+                            ty_fp.wrapping_add(sh_dty_fp),
+                        )
                     } else {
                         0
                     };
@@ -219,27 +231,29 @@ impl SoftwareRasterizer {
                     }
 
                     du_fill += inv_diam;
-                    tx += dtx_dx;
-                    ty += dty_dx;
+                    tx_fp = tx_fp.wrapping_add(dtx_dx_fp);
+                    ty_fp = ty_fp.wrapping_add(dty_dx_fp);
                     dir_t += dir_dt_dx;
                 }
             } else {
                 let dv_sh_outer = (py - cy_f32) * outer_inv_diam - sdy_outer_inv;
                 let sh_row_in = (-0.5..0.5).contains(&dv_sh_outer);
                 let mut du_sh_outer = start_du_outer;
-                let mut otx =
-                    (start_du_outer * cos_a - dv_sh_outer * sin_a) * (SPRITE_SIZE as f32) + 15.5;
-                let mut oty =
-                    (start_du_outer * sin_a + dv_sh_outer * cos_a) * (SPRITE_SIZE as f32) + 15.5;
+                let mut otx_fp =
+                    (((start_du_outer * cos_a - dv_sh_outer * sin_a) * (SPRITE_SIZE as f32) + 15.5)
+                        * 65536.0) as i32;
+                let mut oty_fp =
+                    (((start_du_outer * sin_a + dv_sh_outer * cos_a) * (SPRITE_SIZE as f32) + 15.5)
+                        * 65536.0) as i32;
 
                 for lx in cx0..cx1 {
                     let fill_mask = if fill_row_in && (-0.5..0.5).contains(&du_fill) {
-                        sample_sprite_bilinear_texel(sprite, tx, ty)
+                        sample_sprite_bilinear_fp16(sprite, tx_fp, ty_fp)
                     } else {
                         0
                     };
                     let shadow_mask = if sh_row_in && (-0.5..0.5).contains(&du_sh_outer) {
-                        sample_sprite_bilinear_texel(halo_sprite, otx, oty)
+                        sample_sprite_bilinear_fp16(halo_sprite, otx_fp, oty_fp)
                     } else {
                         0
                     };
@@ -281,30 +295,23 @@ impl SoftwareRasterizer {
                     }
 
                     du_fill += inv_diam;
-                    tx += dtx_dx;
-                    ty += dty_dx;
+                    tx_fp = tx_fp.wrapping_add(dtx_dx_fp);
+                    ty_fp = ty_fp.wrapping_add(dty_dx_fp);
                     dir_t += dir_dt_dx;
                     du_sh_outer += outer_inv_diam;
-                    otx += odtx_dx;
-                    oty += odty_dx;
+                    otx_fp = otx_fp.wrapping_add(odtx_dx_fp);
+                    oty_fp = oty_fp.wrapping_add(odty_dx_fp);
                 }
             }
         }
     }
 
-    fn draw_primitives(&mut self, frame: Frame<'_>, target: &mut BgraTarget<'_>) {
+    fn draw_dynamic_primitives(&mut self, frame: Frame<'_>, target: &mut BgraTarget<'_>) {
         let ui_scale = if frame.ui_scale.is_finite() {
             frame.ui_scale.clamp(0.75, 2.5)
         } else {
             1.0
         };
-        frost::draw_corner_frost_cached(
-            target,
-            frame.frost_vignette,
-            ui_scale,
-            frame.theme,
-            &mut self.frost_cache,
-        );
         for flake in frame.flakes {
             if flake.depth == DepthLayer::Far {
                 self.draw_flake(flake, frame.theme, target);
@@ -318,7 +325,13 @@ impl SoftwareRasterizer {
         }
         for (idx, drift) in frame.drifts.iter().enumerate() {
             if let Some(heights) = frame.drift_heights(drift) {
-                drift::draw_sculpted_drift_with_theme(drift, heights, frame.theme, target);
+                drift::draw_sculpted_drift_with_scratch(
+                    drift,
+                    heights,
+                    frame.theme,
+                    target,
+                    &mut self.drift_smooth_scratch,
+                );
                 drift::draw_drift_bezel_overhang_clamped(
                     drift,
                     heights,
@@ -344,66 +357,270 @@ impl SoftwareRasterizer {
         }
     }
 
-    /// Rasterizes `frame` into `target`, skipping full-frame clears on sparse updates.
+    /// Rasterizes `frame` into `target` using 64x64 tile-grid dirty tracking and static corner-frost
+    /// retention, clearing only previously occupied tiles on incremental frames.
     ///
     /// Returns the changed screen-space rectangle when pixels were cleared or drawn,
     /// `Some(target.screen)` on the first draw or when `target.screen` changes, or `None`
-    /// when `target` is invalid or both the previous and current frames are empty on the same
-    /// target screen.
+    /// when `target` is invalid or both the previous and current frames have identical static frost
+    /// and zero dynamic primitives.
     pub fn draw_dirty(
         &mut self,
         frame: Frame<'_>,
         mut target: BgraTarget<'_>,
         dirty: &mut DirtyTracker,
     ) -> Option<Rect> {
-        let (_width, height, row_bytes) = validate_target(&target)?;
+        let (width, height, row_bytes) = validate_target(&target)?;
         let ui_scale = if frame.ui_scale.is_finite() {
             frame.ui_scale.clamp(0.75, 2.5)
         } else {
             1.0
         };
-        let current_dyn_bounds = dynamic_frame_bounds(frame, target.screen);
+        let target_w = i32::try_from(width).ok()?;
+        let target_h = i32::try_from(height).ok()?;
+        let tile_cols = ((target_w + DIRTY_TILE_SIZE - 1) / DIRTY_TILE_SIZE) as u16;
+        let tile_rows = ((target_h + DIRTY_TILE_SIZE - 1) / DIRTY_TILE_SIZE) as u16;
+        let total_tiles = usize::from(tile_cols) * usize::from(tile_rows);
+        let word_count = total_tiles.div_ceil(64);
+
+        let current_dyn_bounds = collect_dynamic_tiles_and_bounds(
+            frame,
+            target.screen,
+            tile_cols,
+            &mut self.tile_mask_scratch,
+        );
+        debug_assert_eq!(self.tile_mask_scratch.len(), word_count);
+
         let frost_rects = frost::corner_frost_rects(target.screen, frame.frost_vignette, ui_scale);
         let has_frost = frost_rects.iter().any(|r| !r.is_empty());
-        let has_content = current_dyn_bounds.is_some() || has_frost;
+        let frost_key = (
+            ui_scale.to_bits(),
+            theme_id(frame.theme),
+            frost::intensity_to_u16(frame.frost_vignette),
+        );
 
-        if dirty.last_screen != Some(target.screen) {
+        let layout_changed = dirty.last_screen != Some(target.screen)
+            || dirty.tile_cols != tile_cols
+            || dirty.tile_rows != tile_rows
+            || dirty.prev_tiles.len() != word_count;
+
+        if layout_changed {
             for y in 0..height {
                 let start = y * target.stride;
                 target.bytes[start..start + row_bytes].fill(0);
             }
-            if has_content {
-                self.draw_primitives(frame, &mut target);
+            if has_frost {
+                frost::copy_corner_frost_cached_onto_zeroed(
+                    &mut target,
+                    frame.frost_vignette,
+                    ui_scale,
+                    frame.theme,
+                    &mut self.frost_cache,
+                );
+            }
+            if current_dyn_bounds.is_some() {
+                self.draw_dynamic_primitives(frame, &mut target);
             }
             dirty.last_screen = Some(target.screen);
             dirty.last_bounds = current_dyn_bounds;
             dirty.last_frost_rects = frost_rects;
+            dirty.last_frost_key = Some(frost_key);
+            dirty.tile_cols = tile_cols;
+            dirty.tile_rows = tile_rows;
+            dirty.prev_tiles.clear();
+            dirty.prev_tiles.extend_from_slice(&self.tile_mask_scratch);
             return Some(target.screen);
         }
 
-        if let Some(prev) = dirty.last_bounds {
-            clear_screen_rect(&mut target, prev);
-        }
-        for prev_frost in dirty.last_frost_rects {
-            if !prev_frost.is_empty() {
-                clear_screen_rect(&mut target, prev_frost);
+        let frost_changed =
+            dirty.last_frost_key != Some(frost_key) || dirty.last_frost_rects != frost_rects;
+
+        clear_marked_tiles(
+            &mut target,
+            &dirty.prev_tiles,
+            tile_cols,
+            tile_rows,
+            (!frost_changed && has_frost).then_some(FrostRestoreParams {
+                intensity: frame.frost_vignette,
+                ui_scale,
+                theme: frame.theme,
+                cache: &mut self.frost_cache,
+            }),
+        );
+
+        if frost_changed {
+            for prev_frost in dirty.last_frost_rects {
+                if !prev_frost.is_empty() {
+                    clear_screen_rect(&mut target, prev_frost);
+                }
+            }
+            for new_frost in frost_rects {
+                if !new_frost.is_empty() {
+                    clear_screen_rect(&mut target, new_frost);
+                }
+            }
+            if has_frost {
+                frost::copy_corner_frost_cached_onto_zeroed(
+                    &mut target,
+                    frame.frost_vignette,
+                    ui_scale,
+                    frame.theme,
+                    &mut self.frost_cache,
+                );
             }
         }
 
-        if has_content {
-            self.draw_primitives(frame, &mut target);
+        if current_dyn_bounds.is_some() {
+            self.draw_dynamic_primitives(frame, &mut target);
         }
 
         let mut changed = union_rects(dirty.last_bounds, current_dyn_bounds);
-        for rect in dirty.last_frost_rects.into_iter().chain(frost_rects) {
-            if !rect.is_empty() {
-                expand_bounds(&mut changed, Some(rect));
+        if frost_changed {
+            for rect in dirty.last_frost_rects.into_iter().chain(frost_rects) {
+                if !rect.is_empty() {
+                    expand_bounds(&mut changed, Some(rect));
+                }
             }
         }
+
         dirty.last_bounds = current_dyn_bounds;
         dirty.last_frost_rects = frost_rects;
+        dirty.last_frost_key = Some(frost_key);
+        dirty.prev_tiles.copy_from_slice(&self.tile_mask_scratch);
         changed
     }
+}
+
+const fn theme_id(theme: WinterTheme) -> u8 {
+    match theme {
+        WinterTheme::ClassicFrost => 0,
+        WinterTheme::ArcticAurora => 1,
+        WinterTheme::MoonlitSilver => 2,
+        WinterTheme::CozyHearth => 3,
+        WinterTheme::HolidaySparkle => 4,
+    }
+}
+
+struct FrostRestoreParams<'a> {
+    intensity: f32,
+    ui_scale: f32,
+    theme: WinterTheme,
+    cache: &'a mut frost::CornerFrostCache,
+}
+
+fn clear_marked_tiles(
+    target: &mut BgraTarget<'_>,
+    tile_mask: &[u64],
+    tile_cols: u16,
+    tile_rows: u16,
+    mut restore_frost: Option<FrostRestoreParams<'_>>,
+) {
+    let target_w = target.screen.width();
+    let target_h = target.screen.height();
+    let cols = usize::from(tile_cols);
+    let rows = usize::from(tile_rows);
+
+    for ty in 0..rows {
+        let row_base = ty * cols;
+        let ly0 = (ty as i32) * DIRTY_TILE_SIZE;
+        let ly1 = (ly0 + DIRTY_TILE_SIZE).min(target_h);
+        if ly1 <= ly0 {
+            continue;
+        }
+
+        let mut tx = 0usize;
+        while tx < cols {
+            let idx = row_base + tx;
+            if (tile_mask[idx >> 6] & (1u64 << (idx & 63))) == 0 {
+                tx += 1;
+                continue;
+            }
+            let tx0 = tx;
+            tx += 1;
+            while tx < cols {
+                let next_idx = row_base + tx;
+                if (tile_mask[next_idx >> 6] & (1u64 << (next_idx & 63))) == 0 {
+                    break;
+                }
+                tx += 1;
+            }
+            let lx0 = (tx0 as i32) * DIRTY_TILE_SIZE;
+            let lx1 = ((tx as i32) * DIRTY_TILE_SIZE).min(target_w);
+            if lx1 <= lx0 {
+                continue;
+            }
+
+            let byte_x0 = (lx0 as usize) * 4;
+            let clear_bytes = ((lx1 - lx0) as usize) * 4;
+            for ly in (ly0 as usize)..(ly1 as usize) {
+                let start = ly * target.stride + byte_x0;
+                target.bytes[start..start + clear_bytes].fill(0);
+            }
+
+            if let Some(params) = restore_frost.as_mut() {
+                frost::copy_corner_frost_clipped_onto_zeroed(
+                    target,
+                    Rect::new(lx0, ly0, lx1, ly1),
+                    params.intensity,
+                    params.ui_scale,
+                    params.theme,
+                    params.cache,
+                );
+            }
+        }
+    }
+}
+
+#[inline]
+fn mark_local_rect(
+    screen: Rect,
+    tile_cols: u16,
+    out_mask: &mut [u64],
+    cx0: i32,
+    cy0: i32,
+    cx1: i32,
+    cy1: i32,
+) -> Option<Rect> {
+    let clipped = local_i32_to_screen_rect(screen, cx0, cy0, cx1, cy1)?;
+    let lx0 = clipped.left - screen.left;
+    let ly0 = clipped.top - screen.top;
+    let lx1 = clipped.right - screen.left;
+    let ly1 = clipped.bottom - screen.top;
+    let tx0 = (lx0 / DIRTY_TILE_SIZE) as usize;
+    let tx1 = ((lx1 - 1) / DIRTY_TILE_SIZE) as usize;
+    let ty0 = (ly0 / DIRTY_TILE_SIZE) as usize;
+    let ty1 = ((ly1 - 1) / DIRTY_TILE_SIZE) as usize;
+    let cols = usize::from(tile_cols);
+    for ty in ty0..=ty1 {
+        let row_base = ty * cols;
+        for tx in tx0..=tx1 {
+            let idx = row_base + tx;
+            out_mask[idx >> 6] |= 1u64 << (idx & 63);
+        }
+    }
+    Some(clipped)
+}
+
+#[inline]
+fn mark_local_f64_rect(
+    screen: Rect,
+    tile_cols: u16,
+    out_mask: &mut [u64],
+    lx0: f64,
+    ly0: f64,
+    lx1: f64,
+    ly1: f64,
+) -> Option<Rect> {
+    if !lx0.is_finite() || !ly0.is_finite() || !lx1.is_finite() || !ly1.is_finite() {
+        return None;
+    }
+    let target_w = f64::from(screen.width());
+    let target_h = f64::from(screen.height());
+    let cx0 = lx0.floor().clamp(0.0, target_w) as i32;
+    let cy0 = ly0.floor().clamp(0.0, target_h) as i32;
+    let cx1 = lx1.ceil().clamp(0.0, target_w) as i32;
+    let cy1 = ly1.ceil().clamp(0.0, target_h) as i32;
+    mark_local_rect(screen, tile_cols, out_mask, cx0, cy0, cx1, cy1)
 }
 
 fn clear_screen_rect(target: &mut BgraTarget<'_>, rect: Rect) {
@@ -453,20 +670,6 @@ fn local_i32_to_screen_rect(screen: Rect, lx0: i32, ly0: i32, lx1: i32, ly1: i32
 }
 
 #[inline]
-fn clip_local_f64_rect(screen: Rect, lx0: f64, ly0: f64, lx1: f64, ly1: f64) -> Option<Rect> {
-    if !lx0.is_finite() || !ly0.is_finite() || !lx1.is_finite() || !ly1.is_finite() {
-        return None;
-    }
-    let target_w = f64::from(screen.width());
-    let target_h = f64::from(screen.height());
-    let cx0 = lx0.floor().clamp(0.0, target_w) as i32;
-    let cy0 = ly0.floor().clamp(0.0, target_h) as i32;
-    let cx1 = lx1.ceil().clamp(0.0, target_w) as i32;
-    let cy1 = ly1.ceil().clamp(0.0, target_h) as i32;
-    local_i32_to_screen_rect(screen, cx0, cy0, cx1, cy1)
-}
-
-#[inline]
 fn union_rects(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
     match (a, b) {
         (Some(r1), Some(r2)) => Some(Rect::new(
@@ -485,10 +688,21 @@ fn expand_bounds(acc: &mut Option<Rect>, candidate: Option<Rect>) {
     *acc = union_rects(*acc, candidate);
 }
 
-fn dynamic_frame_bounds(frame: Frame<'_>, screen: Rect) -> Option<Rect> {
+fn collect_dynamic_tiles_and_bounds(
+    frame: Frame<'_>,
+    screen: Rect,
+    tile_cols: u16,
+    out_mask: &mut Vec<u64>,
+) -> Option<Rect> {
     if screen.is_empty() {
+        out_mask.clear();
         return None;
     }
+    let tile_rows = ((screen.height() + DIRTY_TILE_SIZE - 1) / DIRTY_TILE_SIZE) as u16;
+    let word_count = (usize::from(tile_cols) * usize::from(tile_rows)).div_ceil(64);
+    out_mask.clear();
+    out_mask.resize(word_count, 0);
+
     let screen_left = f64::from(screen.left);
     let screen_top = f64::from(screen.top);
     let target_w = i64::from(screen.width());
@@ -514,15 +728,17 @@ fn dynamic_frame_bounds(frame: Frame<'_>, screen: Rect) -> Option<Rect> {
         let local_cx = f64::from(ic.x) - screen_left;
         let local_top = f64::from(ic.root_y) - screen_top;
         let root_half = (f64::from(ic.root_width) * 0.5).max(0.5);
-        let max_half = root_half * 1.08 + 1.5;
+        let max_half = root_half * 1.08 + 2.5;
         expand_bounds(
             &mut bounds,
-            clip_local_f64_rect(
+            mark_local_f64_rect(
                 screen,
+                tile_cols,
+                out_mask,
                 local_cx - max_half,
-                local_top,
+                local_top - 1.0,
                 local_cx + max_half,
-                local_top + f64::from(ic.length),
+                local_top + f64::from(ic.length) + 2.0,
             ),
         );
     }
@@ -543,11 +759,13 @@ fn dynamic_frame_bounds(frame: Frame<'_>, screen: Rect) -> Option<Rect> {
         let local_cy = f64::from(shard.y) - screen_top;
         let half_len = (f64::from(shard.length) * 0.5).max(0.5);
         let half_wid = (f64::from(shard.width) * 0.5).max(0.5);
-        let bound_r = half_len.hypot(half_wid) + 1.5;
+        let bound_r = half_len.hypot(half_wid) + 2.5;
         expand_bounds(
             &mut bounds,
-            clip_local_f64_rect(
+            mark_local_f64_rect(
                 screen,
+                tile_cols,
+                out_mask,
                 local_cx - bound_r,
                 local_cy - bound_r,
                 local_cx + bound_r,
@@ -585,7 +803,7 @@ fn dynamic_frame_bounds(frame: Frame<'_>, screen: Rect) -> Option<Rect> {
             (i64::from(drift.y) + overhang_pad - i64::from(screen.top)).clamp(0, target_h) as i32;
         expand_bounds(
             &mut bounds,
-            local_i32_to_screen_rect(screen, lx0, ly0, lx1, ly1),
+            mark_local_rect(screen, tile_cols, out_mask, lx0, ly0, lx1, ly1),
         );
     }
 
@@ -605,11 +823,13 @@ fn dynamic_frame_bounds(frame: Frame<'_>, screen: Rect) -> Option<Rect> {
         let local_cy = f64::from(clump.y) - screen_top;
         let r = f64::from(clump.radius).max(0.5);
         let st = f64::from(clump.stretch).clamp(0.1, 8.0);
-        let half = r * st.max(1.0) + 1.0;
+        let half = r * st.max(1.0) + 2.5;
         expand_bounds(
             &mut bounds,
-            clip_local_f64_rect(
+            mark_local_f64_rect(
                 screen,
+                tile_cols,
+                out_mask,
                 local_cx - half,
                 local_cy - half,
                 local_cx + half,
@@ -631,11 +851,13 @@ fn dynamic_frame_bounds(frame: Frame<'_>, screen: Rect) -> Option<Rect> {
         let local_y = f64::from(plow.baseline_y) - screen_top;
         expand_bounds(
             &mut bounds,
-            clip_local_f64_rect(
+            mark_local_f64_rect(
                 screen,
-                local_x - 36.0 * scale - 1.0,
-                local_y - 30.0 * scale - 1.0,
-                local_x + 36.0 * scale + 1.0,
+                tile_cols,
+                out_mask,
+                local_x - 38.0 * scale - 2.0,
+                local_y - 32.0 * scale - 2.0,
+                local_x + 38.0 * scale + 2.0,
                 local_y + 2.0,
             ),
         );
@@ -662,12 +884,14 @@ fn dynamic_frame_bounds(frame: Frame<'_>, screen: Rect) -> Option<Rect> {
         let max_r = r0.max(r1).max(r2);
         let local_x = f64::from(snowman.x) - screen_left;
         let local_y = f64::from(snowman.baseline_y) - screen_top;
-        let half_w = (max_r * 3.0 + 4.0) * scale + 1.0;
-        let top_h = ((r0 + r1 + r2) * 3.0 + 16.0) * scale + 1.0;
+        let half_w = (max_r * 3.2 + 6.0) * scale + 2.0;
+        let top_h = ((r0 + r1 + r2) * 3.0 + 18.0) * scale + 2.0;
         expand_bounds(
             &mut bounds,
-            clip_local_f64_rect(
+            mark_local_f64_rect(
                 screen,
+                tile_cols,
+                out_mask,
                 local_x - half_w,
                 local_y - top_h,
                 local_x + half_w,
@@ -690,10 +914,12 @@ fn dynamic_frame_bounds(frame: Frame<'_>, screen: Rect) -> Option<Rect> {
         let r = f64::from(flake.radius).max(0.5);
         expand_bounds(
             &mut bounds,
-            clip_local_f64_rect(
+            mark_local_f64_rect(
                 screen,
-                local_x - r - 1.0,
-                local_y - r - 1.0,
+                tile_cols,
+                out_mask,
+                local_x - r - 2.0,
+                local_y - r - 2.0,
                 local_x + r + 2.0,
                 local_y + r + 2.0,
             ),
@@ -715,7 +941,19 @@ impl Rasterizer for SoftwareRasterizer {
             target.bytes[start..start + row_bytes].fill(0);
         }
 
-        self.draw_primitives(frame, &mut target);
+        let ui_scale = if frame.ui_scale.is_finite() {
+            frame.ui_scale.clamp(0.75, 2.5)
+        } else {
+            1.0
+        };
+        frost::copy_corner_frost_cached_onto_zeroed(
+            &mut target,
+            frame.frost_vignette,
+            ui_scale,
+            frame.theme,
+            &mut self.frost_cache,
+        );
+        self.draw_dynamic_primitives(frame, &mut target);
     }
 
     fn draw_tracked(
@@ -725,6 +963,15 @@ impl Rasterizer for SoftwareRasterizer {
         dirty: &mut DirtyRegionState,
     ) -> bool {
         self.draw_dirty(frame, target, dirty).is_some()
+    }
+
+    fn draw_tracked_rect(
+        &mut self,
+        frame: Frame<'_>,
+        target: BgraTarget<'_>,
+        dirty: &mut DirtyRegionState,
+    ) -> Option<Rect> {
+        self.draw_dirty(frame, target, dirty)
     }
 }
 
@@ -1680,7 +1927,7 @@ mod tests {
         assert_eq!(r7, Some(resized_screen));
 
         // Verify invalid target returns None without mutating buffer or dirty tracker.
-        let prev_dirty = dirty;
+        let prev_dirty = dirty.clone();
         let mut tiny = [0xAAu8; 4];
         let invalid_res = raster.draw_dirty(
             frame_a,
@@ -2101,7 +2348,7 @@ mod tests {
             ..Frame::empty()
         };
 
-        let mut dirty_probe = dirty;
+        let mut dirty_probe = dirty.clone();
         let _ = raster.draw_dirty(
             frame_b,
             BgraTarget {
@@ -2547,5 +2794,91 @@ mod tests {
                 "expected >= 90% of seeded Mid flakes to have >= 12 adjacent luma delta on {bg_name}, got {legible_count}/20"
             );
         }
+    }
+
+    #[test]
+    fn draw_dirty_retains_static_frost_and_matches_draw_when_flake_crosses_corner_frost() {
+        use super::DirtyTracker;
+        use wf_core::{DepthLayer, WinterTheme};
+
+        let mut raster = SoftwareRasterizer::new();
+        let mut dirty = DirtyTracker::default();
+        let screen = Rect::new(0, 0, 320, 180);
+        let stride = 320 * 4 + 8;
+        let mut dirty_bytes = vec![0u8; 180 * stride];
+        let mut full_bytes = vec![0u8; 180 * stride];
+
+        // Step flake into top-left corner frost, across tile seams, and outside corner frost.
+        let positions = [
+            Some((18.0_f32, 18.0_f32)),
+            Some((62.0_f32, 24.0_f32)),
+            Some((140.0_f32, 90.0_f32)),
+            None,
+        ];
+        for pos in positions {
+            let flakes = pos
+                .map(|(x, y)| {
+                    vec![Flake {
+                        x,
+                        y,
+                        radius: 4.5,
+                        sprite: 2,
+                        alpha: 230,
+                        depth: DepthLayer::Near,
+                        rotation_rad: 0.4,
+                        flutter_phase_rad: 0.2,
+                    }]
+                })
+                .unwrap_or_default();
+            let frame = Frame {
+                flakes: &flakes,
+                frost_vignette: 0.65,
+                ui_scale: 1.5,
+                theme: WinterTheme::ClassicFrost,
+                ..Frame::empty()
+            };
+            let dirty_rect = raster.draw_dirty(
+                frame,
+                BgraTarget {
+                    screen,
+                    stride,
+                    bytes: &mut dirty_bytes,
+                },
+                &mut dirty,
+            );
+            assert!(dirty_rect.is_some());
+
+            full_bytes.fill(0);
+            raster.draw(
+                frame,
+                BgraTarget {
+                    screen,
+                    stride,
+                    bytes: &mut full_bytes,
+                },
+            );
+            assert_eq!(dirty_bytes, full_bytes);
+        }
+
+        // Subsequent static-frost-only frame with zero dynamic primitives must skip cleanly.
+        let static_only = Frame {
+            frost_vignette: 0.65,
+            ui_scale: 1.5,
+            theme: WinterTheme::ClassicFrost,
+            ..Frame::empty()
+        };
+        assert_eq!(
+            raster.draw_dirty(
+                static_only,
+                BgraTarget {
+                    screen,
+                    stride,
+                    bytes: &mut dirty_bytes,
+                },
+                &mut dirty,
+            ),
+            None
+        );
+        assert_eq!(dirty_bytes, full_bytes);
     }
 }

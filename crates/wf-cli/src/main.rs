@@ -243,6 +243,7 @@ pub(crate) struct BenchReport {
     pub frames: usize,
     pub width: i32,
     pub height: i32,
+    pub scale: f32,
     pub sim_p50_ms: f64,
     pub sim_p95_ms: f64,
     pub full_p50_ms: f64,
@@ -268,11 +269,16 @@ fn run_benchmark(
     height: i32,
     frames: usize,
     preset: WeatherPreset,
+    scale: f32,
     warmup_frames: usize,
 ) -> Result<BenchReport, String> {
     if width <= 0 || height <= 0 || frames == 0 {
         return Err("width, height, and frames must all be positive".to_string());
     }
+    if !scale.is_finite() {
+        return Err("--scale must be finite".to_string());
+    }
+    let clamped_scale = scale.clamp(0.75, 2.5);
     let w_usize = usize::try_from(width).map_err(|_| "width overflow".to_string())?;
     let h_usize = usize::try_from(height).map_err(|_| "height overflow".to_string())?;
     let stride = w_usize
@@ -285,6 +291,8 @@ fn run_benchmark(
     let screen = Rect::new(0, 0, width, height);
     let mut sim = Simulation::new(0x0057_4631);
     sim.set_monitor_bottom_fallback(true);
+    sim.set_display_scale(clamped_scale);
+    sim.set_monitor_scales(vec![(screen, clamped_scale)]);
     let _ = sim.apply_command(Command::SetPreset(preset));
     let scene = build_scenario_scene(Scenario::FullShowcase, screen);
     sim.apply_scene(scene);
@@ -345,6 +353,7 @@ fn run_benchmark(
         frames,
         width,
         height,
+        scale: clamped_scale,
         sim_p50_ms,
         sim_p95_ms,
         full_p50_ms,
@@ -1148,6 +1157,7 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             let mut height = 2160i32;
             let mut frames = 120usize;
             let mut preset = WeatherPreset::Blizzard;
+            let mut scale_arg: Option<f32> = None;
 
             let mut idx = 1usize;
             while idx < args.len() {
@@ -1187,18 +1197,23 @@ fn run_cli(args: &[String]) -> Result<(), String> {
                         preset = WeatherPreset::from_id(val)
                             .ok_or_else(|| format!("unknown preset '{val}'"))?;
                     }
+                    "--scale" => {
+                        scale_arg = Some(parse_finite_f32_arg(args, &mut idx, "--scale")?);
+                    }
                     other => return Err(format!("unknown bench flag: {other}")),
                 }
                 idx += 1;
             }
 
-            let report = run_benchmark(width, height, frames, preset, 180)?;
+            let scale = scale_arg.unwrap_or(if width >= 3000 { 2.0 } else { 1.0 });
+            let report = run_benchmark(width, height, frames, preset, scale, 180)?;
             println!(
-                "bench {}x{} ({} frames, preset={}):\n  sim:   p50={:.3}ms  p95={:.3}ms\n  full:  p50={:.3}ms  p95={:.3}ms  max={:.3}ms\n  dirty: p50={:.3}ms  p95={:.3}ms  max={:.3}ms",
+                "bench {}x{} ({} frames, preset={}, scale={:.2}):\n  sim:   p50={:.3}ms  p95={:.3}ms\n  full:  p50={:.3}ms  p95={:.3}ms  max={:.3}ms\n  dirty: p50={:.3}ms  p95={:.3}ms  max={:.3}ms",
                 report.width,
                 report.height,
                 report.frames,
                 preset.id(),
+                report.scale,
                 report.sim_p50_ms,
                 report.sim_p95_ms,
                 report.full_p50_ms,
@@ -1445,11 +1460,12 @@ mod tests {
 
     #[test]
     fn benchmark_reports_finite_non_negative_timings_and_validates_inputs() {
-        let report = run_benchmark(320, 180, 8, WeatherPreset::WinterStorm, 30)
+        let report = run_benchmark(320, 180, 8, WeatherPreset::WinterStorm, 1.0, 30)
             .expect("benchmark should succeed");
         assert_eq!(report.frames, 8);
         assert_eq!(report.width, 320);
         assert_eq!(report.height, 180);
+        assert!((report.scale - 1.0).abs() <= f32::EPSILON);
 
         for t in [
             report.sim_p50_ms,
@@ -1464,9 +1480,13 @@ mod tests {
             assert!(t.is_finite() && t >= 0.0, "invalid timing {t}");
         }
 
-        assert!(run_benchmark(0, 180, 8, WeatherPreset::WinterStorm, 10).is_err());
-        assert!(run_benchmark(320, 0, 8, WeatherPreset::WinterStorm, 10).is_err());
-        assert!(run_benchmark(320, 180, 0, WeatherPreset::WinterStorm, 10).is_err());
+        let hidpi = run_benchmark(320, 180, 6, WeatherPreset::WinterStorm, 2.0, 20)
+            .expect("2.0x HiDPI benchmark should succeed");
+        assert!((hidpi.scale - 2.0).abs() <= f32::EPSILON);
+
+        assert!(run_benchmark(0, 180, 8, WeatherPreset::WinterStorm, 1.0, 10).is_err());
+        assert!(run_benchmark(320, 0, 8, WeatherPreset::WinterStorm, 1.0, 10).is_err());
+        assert!(run_benchmark(320, 180, 0, WeatherPreset::WinterStorm, 1.0, 10).is_err());
     }
 
     #[test]

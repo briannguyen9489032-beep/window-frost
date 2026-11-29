@@ -181,6 +181,45 @@ pub(crate) fn sample_sprite_bilinear_texel(sprite: &SpriteMask, sx: f32, sy: f32
     }
 }
 
+/// Samples a `32x32` alpha mask with 16.16 fixed-point texel coordinates.
+#[inline(always)]
+pub(crate) fn sample_sprite_bilinear_fp16(sprite: &SpriteMask, sx_fp: i32, sy_fp: i32) -> u8 {
+    let x0 = (sx_fp >> 16) as isize;
+    let y0 = (sy_fp >> 16) as isize;
+    if (x0 as usize) < (SPRITE_SIZE - 1) && (y0 as usize) < (SPRITE_SIZE - 1) {
+        let fx = ((sx_fp >> 8) & 0xFF) as u32;
+        let fy = ((sy_fp >> 8) & 0xFF) as u32;
+        let inv_fx = 256 - fx;
+        let inv_fy = 256 - fy;
+        let row0 = (y0 as usize) * SPRITE_SIZE + (x0 as usize);
+        let row1 = row0 + SPRITE_SIZE;
+        let c00 = u32::from(sprite[row0]);
+        let c10 = u32::from(sprite[row0 + 1]);
+        let c01 = u32::from(sprite[row1]);
+        let c11 = u32::from(sprite[row1 + 1]);
+        let top = c00 * inv_fx + c10 * fx;
+        let bot = c01 * inv_fx + c11 * fx;
+        ((top * inv_fy + bot * fy + 32_768) >> 16) as u8
+    } else if x0 >= -1 && y0 >= -1 && x0 < SPRITE_SIZE as isize && y0 < SPRITE_SIZE as isize {
+        let fx = ((sx_fp >> 8) & 0xFF) as u32;
+        let fy = ((sy_fp >> 8) & 0xFF) as u32;
+        let inv_fx = 256 - fx;
+        let inv_fy = 256 - fy;
+        let sample = |x: isize, y: isize| -> u32 {
+            if x < 0 || y < 0 || x >= SPRITE_SIZE as isize || y >= SPRITE_SIZE as isize {
+                0
+            } else {
+                u32::from(sprite[(y as usize) * SPRITE_SIZE + (x as usize)])
+            }
+        };
+        let top = sample(x0, y0) * inv_fx + sample(x0 + 1, y0) * fx;
+        let bot = sample(x0, y0 + 1) * inv_fx + sample(x0 + 1, y0 + 1) * fx;
+        ((top * inv_fy + bot * fy + 32_768) >> 16) as u8
+    } else {
+        0
+    }
+}
+
 /// Samples a `32x32` alpha mask with bilinear interpolation in normalized `[0, 1)` UV space.
 #[inline]
 pub(crate) fn sample_sprite_bilinear(sprite: &SpriteMask, u: f32, v: f32) -> u8 {

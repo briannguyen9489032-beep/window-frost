@@ -78,6 +78,21 @@ fn drift_palette(theme: WinterTheme) -> DriftPalette {
 }
 
 #[inline]
+fn lerp_rgb_f32(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let t = t.clamp(0.0, 1.0);
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+#[inline]
+fn to_f32_rgb(c: [f64; 3]) -> [f32; 3] {
+    [c[0] as f32, c[1] as f32, c[2] as f32]
+}
+
+#[inline]
 fn lerp_rgb(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
     let t = t.clamp(0.0, 1.0);
     [
@@ -88,7 +103,7 @@ fn lerp_rgb(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
 }
 
 #[inline]
-fn smoothstep(t: f64) -> f64 {
+fn smoothstep_f32(t: f32) -> f32 {
     let c = t.clamp(0.0, 1.0);
     c * c * (3.0 - 2.0 * c)
 }
@@ -145,6 +160,52 @@ pub fn draw_sculpted_drift_with_theme(
     theme: WinterTheme,
     target: &mut BgraTarget<'_>,
 ) {
+    let mut smooth_scratch = Vec::new();
+    draw_sculpted_drift_with_scratch(drift, heights, theme, target, &mut smooth_scratch);
+}
+
+#[inline]
+fn compute_smoothed_height_f32(heights: &[u8], col_idx: usize) -> f32 {
+    let raw_h = heights[col_idx];
+    if raw_h == 0 {
+        return 0.0;
+    }
+    let last_col = heights.len() - 1;
+    let h_m7 = f32::from(heights[col_idx.saturating_sub(7)]);
+    let h_m6 = f32::from(heights[col_idx.saturating_sub(6)]);
+    let h_m5 = f32::from(heights[col_idx.saturating_sub(5)]);
+    let h_m4 = f32::from(heights[col_idx.saturating_sub(4)]);
+    let h_m3 = f32::from(heights[col_idx.saturating_sub(3)]);
+    let h_m2 = f32::from(heights[col_idx.saturating_sub(2)]);
+    let h_m1 = f32::from(heights[col_idx.saturating_sub(1)]);
+    let center_h = f32::from(raw_h);
+    let h_p1 = f32::from(heights[(col_idx + 1).min(last_col)]);
+    let h_p2 = f32::from(heights[(col_idx + 2).min(last_col)]);
+    let h_p3 = f32::from(heights[(col_idx + 3).min(last_col)]);
+    let h_p4 = f32::from(heights[(col_idx + 4).min(last_col)]);
+    let h_p5 = f32::from(heights[(col_idx + 5).min(last_col)]);
+    let h_p6 = f32::from(heights[(col_idx + 6).min(last_col)]);
+    let h_p7 = f32::from(heights[(col_idx + 7).min(last_col)]);
+    (0.004 * (h_m7 + h_p7)
+        + 0.008 * (h_m6 + h_p6)
+        + 0.012 * (h_m5 + h_p5)
+        + 0.020 * (h_m4 + h_p4)
+        + 0.032 * (h_m3 + h_p3)
+        + 0.050 * (h_m2 + h_p2)
+        + 0.075 * (h_m1 + h_p1)
+        + 0.598 * center_h)
+        .clamp(0.0, center_h)
+}
+
+/// Renders a sculpted 3D snow drift reusing caller-owned `smooth_scratch` storage across frames
+/// and computing lighting slope from smoothed neighbor columns to prevent staircase striping.
+pub(crate) fn draw_sculpted_drift_with_scratch(
+    drift: &DriftSegment,
+    heights: &[u8],
+    theme: WinterTheme,
+    target: &mut BgraTarget<'_>,
+    smooth_scratch: &mut Vec<f32>,
+) {
     if heights.is_empty() {
         return;
     }
@@ -168,8 +229,26 @@ pub fn draw_sculpted_drift_with_theme(
         return;
     }
 
+    let col_start = (i64::from(local_x0) + screen_left - seg_x0) as usize;
+    let col_end = (i64::from(local_x1) + screen_left - seg_x0) as usize;
+    let pad_start = col_start.saturating_sub(3);
+    let pad_end = (col_end + 3).min(heights.len());
+    smooth_scratch.clear();
+    smooth_scratch.reserve(pad_end - pad_start);
+    for col_idx in pad_start..pad_end {
+        smooth_scratch.push(compute_smoothed_height_f32(heights, col_idx));
+    }
+    let scratch_len = smooth_scratch.len();
+
     let palette = drift_palette(theme);
-    let last_col = heights.len() - 1;
+    let crest = to_f32_rgb(palette.crest);
+    let upper = to_f32_rgb(palette.upper);
+    let lower = to_f32_rgb(palette.lower);
+    let base = to_f32_rgb(palette.base);
+    let rim = to_f32_rgb(palette.rim);
+    let sparkle_a_rgb = to_f32_rgb(palette.sparkle_a);
+    let sparkle_b_rgb = to_f32_rgb(palette.sparkle_b);
+
     for lx in local_x0..local_x1 {
         let world_x = i64::from(lx) + screen_left;
         let col_idx = (world_x - seg_x0) as usize;
@@ -178,38 +257,18 @@ pub fn draw_sculpted_drift_with_theme(
             continue;
         }
 
-        let h_m7 = f64::from(heights[col_idx.saturating_sub(7)]);
-        let h_m6 = f64::from(heights[col_idx.saturating_sub(6)]);
-        let h_m5 = f64::from(heights[col_idx.saturating_sub(5)]);
-        let h_m4 = f64::from(heights[col_idx.saturating_sub(4)]);
-        let h_m3 = f64::from(heights[col_idx.saturating_sub(3)]);
-        let h_m2 = f64::from(heights[col_idx.saturating_sub(2)]);
-        let h_m1 = f64::from(heights[col_idx.saturating_sub(1)]);
-        let center_h = f64::from(raw_h);
-        let h_p1 = f64::from(heights[(col_idx + 1).min(last_col)]);
-        let h_p2 = f64::from(heights[(col_idx + 2).min(last_col)]);
-        let h_p3 = f64::from(heights[(col_idx + 3).min(last_col)]);
-        let h_p4 = f64::from(heights[(col_idx + 4).min(last_col)]);
-        let h_p5 = f64::from(heights[(col_idx + 5).min(last_col)]);
-        let h_p6 = f64::from(heights[(col_idx + 6).min(last_col)]);
-        let h_p7 = f64::from(heights[(col_idx + 7).min(last_col)]);
-        let smooth_h = (0.004 * (h_m7 + h_p7)
-            + 0.008 * (h_m6 + h_p6)
-            + 0.012 * (h_m5 + h_p5)
-            + 0.020 * (h_m4 + h_p4)
-            + 0.032 * (h_m3 + h_p3)
-            + 0.050 * (h_m2 + h_p2)
-            + 0.075 * (h_m1 + h_p1)
-            + 0.598 * center_h)
-            .clamp(0.0, center_h);
+        let s_idx = col_idx - pad_start;
+        let smooth_h = smooth_scratch[s_idx];
         if smooth_h <= 0.0 {
             continue;
         }
-        let slope = ((h_p2 + h_p1) - (h_m1 + h_m2)) * 0.25;
-        let slope_lit = (slope / 2.2).clamp(-1.0, 1.0);
+        let s_left = smooth_scratch[s_idx.saturating_sub(3)];
+        let s_right = smooth_scratch[(s_idx + 3).min(scratch_len - 1)];
+        let slope = (s_right - s_left) * (1.0 / 6.0);
+        let slope_lit = (slope / 1.1).clamp(-1.0, 1.0);
 
         let min_allowed_y = base_y - i64::from(raw_h);
-        let top_f = (base_y as f64) - smooth_h;
+        let top_f = (base_y as f32) - smooth_h;
         let first_y = (top_f.floor() as i64).max(min_allowed_y);
         let y_start = first_y.clamp(0, target_h) as i32;
         let y_end = base_y.clamp(0, target_h) as i32;
@@ -218,68 +277,84 @@ pub fn draw_sculpted_drift_with_theme(
         }
 
         let col_x_byte = (lx as usize) * 4;
+        let base_y_f = base_y as f32;
+        let body_span = (smooth_h - 2.0).max(1.0);
+        let inv_body_span = 1.0 / body_span;
+        let contact1_base = if smooth_h >= 3.0 {
+            1.0
+        } else {
+            ((smooth_h - 1.0) * 0.5).clamp(0.15, 1.0)
+        };
+        let contact2_base = if smooth_h >= 3.5 {
+            0.55
+        } else {
+            0.55 * ((smooth_h - 2.0) / 1.5).clamp(0.0, 1.0)
+        };
+
         for ly in y_start..y_end {
             let ly_i64 = i64::from(ly);
-            let row_top = ly_i64 as f64;
-            let row_bot = (ly_i64 + 1) as f64;
-            let cov = (row_bot.min(base_y as f64) - row_top.max(top_f)).clamp(0.0, 1.0);
+            let row_top = ly_i64 as f32;
+            let row_bot = (ly_i64 + 1) as f32;
+            let cov = (row_bot.min(base_y_f) - row_top.max(top_f)).clamp(0.0, 1.0);
             if cov <= 0.0 {
                 continue;
             }
 
             let depth_from_crest = ((row_top + 0.5) - top_f).max(0.0);
             let dist_from_base = base_y - ly_i64;
+            if depth_from_crest >= 1.95 && dist_from_base >= 4 && cov >= 0.999 {
+                let body_t = smoothstep_f32((depth_from_crest - 1.5) * inv_body_span);
+                let mut rgb = lerp_rgb_f32(upper, lower, body_t);
+                if slope_lit > 0.0 {
+                    rgb = lerp_rgb_f32(rgb, crest, slope_lit * 0.22);
+                } else if slope_lit < 0.0 {
+                    rgb = lerp_rgb_f32(rgb, lower, (-slope_lit) * 0.26);
+                }
+                let r = rgb[0].round().clamp(0.0, 255.0) as u8;
+                let g = rgb[1].round().clamp(0.0, 255.0) as u8;
+                let b = rgb[2].round().clamp(0.0, 255.0) as u8;
+                let offset = (ly as usize) * target.stride + col_x_byte;
+                blend_premul_bgra(&mut target.bytes[offset..offset + 4], b, g, r, 248);
+                continue;
+            }
 
-            let crest_t = smoothstep((depth_from_crest - 0.5) / 1.4);
-            let body_span = (smooth_h - 2.0).max(1.0);
-            let body_t = smoothstep((depth_from_crest - 1.5) / body_span);
-            let body_rgb = lerp_rgb(palette.upper, palette.lower, body_t);
-            let mut rgb = lerp_rgb(palette.crest, body_rgb, crest_t);
+            let crest_t = smoothstep_f32((depth_from_crest - 0.5) / 1.4);
+            let body_t = smoothstep_f32((depth_from_crest - 1.5) * inv_body_span);
+            let body_rgb = lerp_rgb_f32(upper, lower, body_t);
+            let mut rgb = lerp_rgb_f32(crest, body_rgb, crest_t);
             if depth_from_crest < 0.95 {
                 let rim_strength = (1.0 - depth_from_crest / 0.95).clamp(0.0, 1.0) * 0.52;
-                rgb = lerp_rgb(rgb, palette.rim, rim_strength);
+                rgb = lerp_rgb_f32(rgb, rim, rim_strength);
             }
 
             let contact_weight = if dist_from_base == 1 {
-                if smooth_h >= 3.0 {
-                    1.0
-                } else {
-                    ((smooth_h - 1.0) / 2.0).clamp(0.15, 1.0)
-                }
+                contact1_base
             } else if dist_from_base == 2 {
-                if smooth_h >= 3.5 {
-                    0.55
-                } else {
-                    0.55 * ((smooth_h - 2.0) / 1.5).clamp(0.0, 1.0)
-                }
+                contact2_base
             } else if dist_from_base == 3 && smooth_h >= 6.0 {
                 0.22
             } else {
                 0.0
             };
             if slope_lit > 0.0 {
-                rgb = lerp_rgb(
-                    rgb,
-                    palette.crest,
-                    slope_lit * 0.22 * (1.0 - contact_weight * 0.7),
-                );
+                rgb = lerp_rgb_f32(rgb, crest, slope_lit * 0.22 * (1.0 - contact_weight * 0.7));
             } else if slope_lit < 0.0 {
-                rgb = lerp_rgb(
+                rgb = lerp_rgb_f32(
                     rgb,
-                    palette.lower,
+                    lower,
                     (-slope_lit) * 0.26 * (1.0 - contact_weight * 0.5),
                 );
             }
             if contact_weight > 0.0 {
-                rgb = lerp_rgb(rgb, palette.base, contact_weight);
+                rgb = lerp_rgb_f32(rgb, base, contact_weight);
             }
 
             let mut base_alpha = if depth_from_crest < 1.0 {
-                236.0
+                236.0_f32
             } else if dist_from_base == 1 {
-                244.0
+                244.0_f32
             } else {
-                248.0
+                248.0_f32
             };
 
             if raw_h >= 6
@@ -289,11 +364,11 @@ pub fn draw_sculpted_drift_with_theme(
                     crystal_sparkle(drift.owner.0, col_idx as u64, dist_from_base as u64)
             {
                 rgb = if variant {
-                    palette.sparkle_a
+                    sparkle_a_rgb
                 } else {
-                    palette.sparkle_b
+                    sparkle_b_rgb
                 };
-                base_alpha = f64::from(sparkle_a);
+                base_alpha = f32::from(sparkle_a);
             }
 
             let alpha = (base_alpha * cov).round().clamp(0.0, 255.0) as u8;
@@ -1012,6 +1087,72 @@ mod tests {
         assert!(
             min_overhang_r_titlebar < 238,
             "expected legible overhang/shadow contrast on #F3F3F3 titlebar, got min R={min_overhang_r_titlebar}"
+        );
+    }
+
+    #[test]
+    fn constant_staircase_ramp_has_smooth_horizontal_luminance_without_barcode_stripes() {
+        use super::draw_sculpted_drift_with_theme;
+        use wf_core::WinterTheme;
+
+        let screen = Rect::new(0, 0, 60, 40);
+        let stride = 60 * 4;
+        let heights: Vec<u8> = (0..60).map(|i| 10 + (i / 3) as u8).collect();
+        let drift = DriftSegment {
+            owner: WindowId(77),
+            x0: 0,
+            y: 36,
+            contour_start: 0,
+            contour_len: heights.len() as u32,
+        };
+        let mut overlay = vec![0u8; 40 * stride];
+        draw_sculpted_drift_with_theme(
+            &drift,
+            &heights,
+            WinterTheme::ClassicFrost,
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut overlay,
+            },
+        );
+        assert_premul_invariant(&overlay);
+
+        let y = (drift.y - 6) as usize;
+        let lumas: Vec<i16> = (12..48usize)
+            .map(|x| {
+                let off = y * stride + x * 4;
+                let b = f32::from(overlay[off]);
+                let g = f32::from(overlay[off + 1]);
+                let r = f32::from(overlay[off + 2]);
+                (0.2126 * r + 0.7152 * g + 0.0722 * b).round() as i16
+            })
+            .collect();
+
+        let max_adj_delta = lumas
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_adj_delta <= 3,
+            "expected smooth staircase luminance without vertical barcode stripes, max_adj_delta={max_adj_delta}, lumas={lumas:?}"
+        );
+
+        let mut prev_nonzero_sign: i16 = 0;
+        let mut reversals = 0usize;
+        for w in lumas.windows(2) {
+            let s = (w[1] - w[0]).signum();
+            if s != 0 {
+                if prev_nonzero_sign != 0 && s != prev_nonzero_sign {
+                    reversals += 1;
+                }
+                prev_nonzero_sign = s;
+            }
+        }
+        assert!(
+            reversals <= 2,
+            "expected zero sawtooth staircase sign-flipping across interior columns, reversals={reversals}, lumas={lumas:?}"
         );
     }
 }
