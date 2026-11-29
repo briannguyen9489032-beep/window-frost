@@ -241,6 +241,11 @@ impl Simulation {
             self.refresh_ledges_and_caps();
         }
         self.rescale_ambient_radii();
+        if !self.paused && self.config.auto_spawn && !self.monitors.is_empty() {
+            self.sync_ambient_population();
+        } else {
+            self.pending_density_sync = true;
+        }
         self.rebuild_frame();
     }
 
@@ -259,11 +264,25 @@ impl Simulation {
             })
             .collect();
         self.rescale_ambient_radii();
+        if !self.paused && self.config.auto_spawn && !self.monitors.is_empty() {
+            self.sync_ambient_population();
+        } else if !self.monitors.is_empty() {
+            self.pending_density_sync = true;
+        }
         self.rebuild_frame();
     }
 
     fn scale_for_point(&self, x: f32, y: f32) -> f32 {
         resolve_scale_for_point(&self.monitor_scales, self.display_scale, x, y)
+    }
+
+    fn monitor_scale(&self, monitor: Rect) -> f32 {
+        if monitor.is_empty() {
+            return self.display_scale;
+        }
+        let cx = monitor.left as f32 + (monitor.width() as f32) * 0.5;
+        let cy = monitor.top as f32 + (monitor.height() as f32) * 0.5;
+        self.scale_for_point(cx, cy)
     }
 
     /// Enables or disables synthesized monitor-bottom snow ledges when no taskbar is present.
@@ -309,13 +328,14 @@ impl Simulation {
                 .clamp(6.0, 44.0) as u8;
         self.config.flakes_per_megapixel = 80.0 + cfg.intensity * 440.0;
         self.config.min_flakes = (40.0 + cfg.intensity * 180.0).round() as usize;
-        self.config.max_flakes = (180.0 + cfg.intensity * 720.0).round() as usize;
+        self.config.max_flakes = (180.0 + cfg.intensity * 780.0).round() as usize;
         if snap_wind {
             self.wind_field.set_wind(cfg.wind);
+            self.wind_field.set_mode(cfg.wind_mode);
         } else {
             self.wind_field.set_target_wind(cfg.wind);
+            self.wind_field.set_target_mode(cfg.wind_mode);
         }
-        self.wind_field.set_mode(cfg.wind_mode);
         self.toys.set_enabled(cfg.toys_enabled);
         self.icicles.set_enabled(cfg.icicles_enabled);
         self.icicles.set_melt_speed(cfg.melt_speed);
@@ -1222,11 +1242,18 @@ impl Simulation {
             for (owner_id, hit_x, mass) in landed_hits {
                 if let Some(owner) = self.owners.get_mut(&owner_id) {
                     let ledge_y = owner.rect.top;
-                    deposit_clump_mass_and_relax(
+                    let hit_scale = resolve_scale_for_point(
+                        &self.monitor_scales,
+                        self.display_scale,
+                        hit_x as f32,
+                        ledge_y as f32,
+                    );
+                    deposit_clump_mass_and_relax_scaled(
                         owner,
                         hit_x,
                         u32::from(mass),
                         self.config.auto_spawn,
+                        hit_scale,
                     );
                     if self.detached.len() < 400 {
                         let splash_count = if mass >= 10 { 3 } else { 2 };
@@ -1413,16 +1440,29 @@ impl Simulation {
         let sim_time = self.sim_time;
         let wind_field = self.wind_field;
         let monitors = &self.monitors;
+        let monitor_scales = &self.monitor_scales;
+        let default_scale = self.display_scale;
         self.detached.retain_mut(|flake| {
             if auto_spawn {
-                let target_vx = wind_field.sample_vx(sim_time, flake.x, flake.y, DepthLayer::Mid);
+                let mon_scale =
+                    resolve_scale_for_point(monitor_scales, default_scale, flake.x, flake.y);
+                let target_vx =
+                    wind_field.sample_vx(sim_time, flake.x, flake.y, DepthLayer::Mid) * mon_scale;
                 flake.vx += (target_vx - flake.vx) * (2.6 * dt).min(1.0);
             }
             flake.vy += gravity * dt;
             flake.x += flake.vx * dt;
             flake.y += flake.vy * dt;
             flake.ttl -= dt;
-            if flake.ttl <= 0.0 || !is_flake_within_monitors(flake.x, flake.y, monitors) {
+            if flake.ttl <= 0.0
+                || !is_flake_within_monitors(
+                    flake.x,
+                    flake.y,
+                    monitor_scales,
+                    default_scale,
+                    monitors,
+                )
+            {
                 return false;
             }
             let frac = (flake.ttl / flake.max_ttl).clamp(0.0, 1.0);
@@ -1473,8 +1513,14 @@ impl Simulation {
             } else {
                 0.0
             };
-            let eff_vy = (flake.vy * flutter_y_scale + wind_vy).max(flake.vy * 0.25);
-            let next_x = prev_x + (flake.vx + sway + flutter_vx + wind_vx + wake_vx) * dt;
+            let mon_scale = if auto_spawn {
+                resolve_scale_for_point(&self.monitor_scales, self.display_scale, prev_x, prev_y)
+            } else {
+                1.0
+            };
+            let eff_vx = flake.vx + (sway + flutter_vx + wind_vx) * mon_scale + wake_vx;
+            let eff_vy = (flake.vy * flutter_y_scale + wind_vy).max(flake.vy * 0.25) * mon_scale;
+            let next_x = prev_x + eff_vx * dt;
             let next_y = prev_y + (eff_vy + wake_vy) * dt;
             flake.rotation_rad =
                 (flake.rotation_rad + flake.rot_speed * dt).rem_euclid(std::f32::consts::TAU);
@@ -1558,7 +1604,13 @@ impl Simulation {
                 flake.radius = base * (self.app_config.flake_size * mon_scale).clamp(0.5, 3.0);
             }
 
-            if !is_flake_within_monitors(flake.x, flake.y, &self.monitors) {
+            if !is_flake_within_monitors(
+                flake.x,
+                flake.y,
+                &self.monitor_scales,
+                self.display_scale,
+                &self.monitors,
+            ) {
                 if auto_spawn {
                     respawns.push(idx);
                 } else {
@@ -1570,7 +1622,13 @@ impl Simulation {
         for (owner_id, hit_x) in hits {
             if let Some(owner) = self.owners.get_mut(&owner_id) {
                 if auto_spawn {
-                    deposit_live_snow_pillow(owner, hit_x);
+                    let hit_scale = resolve_scale_for_point(
+                        &self.monitor_scales,
+                        self.display_scale,
+                        hit_x as f32,
+                        owner.rect.top as f32,
+                    );
+                    deposit_live_snow_pillow_scaled(owner, hit_x, hit_scale);
                 } else {
                     deposit_and_relax(owner, hit_x);
                 }
@@ -1605,13 +1663,16 @@ impl Simulation {
     }
 
     fn target_flake_count(&self) -> usize {
-        let total_area: u128 = self
+        let logical_area: f64 = self
             .monitors
             .iter()
             .filter(|m| !m.is_empty())
-            .map(|m| u128::from(m.width() as u64) * u128::from(m.height() as u64))
+            .map(|&m| {
+                let s = f64::from(self.monitor_scale(m).max(0.5));
+                (f64::from(m.width()) / s) * (f64::from(m.height()) / s)
+            })
             .sum();
-        if total_area == 0
+        if logical_area <= 0.0
             || !self.config.flakes_per_megapixel.is_finite()
             || self.config.flakes_per_megapixel <= 0.0
         {
@@ -1619,7 +1680,7 @@ impl Simulation {
         }
         let lo = self.config.min_flakes.min(self.config.max_flakes);
         let hi = self.config.min_flakes.max(self.config.max_flakes);
-        let raw = ((total_area as f64 / 1_000_000.0) * f64::from(self.config.flakes_per_megapixel))
+        let raw = ((logical_area / 1_000_000.0) * f64::from(self.config.flakes_per_megapixel))
             .round()
             .clamp(0.0, hi as f64) as usize;
         let base = raw.clamp(lo, hi);
@@ -1638,77 +1699,134 @@ impl Simulation {
     }
 
     fn spawn_random_flake(&mut self, random_y: bool) -> Option<AmbientFlake> {
-        let mut total_area = 0u128;
-        let mut weighted: Vec<(Rect, u128)> = Vec::with_capacity(self.monitors.len());
-        for &m in &self.monitors {
-            if !m.is_empty() {
-                let area = u128::from(m.width() as u64) * u128::from(m.height() as u64);
-                if area > 0 {
-                    total_area += area;
-                    weighted.push((m, total_area));
-                }
-            }
-        }
-        if total_area == 0 {
-            return None;
-        }
-        let draw_u128 = (u128::from(self.rng.next_u64()) << 64) | u128::from(self.rng.next_u64());
-        let pick = draw_u128 % total_area;
-        let monitor = weighted
-            .iter()
-            .find(|&&(_, prefix)| pick < prefix)
-            .map(|&(m, _)| m)
-            .unwrap_or(weighted[0].0);
-
         let depth = pick_depth_layer(self.rng.next_f32());
         let profile = profile_for_layer(depth);
         let speed_jitter = self.rng.range_f32(0.85, 1.15);
         let vy = self.config.gravity_px_per_sec * profile.speed_scale * speed_jitter;
+        let base_radius = profile.sample_radius(self.rng.next_f32());
 
-        let (x, y) = if random_y {
-            (
-                self.rng
-                    .range_f32(monitor.left as f32, monitor.right as f32),
-                self.rng
-                    .range_f32(monitor.top as f32, monitor.bottom as f32),
-            )
+        let (x, y, radius) = if random_y {
+            let mut total_logical_area = 0.0f64;
+            let mut weighted: Vec<(Rect, f32, f64)> = Vec::with_capacity(self.monitors.len());
+            for &m in &self.monitors {
+                if !m.is_empty() {
+                    let ms = self.monitor_scale(m).max(0.5);
+                    let area = (f64::from(m.width()) / f64::from(ms))
+                        * (f64::from(m.height()) / f64::from(ms));
+                    if area > 0.0 {
+                        total_logical_area += area;
+                        weighted.push((m, ms, total_logical_area));
+                    }
+                }
+            }
+            if total_logical_area <= 0.0 || weighted.is_empty() {
+                return None;
+            }
+            let pick = f64::from(self.rng.next_f32()) * total_logical_area;
+            let (monitor, mon_scale, _) = weighted
+                .iter()
+                .copied()
+                .find(|&(_, _, prefix)| pick < prefix)
+                .unwrap_or(weighted[0]);
+            let sx = self
+                .rng
+                .range_f32(monitor.left as f32, monitor.right as f32);
+            let sy = self
+                .rng
+                .range_f32(monitor.top as f32, monitor.bottom as f32);
+            let r = base_radius * (self.app_config.flake_size * mon_scale).clamp(0.5, 3.0);
+            (sx, sy, r)
         } else {
+            #[derive(Clone, Copy)]
+            struct BoundarySpawnCandidate {
+                monitor: Rect,
+                mon_scale: f32,
+                seg_start: i32,
+                seg_end: i32,
+                is_side: bool,
+                prefix_flux: f64,
+            }
+
             let approx_vx = self.wind_field.representative_vx(depth);
-            let top_flux = (monitor.width().max(1) as f32) * vy.max(10.0);
-            let side_flux = (monitor.height().max(1) as f32) * approx_vx.abs();
-            let side_prob = (side_flux / (top_flux + side_flux)).clamp(0.0, 0.85);
-            if self.wind_field.effective_wind().abs() >= 0.22
-                && approx_vx.abs() >= 28.0
-                && self.rng.next_f32() < side_prob
-            {
-                let side_x = if approx_vx > 0.0 {
-                    monitor.left as f32 - self.rng.range_f32(1.0, 5.5)
+            let allow_side = approx_vx.abs() >= 14.0;
+            let blowing_right = approx_vx > 0.0;
+            let mut total_flux = 0.0f64;
+            let mut candidates: Vec<BoundarySpawnCandidate> =
+                Vec::with_capacity(self.monitors.len() * 2);
+
+            for &m in &self.monitors {
+                if m.is_empty() {
+                    continue;
+                }
+                let ms = self.monitor_scale(m).max(0.5);
+                for (x0, x1) in exposed_top_segments(m, &self.monitors) {
+                    let flux = (f64::from(x1 - x0) / f64::from(ms)) * f64::from(vy.max(10.0));
+                    if flux > 0.0 {
+                        total_flux += flux;
+                        candidates.push(BoundarySpawnCandidate {
+                            monitor: m,
+                            mon_scale: ms,
+                            seg_start: x0,
+                            seg_end: x1,
+                            is_side: false,
+                            prefix_flux: total_flux,
+                        });
+                    }
+                }
+                if allow_side {
+                    for (y0, y1) in exposed_windward_side_segments(m, &self.monitors, blowing_right)
+                    {
+                        let flux =
+                            (f64::from(y1 - y0) / f64::from(ms)) * f64::from(approx_vx.abs());
+                        if flux > 0.0 {
+                            total_flux += flux;
+                            candidates.push(BoundarySpawnCandidate {
+                                monitor: m,
+                                mon_scale: ms,
+                                seg_start: y0,
+                                seg_end: y1,
+                                is_side: true,
+                                prefix_flux: total_flux,
+                            });
+                        }
+                    }
+                }
+            }
+
+            if total_flux <= 0.0 || candidates.is_empty() {
+                return None;
+            }
+            let pick = f64::from(self.rng.next_f32()) * total_flux;
+            let chosen = candidates
+                .iter()
+                .copied()
+                .find(|c| pick < c.prefix_flux)
+                .unwrap_or(candidates[0]);
+            let r = base_radius * (self.app_config.flake_size * chosen.mon_scale).clamp(0.5, 3.0);
+            if chosen.is_side {
+                let edge_pad = 8.0 * chosen.mon_scale;
+                let offset = (r + self.rng.range_f32(1.0, 2.5)).min(edge_pad - 0.5);
+                let sx = if blowing_right {
+                    chosen.monitor.left as f32 - offset
                 } else {
-                    monitor.right as f32 + self.rng.range_f32(1.0, 5.5)
+                    chosen.monitor.right as f32 + offset
                 };
-                let side_y = self
+                let sy = self
                     .rng
-                    .range_f32(monitor.top as f32, monitor.bottom as f32);
-                (side_x, side_y)
+                    .range_f32(chosen.seg_start as f32, chosen.seg_end as f32);
+                (sx, sy, r)
             } else {
-                (
-                    self.rng
-                        .range_f32(monitor.left as f32, monitor.right as f32),
-                    monitor.top as f32 - self.rng.range_f32(2.0, 24.0),
-                )
+                let sx = self
+                    .rng
+                    .range_f32(chosen.seg_start as f32, chosen.seg_end as f32);
+                let sy = chosen.monitor.top as f32
+                    - (r + self.rng.range_f32(2.0, 20.0) * chosen.mon_scale);
+                (sx, sy, r)
             }
         };
         let vx = self.rng.range_f32(-10.0, 10.0);
         let sway_phase = self.rng.range_f32(0.0, std::f32::consts::TAU);
         let sway_amp = self.rng.range_f32(6.0, 18.0) * profile.wind_sensitivity;
-        let sample_y = y.clamp(
-            monitor.top as f32,
-            (monitor.bottom - 1).max(monitor.top) as f32,
-        );
-        let mon_scale = self.scale_for_point(x, sample_y);
-        let size_scale = (self.app_config.flake_size * mon_scale).clamp(0.5, 3.0);
-        let base_radius = profile.sample_radius(self.rng.next_f32());
-        let radius = base_radius * size_scale;
         const NEAR_SPRITES: [u8; 8] = [0, 0, 0, 0, 6, 6, 6, 5];
         const MID_SPRITES: [u8; 8] = [1, 2, 3, 4, 5, 7, 1, 6];
         const FAR_SPRITES: [u8; 4] = [0, 3, 0, 6];
@@ -2071,28 +2189,117 @@ fn segment_overhang_drop(
     max_drop
 }
 
-fn is_flake_within_monitors(x: f32, y: f32, monitors: &[Rect]) -> bool {
-    let mut has_non_empty = false;
-    let mut column_bottom: Option<i32> = None;
-    let mut near_edge_bottom: Option<i32> = None;
+fn subtract_intervals(base: (i32, i32), cuts: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    if base.1 <= base.0 {
+        return Vec::new();
+    }
+    let mut intervals = vec![base];
+    for &(cut_a, cut_b) in cuts {
+        if cut_b <= cut_a {
+            continue;
+        }
+        let mut next = Vec::with_capacity(intervals.len() + 1);
+        for (a, b) in intervals {
+            if cut_b <= a || cut_a >= b {
+                next.push((a, b));
+            } else {
+                if cut_a > a {
+                    next.push((a, cut_a));
+                }
+                if cut_b < b {
+                    next.push((cut_b, b));
+                }
+            }
+        }
+        intervals = next;
+        if intervals.is_empty() {
+            break;
+        }
+    }
+    intervals
+}
 
-    for m in monitors {
+fn exposed_top_segments(monitor: Rect, monitors: &[Rect]) -> Vec<(i32, i32)> {
+    let mut cuts = Vec::new();
+    for &other in monitors {
+        if other.is_empty() || other == monitor {
+            continue;
+        }
+        if other.top < monitor.top && other.bottom >= monitor.top - 4 && other.top < monitor.bottom
+        {
+            let ca = other.left.max(monitor.left);
+            let cb = other.right.min(monitor.right);
+            if cb > ca {
+                cuts.push((ca, cb));
+            }
+        }
+    }
+    subtract_intervals((monitor.left, monitor.right), &cuts)
+}
+
+fn exposed_windward_side_segments(
+    monitor: Rect,
+    monitors: &[Rect],
+    blowing_right: bool,
+) -> Vec<(i32, i32)> {
+    let mut cuts = Vec::new();
+    for &other in monitors {
+        if other.is_empty() || other == monitor {
+            continue;
+        }
+        let adjacent = if blowing_right {
+            other.left < monitor.left
+                && other.right >= monitor.left - 4
+                && other.left < monitor.right
+        } else {
+            other.right > monitor.right
+                && other.left <= monitor.right + 4
+                && other.right > monitor.left
+        };
+        if adjacent {
+            let ca = other.top.max(monitor.top);
+            let cb = other.bottom.min(monitor.bottom);
+            if cb > ca {
+                cuts.push((ca, cb));
+            }
+        }
+    }
+    subtract_intervals((monitor.top, monitor.bottom), &cuts)
+}
+
+fn is_flake_within_monitors(
+    x: f32,
+    y: f32,
+    monitor_scales: &[(Rect, f32)],
+    default_scale: f32,
+    monitors: &[Rect],
+) -> bool {
+    let mut has_non_empty = false;
+    let mut column_limit: Option<f32> = None;
+    let mut near_edge_limit: Option<f32> = None;
+
+    for &m in monitors {
         if m.is_empty() {
             continue;
         }
         has_non_empty = true;
+        let cx = m.left as f32 + (m.width() as f32) * 0.5;
+        let cy = m.top as f32 + (m.height() as f32) * 0.5;
+        let ms = resolve_scale_for_point(monitor_scales, default_scale, cx, cy).max(1.0);
+        let edge_pad = 8.0 * ms;
+        let bottom_limit = m.bottom as f32 + 12.0 * ms;
         if x >= m.left as f32 && x < m.right as f32 {
-            column_bottom = Some(column_bottom.map_or(m.bottom, |b| b.max(m.bottom)));
-        } else if x >= m.left as f32 - 8.0 && x < m.right as f32 + 8.0 {
-            near_edge_bottom = Some(near_edge_bottom.map_or(m.bottom, |b| b.max(m.bottom)));
+            column_limit = Some(column_limit.map_or(bottom_limit, |b| b.max(bottom_limit)));
+        } else if x >= m.left as f32 - edge_pad && x < m.right as f32 + edge_pad {
+            near_edge_limit = Some(near_edge_limit.map_or(bottom_limit, |b| b.max(bottom_limit)));
         }
     }
 
     if !has_non_empty {
         return true;
     }
-    if let Some(bottom) = column_bottom.or(near_edge_bottom) {
-        y <= bottom as f32 + 12.0
+    if let Some(limit) = column_limit.or(near_edge_limit) {
+        y <= limit
     } else {
         // Outside all monitor columns and edge margins (e.g. horizontal monitor gap).
         false
@@ -2250,8 +2457,54 @@ fn deposit_and_relax(owner: &mut OwnerPile, hit_x: i32) {
     deposit_profile_and_relax(owner, hit_x, &STATIC_PUFF, 10, 3, false);
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn deposit_live_snow_pillow(owner: &mut OwnerPile, hit_x: i32) {
-    deposit_profile_and_relax(owner, hit_x, &PILLOW_PUFF, 34, 8, true);
+    deposit_live_snow_pillow_scaled(owner, hit_x, 1.0);
+}
+
+fn deposit_live_snow_pillow_scaled(owner: &mut OwnerPile, hit_x: i32, scale: f32) {
+    let s = if scale.is_finite() {
+        scale.clamp(0.75, 2.5)
+    } else {
+        1.0
+    };
+    if (s - 1.0).abs() <= 0.05 {
+        deposit_profile_and_relax(owner, hit_x, &PILLOW_PUFF, 34, 8, true);
+        return;
+    }
+
+    let relax_radius = (34.0 * s).round().clamp(24.0, 96.0) as usize;
+    let Some((center, run_start, run_end)) =
+        find_contiguous_exposed_run(owner, hit_x, relax_radius)
+    else {
+        return;
+    };
+
+    let half_w = (11.0 * s).round().clamp(8.0, 28.0) as isize;
+    for offset in -half_w..=half_w {
+        let pos = center as isize + offset;
+        if pos >= run_start as isize && pos < run_end as isize {
+            let d = (offset as f32).abs() / s;
+            let base = if d <= 2.2 {
+                3.0
+            } else if d <= 5.2 {
+                2.0
+            } else if d <= 11.2 {
+                1.0
+            } else {
+                0.0
+            };
+            if base <= 0.0 {
+                continue;
+            }
+            let amount = (base * s).round().max(1.0).clamp(1.0, 12.0) as u8;
+            let idx = pos as usize;
+            let cap = owner.caps[idx];
+            owner.cells[idx] = owner.cells[idx].saturating_add(amount).min(cap);
+        }
+    }
+
+    relax_exposed_window(owner, center, run_start, run_end, relax_radius, 8, true);
 }
 
 fn find_contiguous_exposed_run(
@@ -2308,20 +2561,30 @@ fn relax_exposed_window(
     }
 }
 
-fn deposit_clump_mass_and_relax(
+fn deposit_clump_mass_and_relax_scaled(
     owner: &mut OwnerPile,
     hit_x: i32,
     mass: u32,
     smooth_curvature: bool,
+    scale: f32,
 ) {
     if mass == 0 {
         return;
     }
-    let (profile, relax_radius, relax_passes): (&[(isize, u8)], usize, usize) = if smooth_curvature
-    {
+    let s = if scale.is_finite() {
+        scale.clamp(0.75, 2.5)
+    } else {
+        1.0
+    };
+    let (profile, base_radius, relax_passes): (&[(isize, u8)], usize, usize) = if smooth_curvature {
         (&PILLOW_PUFF, 28, 5)
     } else {
         (&STATIC_PUFF, 10, 3)
+    };
+    let relax_radius = if smooth_curvature && (s - 1.0).abs() > 0.05 {
+        ((base_radius as f32) * s).round().clamp(20.0, 80.0) as usize
+    } else {
+        base_radius
     };
     let Some((center, run_start, run_end)) =
         find_contiguous_exposed_run(owner, hit_x, relax_radius)
@@ -6119,6 +6382,154 @@ mod tests {
         assert!(
             landings_observed.len() >= 2,
             "expected staggered clump impact ticks onto lower ledge, got {landings_observed:?}"
+        );
+    }
+
+    #[test]
+    fn dual_monitor_windward_spawning_balances_monitors_with_zero_interior_seam_spawns() {
+        let mut sim = Simulation::new(0xD0A1_1080);
+        let m1 = Rect::new(0, 0, 1920, 1080);
+        let m2 = Rect::new(1920, 0, 3840, 1080);
+        let monitors = [m1, m2];
+
+        // Interior seam edges must never be exposed side-spawn candidates.
+        assert!(!exposed_windward_side_segments(m1, &monitors, true).is_empty());
+        assert!(exposed_windward_side_segments(m2, &monitors, true).is_empty());
+        assert!(exposed_windward_side_segments(m1, &monitors, false).is_empty());
+        assert!(!exposed_windward_side_segments(m2, &monitors, false).is_empty());
+
+        sim.apply_scene(Scene {
+            monitors: monitors.to_vec(),
+            surfaces: vec![],
+            cursor: None,
+        });
+        let _ = sim.apply_command(Command::SetPreset(wf_core::WeatherPreset::Blizzard));
+        let _ = sim.apply_command(Command::SetWind(0.8));
+        let _ = sim.apply_command(Command::SetWindMode(wf_core::WindMode::Swirling));
+        // Advance past wind/mode transition before checking steady-state balance.
+        for _ in 0..90 {
+            sim.step(1.0 / 30.0);
+        }
+
+        // Verify 500 live respawns never inject side-edge flakes at the interior monitor seam.
+        for _ in 0..500 {
+            let f = sim
+                .spawn_random_flake(false)
+                .expect("spawn_random_flake must succeed");
+            if f.y >= 0.0 {
+                assert!(
+                    f.x < 0.0,
+                    "right-blowing side spawn must occur strictly outside outer left monitor edge, got x={}, y={}",
+                    f.x,
+                    f.y
+                );
+            }
+        }
+
+        for _ in 0..600 {
+            sim.step(1.0 / 30.0);
+        }
+
+        let m1_count = sim.ambient.iter().filter(|f| f.x < 1920.0).count();
+        let m2_count = sim.ambient.iter().filter(|f| f.x >= 1920.0).count();
+        assert!(
+            m1_count > 50 && m2_count > 50,
+            "expected substantial flake population on both monitors: m1={m1_count}, m2={m2_count}"
+        );
+        let ratio = (m1_count as f32) / (m2_count as f32);
+        assert!(
+            (0.80..=1.25).contains(&ratio),
+            "expected Monitor 1 and Monitor 2 flake counts within 80%..=125%, got m1={m1_count}, m2={m2_count} (ratio={ratio:.2})"
+        );
+
+        // Reverse wind and cycle through all 4 WindModes without ClearSnow; ensure zero instant jumps.
+        let _ = sim.apply_command(Command::SetWind(-0.8));
+        for mode in [
+            wf_core::WindMode::Steady,
+            wf_core::WindMode::Calm,
+            wf_core::WindMode::Gusty,
+            wf_core::WindMode::Swirling,
+        ] {
+            let _ = sim.apply_command(Command::SetWindMode(mode));
+            for _ in 0..120 {
+                let prev_xs: Vec<f32> = sim.ambient.iter().map(|f| f.x).collect();
+                sim.step(1.0 / 60.0);
+                // Live respawns spawn at y < 0 (top) or x outside [0, 3840] (outer windward side);
+                // any flake inside the monitor interior after step moved continuously in-flight.
+                for (prev_x, cur) in prev_xs.iter().zip(sim.ambient.iter()) {
+                    if cur.y >= 0.0 && (0.0..=3840.0).contains(&cur.x) {
+                        let dx = (cur.x - *prev_x).abs();
+                        assert!(
+                            dx < 20.0,
+                            "unexpected large single-tick x jump ({dx:.2}) in mode {mode:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // After settling under -0.8 Swirling wind, check upwind outer third vs center third density.
+        let total = sim.ambient.len().max(1);
+        let center_count = sim
+            .ambient
+            .iter()
+            .filter(|f| f.x >= 1280.0 && f.x < 2560.0)
+            .count();
+        let upwind_right_count = sim.ambient.iter().filter(|f| f.x >= 2560.0).count();
+        assert!(
+            upwind_right_count * 2 >= center_count && upwind_right_count > total / 6,
+            "expected upwind edge third >= 50% of center density: upwind={upwind_right_count}, center={center_count}, total={total}"
+        );
+    }
+
+    #[test]
+    fn hidpi_200_percent_accumulates_proportional_logical_drift_height() {
+        let run_at_scale = |scale: f32| -> (f32, u8) {
+            let mut sim = Simulation::new(0x4849_4450);
+            let w = (1280.0 * scale).round() as i32;
+            let h = (720.0 * scale).round() as i32;
+            let screen = Rect::new(0, 0, w, h);
+            let win_id = WindowId(1);
+            let win_rect = Rect::new(
+                (200.0 * scale).round() as i32,
+                (300.0 * scale).round() as i32,
+                (700.0 * scale).round() as i32,
+                (500.0 * scale).round() as i32,
+            );
+            sim.set_display_scale(scale);
+            sim.apply_scene(Scene {
+                monitors: vec![screen],
+                surfaces: vec![WindowSurface::app(win_id, win_rect, true)],
+                cursor: None,
+            });
+            let _ = sim.apply_command(Command::SetPreset(wf_core::WeatherPreset::WinterStorm));
+            let _ = sim.apply_command(Command::SetWind(0.0));
+            let _ = sim.apply_command(Command::SetMeltSpeed(0.0));
+
+            for _ in 0..600 {
+                sim.step(1.0 / 60.0);
+            }
+
+            let cells = &sim.owners[&win_id].cells;
+            let sum: u64 = cells.iter().map(|&c| u64::from(c)).sum();
+            let avg_phys = (sum as f32) / (cells.len().max(1) as f32);
+            let peak_phys = cells.iter().copied().max().unwrap_or(0);
+            (avg_phys, peak_phys)
+        };
+
+        let (avg_1x, peak_1x) = run_at_scale(1.0);
+        let (avg_2x, peak_2x) = run_at_scale(2.0);
+        let logical_1x = avg_1x;
+        let logical_2x = avg_2x / 2.0;
+
+        assert!(
+            peak_1x >= 6 && peak_2x >= 10,
+            "expected substantive physical drifts (and >= 10px at 200% DPI): peak_1x={peak_1x}, peak_2x={peak_2x}"
+        );
+        let ratio = logical_2x / logical_1x.max(0.01);
+        assert!(
+            (0.70..=1.30).contains(&ratio),
+            "expected 200% DPI mean logical drift height within +/-30% of 100% DPI: logical_1x={logical_1x:.2}, logical_2x={logical_2x:.2} (ratio={ratio:.2})"
         );
     }
 }

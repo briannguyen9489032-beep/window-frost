@@ -144,32 +144,49 @@ pub(crate) fn flake_tint_bgr(theme: WinterTheme, depth: DepthLayer, sprite: u8) 
     }
 }
 
+/// Samples a `32x32` alpha mask with bilinear interpolation in texel space (`sx = u * 32 - 0.5`).
+#[inline(always)]
+pub(crate) fn sample_sprite_bilinear_texel(sprite: &SpriteMask, sx: f32, sy: f32) -> u8 {
+    let x0 = sx.floor() as isize;
+    let y0 = sy.floor() as isize;
+    if x0 < -1 || y0 < -1 || x0 >= SPRITE_SIZE as isize || y0 >= SPRITE_SIZE as isize {
+        return 0;
+    }
+    let fx = ((sx - (x0 as f32)) * 256.0) as u32;
+    let fy = ((sy - (y0 as f32)) * 256.0) as u32;
+    let inv_fx = 256 - fx;
+    let inv_fy = 256 - fy;
+
+    if x0 >= 0 && x0 < (SPRITE_SIZE as isize - 1) && y0 >= 0 && y0 < (SPRITE_SIZE as isize - 1) {
+        let row0 = (y0 as usize) * SPRITE_SIZE + (x0 as usize);
+        let row1 = row0 + SPRITE_SIZE;
+        let c00 = u32::from(sprite[row0]);
+        let c10 = u32::from(sprite[row0 + 1]);
+        let c01 = u32::from(sprite[row1]);
+        let c11 = u32::from(sprite[row1 + 1]);
+        let top = c00 * inv_fx + c10 * fx;
+        let bot = c01 * inv_fx + c11 * fx;
+        ((top * inv_fy + bot * fy + 32_768) >> 16) as u8
+    } else {
+        let sample = |x: isize, y: isize| -> u32 {
+            if x < 0 || y < 0 || x >= SPRITE_SIZE as isize || y >= SPRITE_SIZE as isize {
+                0
+            } else {
+                u32::from(sprite[(y as usize) * SPRITE_SIZE + (x as usize)])
+            }
+        };
+        let top = sample(x0, y0) * inv_fx + sample(x0 + 1, y0) * fx;
+        let bot = sample(x0, y0 + 1) * inv_fx + sample(x0 + 1, y0 + 1) * fx;
+        ((top * inv_fy + bot * fy + 32_768) >> 16) as u8
+    }
+}
+
 /// Samples a `32x32` alpha mask with bilinear interpolation in normalized `[0, 1)` UV space.
 #[inline]
 pub(crate) fn sample_sprite_bilinear(sprite: &SpriteMask, u: f32, v: f32) -> u8 {
     let sx = u * (SPRITE_SIZE as f32) - 0.5;
     let sy = v * (SPRITE_SIZE as f32) - 0.5;
-    let x0 = sx.floor() as isize;
-    let y0 = sy.floor() as isize;
-    let fx = sx - (x0 as f32);
-    let fy = sy - (y0 as f32);
-
-    let sample = |x: isize, y: isize| -> f32 {
-        if x < 0 || y < 0 || x >= SPRITE_SIZE as isize || y >= SPRITE_SIZE as isize {
-            0.0
-        } else {
-            f32::from(sprite[(y as usize) * SPRITE_SIZE + (x as usize)])
-        }
-    };
-
-    let c00 = sample(x0, y0);
-    let c10 = sample(x0 + 1, y0);
-    let c01 = sample(x0, y0 + 1);
-    let c11 = sample(x0 + 1, y0 + 1);
-
-    let top = c00 + (c10 - c00) * fx;
-    let bot = c01 + (c11 - c01) * fx;
-    (top + (bot - top) * fy).clamp(0.0, 255.0).round() as u8
+    sample_sprite_bilinear_texel(sprite, sx, sy)
 }
 
 #[inline]

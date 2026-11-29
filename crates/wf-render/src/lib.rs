@@ -9,7 +9,7 @@ pub mod toy;
 
 use sprites::{
     SPRITE_COUNT, SPRITE_SIZE, SpriteMask, build_sprite_halos, build_sprites, flake_halo_bgr,
-    flake_shade_bgr, flake_tint_bgr,
+    flake_shade_bgr, flake_tint_bgr, sample_sprite_bilinear_texel,
 };
 use wf_core::{
     BgraTarget, DepthLayer, DirtyRegionState, Flake, Frame, Rasterizer, Rect, WinterTheme,
@@ -60,12 +60,31 @@ impl SoftwareRasterizer {
         let local_cx = f64::from(flake.x) - f64::from(target.screen.left);
         let local_cy = f64::from(flake.y) - f64::from(target.screen.top);
         let r = f64::from(flake.radius).max(0.5);
+        let use_halo_shadow = r < 2.0;
+        let shadow_dx = (r * 0.22).clamp(0.55, 0.95);
+        let shadow_dy = (r * 0.28).clamp(0.65, 1.0);
         let r_outer = r + 1.0;
 
-        let cx0 = (local_cx - r_outer).floor().clamp(0.0, f64::from(target_w)) as i32;
-        let cy0 = (local_cy - r_outer).floor().clamp(0.0, f64::from(target_h)) as i32;
-        let cx1 = (local_cx + r_outer).ceil().clamp(0.0, f64::from(target_w)) as i32;
-        let cy1 = (local_cy + r_outer).ceil().clamp(0.0, f64::from(target_h)) as i32;
+        let (bx0, by0, bx1, by1) = if use_halo_shadow {
+            (
+                local_cx - r_outer,
+                local_cy - r_outer,
+                local_cx + r_outer,
+                local_cy + r_outer,
+            )
+        } else {
+            (
+                local_cx - r,
+                local_cy - r,
+                local_cx + r + shadow_dx,
+                local_cy + r + shadow_dy,
+            )
+        };
+
+        let cx0 = bx0.floor().clamp(0.0, f64::from(target_w)) as i32;
+        let cy0 = by0.floor().clamp(0.0, f64::from(target_h)) as i32;
+        let cx1 = bx1.ceil().clamp(0.0, f64::from(target_w)) as i32;
+        let cy1 = by1.ceil().clamp(0.0, f64::from(target_h)) as i32;
         if cx1 <= cx0 || cy1 <= cy0 {
             return;
         }
@@ -73,8 +92,6 @@ impl SoftwareRasterizer {
         let sprite_idx = (flake.sprite as usize) % SPRITE_COUNT;
         let sprite = &self.sprites[sprite_idx];
         let halo_sprite = &self.halos[sprite_idx];
-        let inv_diam = 1.0 / (2.0 * r);
-        let inv_outer_diam = 1.0 / (2.0 * r_outer);
         let (tint_b, tint_g, tint_r) = flake_tint_bgr(theme, flake.depth, flake.sprite);
         let (shade_b, shade_g, shade_r) = flake_shade_bgr(theme, flake.depth);
         let (hb, hg, hr) = flake_halo_bgr(theme, flake.depth);
@@ -88,106 +105,188 @@ impl SoftwareRasterizer {
         } else {
             flake.alpha
         };
-        let shadow_weight: u16 = match flake.depth {
+        let shadow_weight: u32 = match flake.depth {
             DepthLayer::Near => 124,
             DepthLayer::Mid => 136,
             DepthLayer::Far => 168,
         };
-        let shadow_dx = (r * 0.22).clamp(0.55, 0.95);
-        let shadow_dy = (r * 0.28).clamp(0.65, 1.0);
-        let rot = if flake.rotation_rad.is_finite() && flake.rotation_rad.abs() > 1e-4 {
-            let (s, c) = flake.rotation_rad.sin_cos();
-            Some((s, c))
+        let eff_alpha_u32 = u32::from(effective_alpha);
+        let eff_alpha_u16 = u16::from(effective_alpha);
+
+        let cx_f32 = local_cx as f32;
+        let cy_f32 = local_cy as f32;
+        let inv_diam = (1.0 / (2.0 * r)) as f32;
+        let tex_scale = (SPRITE_SIZE as f32) * inv_diam;
+        let outer_inv_diam = (1.0 / (2.0 * r_outer)) as f32;
+        let outer_tex_scale = (SPRITE_SIZE as f32) * outer_inv_diam;
+
+        let (sin_a, cos_a) = if flake.rotation_rad.is_finite() && flake.rotation_rad.abs() > 1e-4 {
+            flake.rotation_rad.sin_cos()
         } else {
-            None
+            (0.0f32, 1.0f32)
         };
-        let sample_rot = |mask: &SpriteMask, u: f64, v: f64| -> u8 {
-            if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
-                return 0;
-            }
-            let (su, sv) = if let Some((sin_a, cos_a)) = rot {
-                let du = u as f32 - 0.5;
-                let dv = v as f32 - 0.5;
-                (du * cos_a - dv * sin_a + 0.5, du * sin_a + dv * cos_a + 0.5)
-            } else {
-                (u as f32, v as f32)
-            };
-            if (0.0..1.0).contains(&su) && (0.0..1.0).contains(&sv) {
-                sample_sprite_bilinear(mask, su, sv)
-            } else {
-                0
-            }
-        };
-        let lerp_u8 = |a: u8, b: u8, t: f32| -> u8 {
-            (f32::from(a) + (f32::from(b) - f32::from(a)) * t)
-                .round()
-                .clamp(0.0, 255.0) as u8
-        };
+        let dtx_dx = cos_a * tex_scale;
+        let dty_dx = sin_a * tex_scale;
+        let odtx_dx = cos_a * outer_tex_scale;
+        let odty_dx = sin_a * outer_tex_scale;
+
+        let sdx_f32 = shadow_dx as f32;
+        let sdy_f32 = shadow_dy as f32;
+        let sdx_inv = sdx_f32 * inv_diam;
+        let sdy_inv = sdy_f32 * inv_diam;
+        let sdy_outer_inv = sdy_f32 * outer_inv_diam;
+
+        let sh_dtx = (-sdx_f32 * cos_a + sdy_f32 * sin_a) * tex_scale;
+        let sh_dty = (-sdx_f32 * sin_a - sdy_f32 * cos_a) * tex_scale;
+
+        let start_x = cx0 as f32 + 0.5;
+        let start_du = (start_x - cx_f32) * inv_diam;
+        let start_du_outer = (start_x - sdx_f32 - cx_f32) * outer_inv_diam;
+        let dir_dt_dx = 0.65 * inv_diam;
+
+        let tb_u32 = u32::from(tint_b);
+        let tg_u32 = u32::from(tint_g);
+        let tr_u32 = u32::from(tint_r);
+        let sb_u32 = u32::from(shade_b);
+        let sg_u32 = u32::from(shade_g);
+        let sr_u32 = u32::from(shade_r);
 
         for ly in cy0..cy1 {
-            let py = f64::from(ly) + 0.5;
-            let v_outer = (py - (local_cy - r_outer)) * inv_outer_diam;
-            if !(0.0..1.0).contains(&v_outer) {
-                continue;
-            }
-            let v_fill = (py - (local_cy - r)) * inv_diam;
-            let v_sh = if r >= 2.0 {
-                ((py - shadow_dy) - (local_cy - r)) * inv_diam
-            } else {
-                ((py - shadow_dy) - (local_cy - r_outer)) * inv_outer_diam
-            };
+            let py = ly as f32 + 0.5;
+            let dv_fill = (py - cy_f32) * inv_diam;
+            let fill_row_in = (-0.5..0.5).contains(&dv_fill);
+
+            let mut du_fill = start_du;
+            let mut tx = (start_du * cos_a - dv_fill * sin_a) * (SPRITE_SIZE as f32) + 15.5;
+            let mut ty = (start_du * sin_a + dv_fill * cos_a) * (SPRITE_SIZE as f32) + 15.5;
+            let mut dir_t = start_du * 0.65 + dv_fill * 0.95 + 0.5;
+
             let row_offset = (ly as usize) * target.stride;
 
-            for lx in cx0..cx1 {
-                let px = f64::from(lx) + 0.5;
-                let u_outer = (px - (local_cx - r_outer)) * inv_outer_diam;
-                if !(0.0..1.0).contains(&u_outer) {
+            if !use_halo_shadow {
+                let dv_sh = dv_fill - sdy_inv;
+                let sh_row_in = (-0.5..0.5).contains(&dv_sh);
+                if !fill_row_in && !sh_row_in {
                     continue;
                 }
-                let u_fill = (px - (local_cx - r)) * inv_diam;
-                let fill_mask = sample_rot(sprite, u_fill, v_fill);
+                for lx in cx0..cx1 {
+                    let fill_mask = if fill_row_in && (-0.5..0.5).contains(&du_fill) {
+                        sample_sprite_bilinear_texel(sprite, tx, ty)
+                    } else {
+                        0
+                    };
+                    let du_sh = du_fill - sdx_inv;
+                    let shadow_mask = if sh_row_in && (-0.5..0.5).contains(&du_sh) {
+                        sample_sprite_bilinear_texel(sprite, tx + sh_dtx, ty + sh_dty)
+                    } else {
+                        0
+                    };
 
-                let shadow_mask = if r >= 2.0 {
-                    let u_sh = ((px - shadow_dx) - (local_cx - r)) * inv_diam;
-                    sample_rot(sprite, u_sh, v_sh)
-                } else {
-                    let u_sh = ((px - shadow_dx) - (local_cx - r_outer)) * inv_outer_diam;
-                    sample_rot(halo_sprite, u_sh, v_sh)
-                };
+                    if shadow_mask != 0 || fill_mask != 0 {
+                        let fill_att = 256 - ((u32::from(fill_mask) * 218) >> 8);
+                        let shadow_a =
+                            ((u32::from(shadow_mask) * fill_att * eff_alpha_u32 * shadow_weight
+                                + 8_355_840)
+                                >> 24)
+                                .min(255) as u8;
+                        let fill_a = div255_round(u16::from(fill_mask) * eff_alpha_u16);
 
-                if shadow_mask == 0 && fill_mask == 0 {
-                    continue;
+                        let offset = row_offset + (lx as usize) * 4;
+                        if shadow_a > 0 {
+                            blend_premul_bgra(
+                                &mut target.bytes[offset..offset + 4],
+                                hb,
+                                hg,
+                                hr,
+                                shadow_a,
+                            );
+                        }
+                        if fill_a > 0 {
+                            let t = dir_t.clamp(0.0, 1.0);
+                            let shade_q = ((t * t * (3.0 - 2.0 * t)) * 256.0 + 0.5) as u32;
+                            let inv_q = 256 - shade_q;
+                            let fb = ((tb_u32 * inv_q + sb_u32 * shade_q + 128) >> 8) as u8;
+                            let fg = ((tg_u32 * inv_q + sg_u32 * shade_q + 128) >> 8) as u8;
+                            let fr = ((tr_u32 * inv_q + sr_u32 * shade_q + 128) >> 8) as u8;
+                            blend_premul_bgra(
+                                &mut target.bytes[offset..offset + 4],
+                                fb,
+                                fg,
+                                fr,
+                                fill_a,
+                            );
+                        }
+                    }
+
+                    du_fill += inv_diam;
+                    tx += dtx_dx;
+                    ty += dty_dx;
+                    dir_t += dir_dt_dx;
                 }
+            } else {
+                let dv_sh_outer = (py - cy_f32) * outer_inv_diam - sdy_outer_inv;
+                let sh_row_in = (-0.5..0.5).contains(&dv_sh_outer);
+                let mut du_sh_outer = start_du_outer;
+                let mut otx =
+                    (start_du_outer * cos_a - dv_sh_outer * sin_a) * (SPRITE_SIZE as f32) + 15.5;
+                let mut oty =
+                    (start_du_outer * sin_a + dv_sh_outer * cos_a) * (SPRITE_SIZE as f32) + 15.5;
 
-                let fill_f = f32::from(fill_mask) / 255.0;
-                let shadow_f = f32::from(shadow_mask) / 255.0;
-                let shadow_a = ((shadow_f
-                    * (1.0 - fill_f * 0.85).clamp(0.0, 1.0)
-                    * f32::from(effective_alpha)
-                    * f32::from(shadow_weight)
-                    / 255.0)
-                    .round()
-                    .clamp(0.0, 255.0)) as u8;
-                let fill_a =
-                    ((u16::from(fill_mask) * u16::from(effective_alpha) + 127) / 255) as u8;
+                for lx in cx0..cx1 {
+                    let fill_mask = if fill_row_in && (-0.5..0.5).contains(&du_fill) {
+                        sample_sprite_bilinear_texel(sprite, tx, ty)
+                    } else {
+                        0
+                    };
+                    let shadow_mask = if sh_row_in && (-0.5..0.5).contains(&du_sh_outer) {
+                        sample_sprite_bilinear_texel(halo_sprite, otx, oty)
+                    } else {
+                        0
+                    };
 
-                if shadow_a == 0 && fill_a == 0 {
-                    continue;
-                }
+                    if shadow_mask != 0 || fill_mask != 0 {
+                        let fill_att = 256 - ((u32::from(fill_mask) * 218) >> 8);
+                        let shadow_a =
+                            ((u32::from(shadow_mask) * fill_att * eff_alpha_u32 * shadow_weight
+                                + 8_355_840)
+                                >> 24)
+                                .min(255) as u8;
+                        let fill_a = div255_round(u16::from(fill_mask) * eff_alpha_u16);
 
-                let offset = row_offset + (lx as usize) * 4;
-                if shadow_a > 0 {
-                    blend_premul_bgra(&mut target.bytes[offset..offset + 4], hb, hg, hr, shadow_a);
-                }
-                if fill_a > 0 {
-                    let dir_t = (((u_fill as f32 - 0.5) * 0.65 + (v_fill as f32 - 0.5) * 0.95)
-                        + 0.5)
-                        .clamp(0.0, 1.0);
-                    let shade_t = dir_t * dir_t * (3.0 - 2.0 * dir_t);
-                    let fb = lerp_u8(tint_b, shade_b, shade_t);
-                    let fg = lerp_u8(tint_g, shade_g, shade_t);
-                    let fr = lerp_u8(tint_r, shade_r, shade_t);
-                    blend_premul_bgra(&mut target.bytes[offset..offset + 4], fb, fg, fr, fill_a);
+                        let offset = row_offset + (lx as usize) * 4;
+                        if shadow_a > 0 {
+                            blend_premul_bgra(
+                                &mut target.bytes[offset..offset + 4],
+                                hb,
+                                hg,
+                                hr,
+                                shadow_a,
+                            );
+                        }
+                        if fill_a > 0 {
+                            let t = dir_t.clamp(0.0, 1.0);
+                            let shade_q = ((t * t * (3.0 - 2.0 * t)) * 256.0 + 0.5) as u32;
+                            let inv_q = 256 - shade_q;
+                            let fb = ((tb_u32 * inv_q + sb_u32 * shade_q + 128) >> 8) as u8;
+                            let fg = ((tg_u32 * inv_q + sg_u32 * shade_q + 128) >> 8) as u8;
+                            let fr = ((tr_u32 * inv_q + sr_u32 * shade_q + 128) >> 8) as u8;
+                            blend_premul_bgra(
+                                &mut target.bytes[offset..offset + 4],
+                                fb,
+                                fg,
+                                fr,
+                                fill_a,
+                            );
+                        }
+                    }
+
+                    du_fill += inv_diam;
+                    tx += dtx_dx;
+                    ty += dty_dx;
+                    dir_t += dir_dt_dx;
+                    du_sh_outer += outer_inv_diam;
+                    otx += odtx_dx;
+                    oty += odty_dx;
                 }
             }
         }
@@ -604,33 +703,6 @@ fn dynamic_frame_bounds(frame: Frame<'_>, screen: Rect) -> Option<Rect> {
     bounds
 }
 
-#[inline]
-fn sample_sprite_bilinear(sprite: &SpriteMask, u: f32, v: f32) -> u8 {
-    let sx = u * (SPRITE_SIZE as f32) - 0.5;
-    let sy = v * (SPRITE_SIZE as f32) - 0.5;
-    let x0 = sx.floor() as isize;
-    let y0 = sy.floor() as isize;
-    let fx = sx - (x0 as f32);
-    let fy = sy - (y0 as f32);
-
-    let sample = |x: isize, y: isize| -> f32 {
-        if x < 0 || y < 0 || x >= SPRITE_SIZE as isize || y >= SPRITE_SIZE as isize {
-            0.0
-        } else {
-            f32::from(sprite[(y as usize) * SPRITE_SIZE + (x as usize)])
-        }
-    };
-
-    let c00 = sample(x0, y0);
-    let c10 = sample(x0 + 1, y0);
-    let c01 = sample(x0, y0 + 1);
-    let c11 = sample(x0 + 1, y0 + 1);
-
-    let top = c00 + (c10 - c00) * fx;
-    let bot = c01 + (c11 - c01) * fx;
-    (top + (bot - top) * fy).clamp(0.0, 255.0).round() as u8
-}
-
 impl Rasterizer for SoftwareRasterizer {
     fn draw(&mut self, frame: Frame<'_>, mut target: BgraTarget<'_>) {
         let Some((_width, height, row_bytes)) = validate_target(&target) else {
@@ -656,9 +728,15 @@ impl Rasterizer for SoftwareRasterizer {
     }
 }
 
+#[inline(always)]
+fn div255_round(x: u16) -> u8 {
+    let t = u32::from(x) + 128;
+    ((t + (t >> 8)) >> 8) as u8
+}
+
 #[inline]
 fn premul_channel(channel: u8, alpha: u8) -> u8 {
-    ((u16::from(channel) * u16::from(alpha) + 127) / 255) as u8
+    div255_round(u16::from(channel) * u16::from(alpha))
 }
 
 #[inline]
@@ -667,11 +745,20 @@ pub(crate) fn blend_premul_bgra(dst: &mut [u8], src_b: u8, src_g: u8, src_r: u8,
     let pg = premul_channel(src_g, src_a);
     let pr = premul_channel(src_r, src_a);
 
+    if dst[3] == 0 {
+        dst[0] = pb.min(src_a);
+        dst[1] = pg.min(src_a);
+        dst[2] = pr.min(src_a);
+        dst[3] = src_a;
+        return;
+    }
+
     let inv_a = 255 - u16::from(src_a);
-    let out_b = (u16::from(pb) + (u16::from(dst[0]) * inv_a + 127) / 255).min(255) as u8;
-    let out_g = (u16::from(pg) + (u16::from(dst[1]) * inv_a + 127) / 255).min(255) as u8;
-    let out_r = (u16::from(pr) + (u16::from(dst[2]) * inv_a + 127) / 255).min(255) as u8;
-    let out_a = (u16::from(src_a) + (u16::from(dst[3]) * inv_a + 127) / 255).min(255) as u8;
+    let out_b = (u16::from(pb) + u16::from(div255_round(u16::from(dst[0]) * inv_a))).min(255) as u8;
+    let out_g = (u16::from(pg) + u16::from(div255_round(u16::from(dst[1]) * inv_a))).min(255) as u8;
+    let out_r = (u16::from(pr) + u16::from(div255_round(u16::from(dst[2]) * inv_a))).min(255) as u8;
+    let out_a =
+        (u16::from(src_a) + u16::from(div255_round(u16::from(dst[3]) * inv_a))).min(255) as u8;
 
     dst[0] = out_b.min(out_a);
     dst[1] = out_g.min(out_a);
@@ -986,7 +1073,7 @@ mod tests {
                 step_mask[y * super::SPRITE_SIZE + x] = 255;
             }
         }
-        let mid = super::sample_sprite_bilinear(&step_mask, 0.5, 0.5);
+        let mid = crate::sprites::sample_sprite_bilinear(&step_mask, 0.5, 0.5);
         assert!(
             (120..=136).contains(&mid),
             "expected bilinear midpoint ~128 across sharp step edge, got {mid}"

@@ -91,6 +91,30 @@ pub fn pick_depth_layer(unit_sample: f32) -> DepthLayer {
     }
 }
 
+const ALL_WIND_MODES: [WindMode; 4] = [
+    WindMode::Calm,
+    WindMode::Steady,
+    WindMode::Gusty,
+    WindMode::Swirling,
+];
+
+#[inline]
+const fn mode_index(mode: WindMode) -> usize {
+    match mode {
+        WindMode::Calm => 0,
+        WindMode::Steady => 1,
+        WindMode::Gusty => 2,
+        WindMode::Swirling => 3,
+    }
+}
+
+#[inline]
+const fn one_hot_mode(mode: WindMode) -> [f32; 4] {
+    let mut weights = [0.0; 4];
+    weights[mode_index(mode)] = 1.0;
+    weights
+}
+
 /// Spatial and temporal wind field combining smoothed steady flow, mode-specific gusts,
 /// and vertical eddy turbulence.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -98,6 +122,7 @@ pub struct WindField {
     target_wind: f32,
     current_wind: f32,
     mode: WindMode,
+    mode_weights: [f32; 4],
 }
 
 impl Default for WindField {
@@ -110,10 +135,12 @@ impl WindField {
     /// Creates a new wind field with `wind` clamped to `[-1.0, 1.0]` and [`WindMode::Gusty`].
     pub fn new(wind: f32) -> Self {
         let sanitized = sanitize_wind(wind);
+        let mode = WindMode::Gusty;
         Self {
             target_wind: sanitized,
             current_wind: sanitized,
-            mode: WindMode::Gusty,
+            mode,
+            mode_weights: one_hot_mode(mode),
         }
     }
 
@@ -144,57 +171,103 @@ impl WindField {
         self.target_wind = sanitize_wind(wind);
     }
 
-    /// Sets the qualitative [`WindMode`].
+    /// Sets the active [`WindMode`] immediately without blending.
     pub fn set_mode(&mut self, mode: WindMode) {
+        self.mode = mode;
+        self.mode_weights = one_hot_mode(mode);
+    }
+
+    /// Sets the target [`WindMode`] for smooth exponential blending via [`Self::advance`].
+    pub fn set_target_mode(&mut self, mode: WindMode) {
         self.mode = mode;
     }
 
-    /// Advances smooth wind inertia toward `target_wind` over elapsed `dt` seconds.
+    /// Advances smooth wind strength and mode inertia toward targets over elapsed `dt` seconds.
     pub fn advance(&mut self, dt: f32) {
         if !dt.is_finite() || dt <= 0.0 {
             return;
         }
+        let alpha = (1.0 - (-dt / WIND_EASE_TAU_SECS).exp()).clamp(0.0, 1.0);
         let diff = self.target_wind - self.current_wind;
         if diff.abs() <= 1e-4 {
             self.current_wind = self.target_wind;
-            return;
+        } else {
+            self.current_wind += diff * alpha;
         }
-        let alpha = (1.0 - (-dt / WIND_EASE_TAU_SECS).exp()).clamp(0.0, 1.0);
-        self.current_wind += diff * alpha;
+
+        let target_weights = one_hot_mode(self.mode);
+        let mut max_w_diff = 0.0f32;
+        let mut sum = 0.0f32;
+        for (cur, target_w) in self.mode_weights.iter_mut().zip(target_weights) {
+            let wd = target_w - *cur;
+            max_w_diff = max_w_diff.max(wd.abs());
+            *cur += wd * alpha;
+            sum += *cur;
+        }
+        if max_w_diff <= 1e-4 || sum <= 1e-5 {
+            self.mode_weights = target_weights;
+        } else {
+            let inv_sum = 1.0 / sum;
+            for w in &mut self.mode_weights {
+                *w = (*w * inv_sum).clamp(0.0, 1.0);
+            }
+        }
     }
 
-    /// Returns expected representative horizontal drift speed in pixels/second for `depth`.
-    pub fn representative_vx(&self, depth: DepthLayer) -> f32 {
+    fn representative_vx_for_mode(&self, mode: WindMode, depth: DepthLayer) -> f32 {
         let sensitivity = profile_for_layer(depth).wind_sensitivity;
-        let speed = match self.mode {
-            WindMode::Calm => self.current_wind * CALM_WIND_PX_PER_SEC,
-            WindMode::Steady => self.current_wind * BASE_WIND_PX_PER_SEC,
-            WindMode::Gusty => self.current_wind * 165.0,
-            WindMode::Swirling => self.current_wind * 175.0,
+        let w = self.current_wind;
+        let abs_w = w.abs();
+        let speed = match mode {
+            WindMode::Calm => w * CALM_WIND_PX_PER_SEC,
+            WindMode::Steady => w * BASE_WIND_PX_PER_SEC,
+            WindMode::Gusty => {
+                let surge_mean = if abs_w > 0.02 {
+                    w.signum() * 0.35 * (18.0 + abs_w * 95.0)
+                } else {
+                    0.0
+                };
+                w * BASE_WIND_PX_PER_SEC + surge_mean
+            }
+            WindMode::Swirling => w * SWIRLING_WIND_PX_PER_SEC,
         };
         speed * sensitivity
     }
 
-    /// Evaluates horizontal wind velocity in pixels/second at `(sim_time, x, y)` for `depth`.
-    pub fn sample_vx(&self, sim_time: f32, x: f32, y: f32, depth: DepthLayer) -> f32 {
+    /// Returns expected representative horizontal drift speed in pixels/second for `depth`.
+    pub fn representative_vx(&self, depth: DepthLayer) -> f32 {
+        let mut total = 0.0f32;
+        for (idx, mode) in ALL_WIND_MODES.iter().copied().enumerate() {
+            let weight = self.mode_weights[idx];
+            if weight > 1e-4 {
+                total += weight * self.representative_vx_for_mode(mode, depth);
+            }
+        }
+        total
+    }
+
+    fn sample_vx_for_mode(
+        &self,
+        mode: WindMode,
+        sim_time: f32,
+        x: f32,
+        y: f32,
+        depth: DepthLayer,
+        harmonic: Option<f32>,
+    ) -> f32 {
         let sensitivity = profile_for_layer(depth).wind_sensitivity;
         let w = self.current_wind;
         let abs_w = w.abs();
-        let steady_base = match self.mode {
+        let steady_base = match mode {
             WindMode::Calm => w * CALM_WIND_PX_PER_SEC,
             WindMode::Steady | WindMode::Gusty => w * BASE_WIND_PX_PER_SEC,
             WindMode::Swirling => w * SWIRLING_WIND_PX_PER_SEC,
         };
-        if !sim_time.is_finite() || !x.is_finite() || !y.is_finite() {
+        let Some(harmonic) = harmonic else {
             return steady_base * sensitivity;
-        }
+        };
 
-        let h1 = (sim_time * 0.43 + x * 0.0021 + y * 0.0013).sin();
-        let h2 = (sim_time * 1.17 - x * 0.0047 + y * 0.0031).sin();
-        let h3 = (sim_time * 2.31 + x * 0.0083 - y * 0.0067).cos();
-        let harmonic = 0.55 * h1 + 0.30 * h2 + 0.15 * h3;
-
-        let flow = match self.mode {
+        let flow = match mode {
             WindMode::Calm => {
                 let soft_eddy = (sim_time * 0.28 + x * 0.0015 + y * 0.0011).sin();
                 let gust_amp = 5.0 + abs_w * 8.0;
@@ -225,6 +298,37 @@ impl WindField {
         flow * sensitivity
     }
 
+    /// Evaluates horizontal wind velocity in pixels/second at `(sim_time, x, y)` for `depth`.
+    pub fn sample_vx(&self, sim_time: f32, x: f32, y: f32, depth: DepthLayer) -> f32 {
+        let harmonic = if sim_time.is_finite() && x.is_finite() && y.is_finite() {
+            let h1 = (sim_time * 0.43 + x * 0.0021 + y * 0.0013).sin();
+            let h2 = (sim_time * 1.17 - x * 0.0047 + y * 0.0031).sin();
+            let h3 = (sim_time * 2.31 + x * 0.0083 - y * 0.0067).cos();
+            Some(0.55 * h1 + 0.30 * h2 + 0.15 * h3)
+        } else {
+            None
+        };
+
+        let mut total = 0.0f32;
+        for (idx, mode) in ALL_WIND_MODES.iter().copied().enumerate() {
+            let weight = self.mode_weights[idx];
+            if weight > 1e-4 {
+                total += weight * self.sample_vx_for_mode(mode, sim_time, x, y, depth, harmonic);
+            }
+        }
+        total
+    }
+
+    #[inline]
+    fn vy_amp_for_mode(mode: WindMode) -> f32 {
+        match mode {
+            WindMode::Calm => 3.5,
+            WindMode::Steady => 5.5,
+            WindMode::Gusty => 15.0,
+            WindMode::Swirling => 32.0,
+        }
+    }
+
     /// Evaluates vertical wind eddy turbulence in pixels/second at `(sim_time, x, y)` for `depth`.
     pub fn sample_vy(&self, sim_time: f32, x: f32, y: f32, depth: DepthLayer) -> f32 {
         if !sim_time.is_finite() || !x.is_finite() || !y.is_finite() {
@@ -234,12 +338,13 @@ impl WindField {
         let phase_a = (sim_time * 0.85 + y * 0.0055 - x * 0.0022).cos();
         let phase_b = (sim_time * 1.63 + x * 0.0049 + y * 0.0037).sin();
         let wave = 0.62 * phase_a + 0.38 * phase_b;
-        let amp = match self.mode {
-            WindMode::Calm => 3.5,
-            WindMode::Steady => 5.5,
-            WindMode::Gusty => 15.0,
-            WindMode::Swirling => 32.0,
-        };
+        let mut amp = 0.0f32;
+        for (idx, mode) in ALL_WIND_MODES.iter().copied().enumerate() {
+            let weight = self.mode_weights[idx];
+            if weight > 1e-4 {
+                amp += weight * Self::vy_amp_for_mode(mode);
+            }
+        }
         wave * amp * sensitivity
     }
 }
@@ -437,5 +542,60 @@ mod tests {
             field.advance(1.0 / 30.0);
         }
         assert!((field.effective_wind() - (-0.8)).abs() <= 1e-4);
+    }
+
+    #[test]
+    fn smooth_wind_mode_transition_blends_without_single_tick_velocity_jump() {
+        let mut field = WindField::new(0.8);
+        field.set_mode(WindMode::Calm);
+        let calm_rep = field.representative_vx(DepthLayer::Mid);
+
+        let mut swirling_ref = WindField::new(0.8);
+        swirling_ref.set_mode(WindMode::Swirling);
+        let swirl_rep = swirling_ref.representative_vx(DepthLayer::Mid);
+
+        let full_gap = (swirl_rep - calm_rep).abs();
+        assert!(full_gap > 60.0);
+
+        field.set_target_mode(WindMode::Swirling);
+        // Immediately after set_target_mode, active velocity matches Calm before advancing.
+        assert!((field.representative_vx(DepthLayer::Mid) - calm_rep).abs() <= 1e-3);
+
+        let mut prev_vx = field.sample_vx(1.0, 500.0, 300.0, DepthLayer::Mid);
+        let mut prev_rep = calm_rep;
+        for step in 0..90 {
+            let t = 1.0 + (step as f32) / 60.0;
+            field.advance(1.0 / 60.0);
+            let cur_rep = field.representative_vx(DepthLayer::Mid);
+            let cur_vx = field.sample_vx(t, 500.0, 300.0, DepthLayer::Mid);
+            assert!(
+                (cur_rep - prev_rep).abs() < full_gap * 0.08,
+                "single-tick representative_vx jump too large at step {step}: prev={prev_rep}, cur={cur_rep}"
+            );
+            assert!(
+                (cur_vx - prev_vx).abs() < full_gap * 0.20,
+                "single-tick sample_vx jump too large at step {step}: prev={prev_vx}, cur={cur_vx}"
+            );
+            prev_rep = cur_rep;
+            prev_vx = cur_vx;
+        }
+        // Converges near Swirling after extended easing.
+        for _ in 0..240 {
+            field.advance(1.0 / 60.0);
+        }
+        assert!((field.representative_vx(DepthLayer::Mid) - swirl_rep).abs() <= 0.1);
+
+        // Switching through Steady and Gusty stays continuous as well.
+        field.set_target_mode(WindMode::Steady);
+        let before_steady = field.representative_vx(DepthLayer::Mid);
+        field.advance(1.0 / 60.0);
+        let after_steady_1 = field.representative_vx(DepthLayer::Mid);
+        assert!((after_steady_1 - before_steady).abs() < 4.0);
+
+        field.set_target_mode(WindMode::Gusty);
+        let before_gusty = field.representative_vx(DepthLayer::Mid);
+        field.advance(1.0 / 60.0);
+        let after_gusty_1 = field.representative_vx(DepthLayer::Mid);
+        assert!((after_gusty_1 - before_gusty).abs() < 4.0);
     }
 }
