@@ -2874,4 +2874,117 @@ mod tests {
         assert!(surface.invalidations > 0);
         assert!(!display.pending_display_dirty);
     }
+
+    #[test]
+    fn simulated_mixed_dpi_hotplug_sequence_rebuilds_and_rescales_cleanly() {
+        let m_primary = Rect::new(0, 0, 1920, 1080);
+        let m_secondary_4k = Rect::new(1920, 0, 5760, 2160);
+        let m_portrait_neg = Rect::new(-1080, 0, 0, 1920);
+
+        let mut sim = Simulation::new(0x707_D91);
+        sim.set_display_scale(1.0);
+        sim.set_monitor_scales(vec![(m_primary, 1.0), (m_secondary_4k, 2.0)]);
+
+        let scene_dual = Scene {
+            monitors: vec![m_primary, m_secondary_4k],
+            surfaces: vec![WindowSurface::app(
+                WindowId(10),
+                Rect::new(2200, 200, 3200, 700),
+                true,
+            )],
+            cursor: None,
+        };
+        let scene_unplugged = Scene {
+            monitors: vec![m_primary],
+            surfaces: vec![WindowSurface::app(
+                WindowId(11),
+                Rect::new(100, 120, 900, 620),
+                true,
+            )],
+            cursor: None,
+        };
+        let scene_portrait = Scene {
+            monitors: vec![m_portrait_neg, m_primary],
+            surfaces: vec![WindowSurface::app(
+                WindowId(12),
+                Rect::new(-900, 200, -100, 700),
+                true,
+            )],
+            cursor: None,
+        };
+        let scene_dpi_only = scene_portrait.clone();
+
+        let mut tracker = ScriptedSceneSource {
+            responses: VecDeque::from([
+                Ok(scene_dual),
+                Ok(scene_unplugged),
+                Ok(scene_portrait),
+                Ok(scene_dpi_only),
+            ]),
+        };
+        let mut surface = MockSurface::new();
+        let mut display = DisplaySyncState::default();
+        let mut display_change_requested = false;
+
+        // 1) Initial dual mixed-DPI layout.
+        display.pending_display_dirty = true;
+        handle_display_change(
+            &mut tracker,
+            &mut sim,
+            &mut surface,
+            &mut display,
+            RunMode::Running,
+        )
+        .expect("step 1 dual monitor sync should succeed");
+        assert_eq!(surface.synced.len(), 1);
+        assert_eq!(surface.synced[0], vec![m_primary, m_secondary_4k]);
+
+        // 2) Unplug 4K secondary monitor.
+        display.pending_display_dirty = true;
+        handle_display_change(
+            &mut tracker,
+            &mut sim,
+            &mut surface,
+            &mut display,
+            RunMode::Running,
+        )
+        .expect("step 2 monitor unplug should succeed");
+        assert_eq!(surface.synced.len(), 2);
+        assert_eq!(surface.synced[1], vec![m_primary]);
+
+        // 3) Plug negative-origin portrait monitor at 200%.
+        sim.set_monitor_scales(vec![(m_portrait_neg, 2.0), (m_primary, 1.0)]);
+        display.pending_display_dirty = true;
+        handle_display_change(
+            &mut tracker,
+            &mut sim,
+            &mut surface,
+            &mut display,
+            RunMode::Running,
+        )
+        .expect("step 3 negative-origin portrait hotplug should succeed");
+        assert_eq!(surface.synced.len(), 3);
+        assert_eq!(surface.synced[2], vec![m_portrait_neg, m_primary]);
+
+        // 4) Tray/WM_DPICHANGED refresh without geometry change invalidates overlays cleanly.
+        let prev_invalidations = surface.invalidations;
+        mark_tray_display_changed(&mut display, &mut display_change_requested);
+        apply_display_event(
+            &mut tracker,
+            &mut sim,
+            &mut surface,
+            &mut display,
+            RunMode::Running,
+        )
+        .expect("step 4 DPI-only refresh should succeed");
+        assert!(surface.invalidations > prev_invalidations);
+        assert!(!display.pending_display_dirty);
+        sim.step(1.0 / 60.0);
+        assert!(
+            sim.frame()
+                .flakes
+                .iter()
+                .all(|f| f.x.is_finite() && f.y.is_finite())
+        );
+    }
 }

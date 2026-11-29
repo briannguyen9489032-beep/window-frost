@@ -21,7 +21,7 @@ Window Frost is an original Rust desktop snowfall application for Windows 11. Sn
 | `crates/wf-sim` | L1 | Deterministic snowfall, depth wind field, z-order top/bottom occlusion, sculpted drift relaxation, shake/close cascade clumps, cursor snow brush, icicles/shards, and autonomous snowplow/snowman toys |
 | `crates/wf-render` | L2 | Pure-Rust premultiplied BGRA software rasterizer (`draw` and `draw_dirty` via `DirtyTracker`), 8 procedural 32×32 snowflake sprites, sculpted drifts with skylight glints, clumps, icicles/shards, and toy sprites |
 | `crates/wf-win32` | L3 | Windows 11 monitor enumeration, DWM window & taskbar tracker, global cursor sampler, layered overlay presenter, tray host, modeless DPI-aware Settings window, atomic config store, startup registry helper, power sampler, and single-instance guard |
-| `crates/wf-cli` | L4 | Headless PNG scenario renderer (`render`), 60 FPS storyboard (`capture-motion`), toy choreography (`toys-demo`), command catalog (`commands`), and benchmark harness (`bench`) |
+| `crates/wf-cli` | L4 | Headless PNG scenario renderer (`render`), 60 FPS storyboard (`capture-motion`), toy choreography (`capture-motion --toys-demo`), command catalog (`commands`), and benchmark harness (`bench`) |
 | `crates/wf-app` | L4 | `window-frost.exe` desktop host wiring message-aware frame pacing, resume gating, display-change recovery, and overlay presentation |
 
 ## Build & Verify
@@ -46,7 +46,7 @@ target\x86_64-pc-windows-msvc\release\window-frost.exe
 
 ## Updates & Verification
 
-Window Frost is offline-by-default and contains **zero background networking or telemetry** (verified at build time by inspecting standard and delay-load PE import tables to reject `winhttp`, `wininet`, `ws2_32`, `wsock32`, `dnsapi`, `mswsock`, `urlmon`, `webio`, `iphlpapi`, and `cryptnet`).
+Window Frost is offline-by-default with no background networking or telemetry code paths; build verification additionally inspects standard and delay-load PE import tables to reject `winhttp`, `wininet`, `ws2_32`, `wsock32`, `dnsapi`, `mswsock`, `urlmon`, `webio`, `iphlpapi`, and `cryptnet`.
 
 - **Check the releases page manually:** Open **Tray -> Releases Page...** or click **Releases Page...** in Settings to open the public GitHub Releases page (`https://github.com/briannguyen9489032-beep/window-frost/releases/latest`) in your default browser.
 - **Same-path portable upgrade:**
@@ -66,8 +66,8 @@ cargo run -p wf-cli -- render --scenario full-showcase --theme dark --winter-the
 cargo run -p wf-cli -- render --scenario drag-inertia --theme dark --winter-theme classic_frost --preset winter_storm --frames 720 --out out\drag-inertia.png
 ```
 
-Supported `--scenario` values: `two-windows`, `overlap-close`, `taskbar-basic`, `full-showcase`, `drag-inertia`.  
-Supported `--theme` values: `dark`, `light`, `win11-light`.  
+Supported `--scenario` values: `two-windows`, `overlap-close`, `taskbar-basic`, `full-showcase`, `drag-inertia`.
+Supported `--theme` values: `dark`, `light`, `win11-light`.
 Supported `--winter-theme` values: `classic_frost`, `arctic_aurora`, `moonlit_silver`, `cozy_hearth`, `holiday_sparkle`.  
 Supported `--preset` values: `light_flurry`, `gentle_snow`, `winter_storm`, `blizzard`.  
 Additional tuning flags: `--scale <f32>`, `--frost <f32>`, `--flake-size <f32>`, `--snow-depth <f32>`, `--melt-speed <f32>`, `--intensity <f32>`, `--wind <f32>`.

@@ -724,8 +724,8 @@ impl SoftwareRasterizer {
     ///
     /// Returns the changed screen-space rectangle when pixels were cleared or drawn,
     /// `Some(target.screen)` on the first draw or when `target.screen` changes, or `None`
-    /// when `target` is invalid or both the previous and current frames have identical static frost,
-    /// drifts, and dynamic primitives.
+    /// when `target` is invalid or both static frost and drift hashes are unchanged and no
+    /// ephemeral primitives (flakes, icicles, shards, clumps, toys) occupy either frame.
     pub fn draw_dirty(
         &mut self,
         frame: Frame<'_>,
@@ -4028,5 +4028,66 @@ mod tests {
         );
         assert_eq!(dirty_bytes, full_bytes);
         assert!(dirty_raster.drift_chunk_cache.entries.len() <= DRIFT_CACHE_MAX_ENTRIES);
+    }
+
+    #[test]
+    fn cached_drift_body_matches_direct_at_4k_baseline_1800_witness() {
+        use crate::drift;
+        use wf_core::{DriftSegment, WinterTheme};
+
+        let mut heights = vec![20u8; 256];
+        let mid_patch = [20u8, 29, 28, 27, 27, 28, 36, 34, 29, 10, 29, 31, 25, 35, 22];
+        heights[121..136].copy_from_slice(&mid_patch);
+        heights[160] = 44;
+
+        let seg = DriftSegment {
+            owner: WindowId(1800),
+            x0: 100,
+            y: 1800,
+            contour_start: 0,
+            contour_len: heights.len() as u32,
+        };
+        let screen = Rect::new(0, 1740, 420, 1812);
+        let stride = (screen.width() as usize) * 4;
+
+        let mut cached_bytes = vec![0u8; (screen.height() as usize) * stride];
+        let mut cached_target = BgraTarget {
+            screen,
+            stride,
+            bytes: &mut cached_bytes,
+        };
+        let mut raster = SoftwareRasterizer::new();
+        raster.draw_cached_drift_strip(
+            &seg,
+            &heights,
+            4,
+            WinterTheme::ClassicFrost,
+            &mut cached_target,
+            None,
+        );
+
+        let mut direct_bytes = vec![0u8; (screen.height() as usize) * stride];
+        let mut direct_target = BgraTarget {
+            screen,
+            stride,
+            bytes: &mut direct_bytes,
+        };
+        let mut scratch = Vec::new();
+        drift::draw_sculpted_drift_with_scratch(
+            &seg,
+            &heights,
+            WinterTheme::ClassicFrost,
+            &mut direct_target,
+            &mut scratch,
+        );
+        drift::draw_drift_bezel_overhang_clamped(
+            &seg,
+            &heights,
+            WinterTheme::ClassicFrost,
+            4,
+            &mut direct_target,
+        );
+
+        assert_eq!(cached_bytes, direct_bytes);
     }
 }

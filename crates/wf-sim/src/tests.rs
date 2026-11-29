@@ -4164,6 +4164,80 @@ fn ambient_flake_reaches_tapered_open_end_shoulder_before_settling() {
 }
 
 #[test]
+fn interior_jagged_crest_contact_matches_smoothed_contour_within_one_pixel() {
+    let screen = Rect::new(0, 0, 1920, 1080);
+    let mut sim = Simulation::with_config(
+        0x591C_E157,
+        SimConfig {
+            auto_spawn: true,
+            flakes_per_megapixel: 0.0,
+            min_flakes: 0,
+            max_flakes: 0,
+            enable_monitor_bottom_fallback: false,
+            ..SimConfig::default()
+        },
+    );
+    let win = WindowId(89);
+    sim.apply_scene(Scene {
+        monitors: vec![screen],
+        surfaces: vec![WindowSurface::app(win, Rect::new(100, 300, 400, 600), true)],
+        cursor: None,
+    });
+    {
+        let owner = sim.owners.get_mut(&win).expect("window pile must exist");
+        for slot in &mut owner.cells[20..80] {
+            *slot = 2;
+        }
+        // Single 20px spike at col 50 flanked by 2px neighbors: rendered 15-tap crest is ~12.76px (y ~ 287.24).
+        owner.cells[50] = 20;
+    }
+    sim.rebuild_frame();
+
+    let mass_before: u32 = sim.owners[&win].cells[20..80]
+        .iter()
+        .map(|&h| u32::from(h))
+        .sum();
+    sim.ambient.clear();
+    sim.ambient.push(AmbientFlake {
+        x: 150.2,
+        y: 279.0, // already above raw 20px (y=280), must pass through y=280 without floating contact
+        vx: 0.0,
+        vy: 150.0,
+        sway_phase: 0.0,
+        sway_amp: 0.0,
+        radius: 2.0,
+        base_radius: Some(2.0),
+        sprite: 0,
+        alpha: 230,
+        pass_through: false,
+        depth: DepthLayer::Mid,
+        rotation_rad: 0.0,
+        rot_speed: 0.0,
+        flutter_phase: 0.0,
+    });
+    sim.step(1.0 / 60.0); // moves ~2.5px -> y ~ 281.5 (passed raw 280 crest line cleanly!)
+    assert_eq!(sim.ambient.len(), 1);
+    assert!(
+        sim.ambient[0].y > 280.5,
+        "flake above jagged 20px spike must descend past y=280 raw top, got y={}",
+        sim.ambient[0].y
+    );
+
+    // Step across smoothed ~287px crest until landing deposits at x=150.
+    for _ in 0..8 {
+        sim.step(1.0 / 60.0);
+    }
+    let mass_after: u32 = sim.owners[&win].cells[20..80]
+        .iter()
+        .map(|&h| u32::from(h))
+        .sum();
+    assert!(
+        mass_after > mass_before,
+        "flake must settle and deposit mass near the smoothed spike crest (before={mass_before}, after={mass_after})"
+    );
+}
+
+#[test]
 fn long_run_10000_step_deterministic_stability_with_toys_icicles_and_closes() {
     #[derive(Debug, PartialEq)]
     struct SoakCheckpoint {

@@ -164,39 +164,6 @@ pub fn draw_sculpted_drift_with_theme(
     draw_sculpted_drift_with_scratch(drift, heights, theme, target, &mut smooth_scratch);
 }
 
-#[inline]
-fn compute_smoothed_height_f32(heights: &[u8], col_idx: usize) -> f32 {
-    let raw_h = heights[col_idx];
-    if raw_h == 0 {
-        return 0.0;
-    }
-    let last_col = heights.len() - 1;
-    let h_m7 = f32::from(heights[col_idx.saturating_sub(7)]);
-    let h_m6 = f32::from(heights[col_idx.saturating_sub(6)]);
-    let h_m5 = f32::from(heights[col_idx.saturating_sub(5)]);
-    let h_m4 = f32::from(heights[col_idx.saturating_sub(4)]);
-    let h_m3 = f32::from(heights[col_idx.saturating_sub(3)]);
-    let h_m2 = f32::from(heights[col_idx.saturating_sub(2)]);
-    let h_m1 = f32::from(heights[col_idx.saturating_sub(1)]);
-    let center_h = f32::from(raw_h);
-    let h_p1 = f32::from(heights[(col_idx + 1).min(last_col)]);
-    let h_p2 = f32::from(heights[(col_idx + 2).min(last_col)]);
-    let h_p3 = f32::from(heights[(col_idx + 3).min(last_col)]);
-    let h_p4 = f32::from(heights[(col_idx + 4).min(last_col)]);
-    let h_p5 = f32::from(heights[(col_idx + 5).min(last_col)]);
-    let h_p6 = f32::from(heights[(col_idx + 6).min(last_col)]);
-    let h_p7 = f32::from(heights[(col_idx + 7).min(last_col)]);
-    (0.004 * (h_m7 + h_p7)
-        + 0.008 * (h_m6 + h_p6)
-        + 0.012 * (h_m5 + h_p5)
-        + 0.020 * (h_m4 + h_p4)
-        + 0.032 * (h_m3 + h_p3)
-        + 0.050 * (h_m2 + h_p2)
-        + 0.075 * (h_m1 + h_p1)
-        + 0.598 * center_h)
-        .clamp(0.0, center_h)
-}
-
 /// Renders a sculpted 3D snow drift reusing caller-owned `smooth_scratch` storage across frames
 /// and computing lighting slope from smoothed neighbor columns to prevent staircase striping.
 pub(crate) fn draw_sculpted_drift_with_scratch(
@@ -236,27 +203,7 @@ pub(crate) fn draw_sculpted_drift_with_scratch(
     smooth_scratch.clear();
     smooth_scratch.reserve(pad_end - pad_start);
     for col_idx in pad_start..pad_end {
-        let mut h = compute_smoothed_height_f32(heights, col_idx);
-        if heights.len() >= 16 {
-            let last_col = heights.len() - 1;
-            if heights[0] >= 4 {
-                let shoulder_w = (f32::from(heights[0]) * 0.65).clamp(4.0, 12.0);
-                let dist_left = col_idx as f32;
-                if dist_left < shoulder_w {
-                    let frac = ((dist_left + 0.5) / shoulder_w).clamp(0.0, 1.0);
-                    h *= (frac * std::f32::consts::FRAC_PI_2).sin();
-                }
-            }
-            if heights[last_col] >= 4 {
-                let shoulder_w = (f32::from(heights[last_col]) * 0.65).clamp(4.0, 12.0);
-                let dist_right = (last_col - col_idx) as f32;
-                if dist_right < shoulder_w {
-                    let frac = ((dist_right + 0.5) / shoulder_w).clamp(0.0, 1.0);
-                    h *= (frac * std::f32::consts::FRAC_PI_2).sin();
-                }
-            }
-        }
-        smooth_scratch.push(h);
+        smooth_scratch.push(wf_core::sculpted_drift_crest_height(heights, col_idx));
     }
     let scratch_len = smooth_scratch.len();
 
@@ -288,8 +235,7 @@ pub(crate) fn draw_sculpted_drift_with_scratch(
         let slope_lit = (slope / 1.1).clamp(-1.0, 1.0);
 
         let min_allowed_y = base_y - i64::from(raw_h);
-        let top_f = (base_y as f32) - smooth_h;
-        let first_y = (top_f.floor() as i64).max(min_allowed_y);
+        let first_y = (base_y - (smooth_h.ceil() as i64)).max(min_allowed_y);
         let y_start = first_y.clamp(0, target_h) as i32;
         let y_end = base_y.clamp(0, target_h) as i32;
         if y_end <= y_start {
@@ -297,7 +243,6 @@ pub(crate) fn draw_sculpted_drift_with_scratch(
         }
 
         let col_x_byte = (lx as usize) * 4;
-        let base_y_f = base_y as f32;
         let body_span = (smooth_h - 2.0).max(1.0);
         let inv_body_span = 1.0 / body_span;
         let contact1_base = if smooth_h >= 3.0 {
@@ -313,15 +258,14 @@ pub(crate) fn draw_sculpted_drift_with_scratch(
 
         for ly in y_start..y_end {
             let ly_i64 = i64::from(ly);
-            let row_top = ly_i64 as f32;
-            let row_bot = (ly_i64 + 1) as f32;
-            let cov = (row_bot.min(base_y_f) - row_top.max(top_f)).clamp(0.0, 1.0);
+            let dist_from_base = base_y - ly_i64;
+            let row_bot_rel = (dist_from_base - 1) as f32;
+            let cov = (smooth_h - row_bot_rel).clamp(0.0, 1.0);
             if cov <= 0.0 {
                 continue;
             }
 
-            let depth_from_crest = ((row_top + 0.5) - top_f).max(0.0);
-            let dist_from_base = base_y - ly_i64;
+            let depth_from_crest = (smooth_h - (row_bot_rel + 0.5)).max(0.0);
             if depth_from_crest >= 1.95 && dist_from_base >= 4 && cov >= 0.999 {
                 let body_t = smoothstep_f32((depth_from_crest - 1.5) * inv_body_span);
                 let mut rgb = lerp_rgb_f32(upper, lower, body_t);

@@ -2728,8 +2728,7 @@ fn visible_crest_height_at(cells: &[u8], idx: usize, max_height: u8) -> u8 {
     let Some(&raw_cell) = cells.get(idx) else {
         return 0;
     };
-    let raw_h = raw_cell.min(max_height);
-    if raw_h == 0 {
+    if raw_cell == 0 || max_height == 0 {
         return 0;
     }
 
@@ -2746,37 +2745,11 @@ fn visible_crest_height_at(cells: &[u8], idx: usize, max_height: u8) -> u8 {
         right_steps += 1;
     }
 
-    let dist_left = idx - run_start;
-    let dist_right = run_end - 1 - idx;
-    // Fast-path interior columns strictly outside the 12px max shoulder radius.
-    if dist_left >= 12 && dist_right >= 12 {
-        return raw_h;
-    }
-    if run_end - run_start < 16 {
-        return raw_h;
-    }
-
-    let mut factor = 1.0_f32;
-    if left_steps < 16 && cells[run_start] >= 4 {
-        let shoulder_w = (f32::from(cells[run_start]) * 0.65).clamp(4.0, 12.0);
-        let d = dist_left as f32;
-        if d < shoulder_w {
-            let frac = ((d + 0.5) / shoulder_w).clamp(0.0, 1.0);
-            factor *= (frac * std::f32::consts::FRAC_PI_2).sin();
-        }
-    }
-    if right_steps < 16 && cells[run_end - 1] >= 4 {
-        let shoulder_w = (f32::from(cells[run_end - 1]) * 0.65).clamp(4.0, 12.0);
-        let d = dist_right as f32;
-        if d < shoulder_w {
-            let frac = ((d + 0.5) / shoulder_w).clamp(0.0, 1.0);
-            factor *= (frac * std::f32::consts::FRAC_PI_2).sin();
-        }
-    }
-
-    (f32::from(raw_h) * factor)
-        .round()
-        .clamp(0.0, f32::from(max_height)) as u8
+    // Evaluate the exact canonical sculpted crest contour over the local contiguous non-zero run
+    // in O(1) bounded work (`sculpted_drift_crest_height` only reads +/-7 neighbors and endpoints within 12px).
+    let smoothed =
+        wf_core::sculpted_drift_crest_height(&cells[run_start..run_end], idx - run_start);
+    smoothed.round().clamp(0.0, f32::from(max_height)) as u8
 }
 
 #[cfg(test)]

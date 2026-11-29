@@ -242,6 +242,72 @@ impl<'a> Frame<'a> {
     }
 }
 
+/// Evaluates the 15-tap smoothed drift crest height at `col_idx` (clamped `0.0..=heights[col_idx]`).
+#[inline]
+pub fn smoothed_drift_height(heights: &[u8], col_idx: usize) -> f32 {
+    let Some(&raw_h) = heights.get(col_idx) else {
+        return 0.0;
+    };
+    if raw_h == 0 {
+        return 0.0;
+    }
+    let last_col = heights.len() - 1;
+    let h_m7 = f32::from(heights[col_idx.saturating_sub(7)]);
+    let h_m6 = f32::from(heights[col_idx.saturating_sub(6)]);
+    let h_m5 = f32::from(heights[col_idx.saturating_sub(5)]);
+    let h_m4 = f32::from(heights[col_idx.saturating_sub(4)]);
+    let h_m3 = f32::from(heights[col_idx.saturating_sub(3)]);
+    let h_m2 = f32::from(heights[col_idx.saturating_sub(2)]);
+    let h_m1 = f32::from(heights[col_idx.saturating_sub(1)]);
+    let center_h = f32::from(raw_h);
+    let h_p1 = f32::from(heights[(col_idx + 1).min(last_col)]);
+    let h_p2 = f32::from(heights[(col_idx + 2).min(last_col)]);
+    let h_p3 = f32::from(heights[(col_idx + 3).min(last_col)]);
+    let h_p4 = f32::from(heights[(col_idx + 4).min(last_col)]);
+    let h_p5 = f32::from(heights[(col_idx + 5).min(last_col)]);
+    let h_p6 = f32::from(heights[(col_idx + 6).min(last_col)]);
+    let h_p7 = f32::from(heights[(col_idx + 7).min(last_col)]);
+    (0.004 * (h_m7 + h_p7)
+        + 0.008 * (h_m6 + h_p6)
+        + 0.012 * (h_m5 + h_p5)
+        + 0.020 * (h_m4 + h_p4)
+        + 0.032 * (h_m3 + h_p3)
+        + 0.050 * (h_m2 + h_p2)
+        + 0.075 * (h_m1 + h_p1)
+        + 0.598 * center_h)
+        .clamp(0.0, center_h)
+}
+
+/// Evaluates the canonical sculpted snowbank crest height at `col_idx` (15-tap smoothing plus
+/// quarter-sine open-end shoulder rounding when `heights.len() >= 16`).
+#[inline]
+pub fn sculpted_drift_crest_height(heights: &[u8], col_idx: usize) -> f32 {
+    let mut h = smoothed_drift_height(heights, col_idx);
+    if h <= 0.0 {
+        return 0.0;
+    }
+    if heights.len() >= 16 {
+        let last_col = heights.len() - 1;
+        if heights[0] >= 4 {
+            let shoulder_w = (f32::from(heights[0]) * 0.65).clamp(4.0, 12.0);
+            let dist_left = col_idx as f32;
+            if dist_left < shoulder_w {
+                let frac = ((dist_left + 0.5) / shoulder_w).clamp(0.0, 1.0);
+                h *= (frac * std::f32::consts::FRAC_PI_2).sin();
+            }
+        }
+        if heights[last_col] >= 4 {
+            let shoulder_w = (f32::from(heights[last_col]) * 0.65).clamp(4.0, 12.0);
+            let dist_right = (last_col - col_idx) as f32;
+            if dist_right < shoulder_w {
+                let frac = ((dist_right + 0.5) / shoulder_w).clamp(0.0, 1.0);
+                h *= (frac * std::f32::consts::FRAC_PI_2).sin();
+            }
+        }
+    }
+    h
+}
+
 #[cfg(test)]
 mod tests {
     use super::DirtyRegionState;
@@ -273,5 +339,29 @@ mod tests {
         assert_eq!(state.tile_cols, 0);
         assert_eq!(state.tile_rows, 0);
         assert_eq!(state.last_frost_key, None);
+    }
+
+    #[test]
+    fn canonical_crest_height_smooths_spikes_and_rounds_open_shoulders() {
+        use super::{sculpted_drift_crest_height, smoothed_drift_height};
+
+        let mut spike = vec![2u8; 32];
+        spike[16] = 20;
+        let s = smoothed_drift_height(&spike, 16);
+        assert!(
+            s > 12.0 && s < 13.5,
+            "expected ~12.76 smoothed spike, got {s}"
+        );
+        assert_eq!(smoothed_drift_height(&[0, 10, 0], 1), 5.98);
+        assert_eq!(smoothed_drift_height(&[0, 10, 0], 0), 0.0);
+
+        let bar = vec![24u8; 32];
+        let edge = sculpted_drift_crest_height(&bar, 0);
+        let mid = sculpted_drift_crest_height(&bar, 16);
+        assert!(
+            edge > 0.0 && edge < 4.0,
+            "expected tapered left shoulder, got {edge}"
+        );
+        assert!((mid - 24.0).abs() < 1e-3);
     }
 }

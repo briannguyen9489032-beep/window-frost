@@ -265,22 +265,26 @@ pub(crate) fn should_emit_preset_command(
     selendok_code: u16,
     selendcancel_code: u16,
     is_custom: bool,
+    is_dropped: bool,
     selchange_pending: &mut bool,
 ) -> bool {
     if notif == selchange_code {
-        *selchange_pending = true;
-        true
-    } else if notif == selendok_code {
-        if *selchange_pending {
-            *selchange_pending = false;
+        if is_dropped {
+            // Defer emission while the dropdown list is open so Escape/cancel never mutates or
+            // persists config or erases custom tuning.
+            *selchange_pending = true;
             false
         } else {
-            is_custom
+            *selchange_pending = false;
+            true
         }
-    } else if notif == selendcancel_code {
+    } else if notif == selendok_code {
         let was_pending = *selchange_pending;
         *selchange_pending = false;
-        was_pending
+        was_pending || is_custom
+    } else if notif == selendcancel_code {
+        *selchange_pending = false;
+        false
     } else {
         false
     }
@@ -886,6 +890,12 @@ mod imp {
         }
     }
 
+    fn is_combo_dropped(combo: HWND) -> bool {
+        const CB_GETDROPPEDSTATE: u32 = 0x0157;
+        // SAFETY: `combo` is a valid COMBOBOX HWND on the settings UI thread.
+        unsafe { SendMessageW(combo, CB_GETDROPPEDSTATE, Some(WPARAM(0)), Some(LPARAM(0))).0 != 0 }
+    }
+
     fn set_combo_selection(combo: HWND, index: usize) {
         // SAFETY: `combo` is a valid COMBOBOX HWND.
         let current =
@@ -1387,11 +1397,15 @@ mod imp {
 
     fn apply_state_to_controls(cell: &RefCell<SettingsState>, cfg: AppConfig, paused: bool) {
         let cfg = cfg.sanitized();
-        let (controls, prev_paused, prev_custom) = {
+        let controls = cell.borrow().controls;
+        let preset_dropped = is_combo_dropped(controls.preset_combo);
+        let (prev_paused, prev_custom) = {
             let mut st = cell.borrow_mut();
             st.syncing = true;
-            st.preset_selchange_pending = false;
-            (st.controls, st.last_paused, st.last_preset_custom)
+            if !preset_dropped {
+                st.preset_selchange_pending = false;
+            }
+            (st.last_paused, st.last_preset_custom)
         };
         let _guard = SyncGuard(cell);
 
@@ -1400,7 +1414,9 @@ mod imp {
             set_window_text_str(controls.lbl_preset, format_preset_label(is_custom));
             cell.borrow_mut().last_preset_custom = Some(is_custom);
         }
-        set_combo_selection(controls.preset_combo, combo_index_for_preset(cfg.preset));
+        if !preset_dropped {
+            set_combo_selection(controls.preset_combo, combo_index_for_preset(cfg.preset));
+        }
         set_combo_selection(controls.theme_combo, combo_index_for_theme(cfg.theme));
         set_combo_selection(
             controls.wind_mode_combo,
@@ -1498,12 +1514,14 @@ mod imp {
 
         let cmd = match ctrl_id {
             ID_PRESET_COMBO => {
+                let is_dropped = is_combo_dropped(controls.preset_combo);
                 let emit = should_emit_preset_command(
                     notif,
                     CBN_SELCHANGE as u16,
                     CBN_SELENDOK as u16,
                     CBN_SELENDCANCEL as u16,
                     is_custom,
+                    is_dropped,
                     &mut selchange_pending,
                 );
                 cell.borrow_mut().preset_selchange_pending = selchange_pending;
@@ -2568,6 +2586,26 @@ mod tests {
     }
 
     #[test]
+    fn settings_window_clamps_back_to_primary_after_secondary_4k_unplug() {
+        let primary_work = Rect::new(0, 0, 1920, 1040);
+        let restored_from_4k = Rect::new(2500, 300, 3500, 1216);
+        let (x, y) = clamp_window_rect_to_work_area(restored_from_4k, primary_work);
+        assert!(x >= primary_work.left && x + restored_from_4k.width() <= primary_work.right);
+        assert!(y >= primary_work.top && y + restored_from_4k.height() <= primary_work.bottom);
+
+        let portrait_neg_work = Rect::new(-1080, 0, 0, 1880);
+        let (px, py) = clamp_window_rect_to_work_area(restored_from_4k, portrait_neg_work);
+        assert!(
+            px >= portrait_neg_work.left
+                && px + restored_from_4k.width() <= portrait_neg_work.right
+        );
+        assert!(
+            py >= portrait_neg_work.top
+                && py + restored_from_4k.height() <= portrait_neg_work.bottom
+        );
+    }
+
+    #[test]
     fn preset_combo_selendok_resets_custom_without_double_firing_on_selchange() {
         use super::should_emit_preset_command;
 
@@ -2575,78 +2613,94 @@ mod tests {
         const SELENDOK: u16 = 9;
         const SELENDCANCEL: u16 = 10;
 
-        // 1) Normal new-preset selection sends SELCHANGE followed by SELENDOK: fires once.
+        // 1) Dropped dropdown: browsing via SELCHANGE is deferred (0 emits) until SELENDOK commits (1 emit).
         let mut pending = false;
-        assert!(should_emit_preset_command(
+        assert!(!should_emit_preset_command(
             SELCHANGE,
             SELCHANGE,
             SELENDOK,
             SELENDCANCEL,
+            true,
+            true,
+            &mut pending
+        ));
+        assert!(pending);
+        assert!(should_emit_preset_command(
+            SELENDOK,
+            SELCHANGE,
+            SELENDOK,
+            SELENDCANCEL,
+            true,
+            false,
+            &mut pending
+        ));
+        assert!(!pending);
+
+        // 2) Dropped dropdown: browsing via SELCHANGE then Escape/click-away (SELENDCANCEL) emits 0 commands!
+        assert!(!should_emit_preset_command(
+            SELCHANGE,
+            SELCHANGE,
+            SELENDOK,
+            SELENDCANCEL,
+            true,
             true,
             &mut pending
         ));
         assert!(pending);
         assert!(!should_emit_preset_command(
-            SELENDOK,
+            SELENDCANCEL,
             SELCHANGE,
             SELENDOK,
             SELENDCANCEL,
             true,
+            false,
             &mut pending
         ));
         assert!(!pending);
 
-        // 2) Re-selecting already-active preset while Custom sends SELENDOK only: must fire!
+        // 3) Closed dropdown: arrow key sends SELCHANGE with is_dropped=false: emits immediately, SELENDOK no-op.
         assert!(should_emit_preset_command(
-            SELENDOK,
+            SELCHANGE,
             SELCHANGE,
             SELENDOK,
             SELENDCANCEL,
-            true,
+            false,
+            false,
             &mut pending
         ));
         assert!(!pending);
-
-        // 3) Re-selecting already-active preset when NOT Custom: no-op.
         assert!(!should_emit_preset_command(
             SELENDOK,
             SELCHANGE,
             SELENDOK,
             SELENDCANCEL,
             false,
+            false,
             &mut pending
         ));
 
-        // 4) Canceling dropdown after an exploratory SELCHANGE emits command once to revert preview.
+        // 4) Re-selecting already-active preset while Custom sends SELENDOK only: must fire!
         assert!(should_emit_preset_command(
-            SELCHANGE,
+            SELENDOK,
             SELCHANGE,
             SELENDOK,
             SELENDCANCEL,
             true,
-            &mut pending
-        ));
-        assert!(pending);
-        assert!(should_emit_preset_command(
-            SELENDCANCEL,
-            SELCHANGE,
-            SELENDOK,
-            SELENDCANCEL,
-            true,
+            false,
             &mut pending
         ));
         assert!(!pending);
 
-        // 5) Canceling dropdown without prior SELCHANGE is a no-op.
+        // 5) Re-selecting already-active preset when NOT Custom: no-op.
         assert!(!should_emit_preset_command(
-            SELENDCANCEL,
+            SELENDOK,
             SELCHANGE,
             SELENDOK,
             SELENDCANCEL,
-            true,
+            false,
+            false,
             &mut pending
         ));
-        assert!(!pending);
     }
 
     #[cfg(windows)]
@@ -2658,7 +2712,7 @@ mod tests {
         use wf_core::{AppConfig, Command};
         use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
         use windows::Win32::UI::WindowsAndMessaging::{
-            CBN_SELENDOK, SendMessageW, WM_CLOSE, WM_COMMAND,
+            CBN_SELENDCANCEL, CBN_SELENDOK, SendMessageW, WM_CLOSE, WM_COMMAND,
         };
 
         let _ = crate::init_dpi_awareness();
@@ -2715,6 +2769,18 @@ mod tests {
             assert!(btn_rc.right <= client_origin.x + client_rc.right);
             assert!(btn_rc.bottom <= client_origin.y + client_rc.bottom);
         }
+
+        // Canceling preset dropdown (CBN_SELENDCANCEL) after syncing emits zero commands.
+        // SAFETY: `raw_hwnd` is the live settings window HWND for this test scope.
+        unsafe {
+            let _ = SendMessageW(
+                HWND(raw_hwnd as *mut c_void),
+                WM_COMMAND,
+                Some(WPARAM(((CBN_SELENDCANCEL as usize) << 16) | 101)),
+                Some(LPARAM(0)),
+            );
+        }
+        assert!(win.take_commands().is_empty());
 
         // Re-selecting active preset while Custom (CBN_SELENDOK) emits Command::SetPreset.
         // SAFETY: `raw_hwnd` is the live settings window HWND for this test scope.
