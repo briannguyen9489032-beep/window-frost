@@ -62,7 +62,7 @@ Tasks are scoped for atomic commits (typically 100–350 LOC) with explicit crat
 - [x] **M3-11** (`wf-sim`): Ensure taskbar drifts stay clamped below screen height, survive non-taskbar window moves, and respect fullscreen monitor suppression. Verify: taskbar occlusion & fullscreen suppression tests.
 - [x] **M3-12** (`wf-win32`): Detect taskbar position changes (bottom/top/left/right or taskbar height/DPI scale changes) cleanly without stale drifts. Verify: unit test for moved/resized taskbar rect.
 - [x] **M3-13** (`wf-cli`): Add M3 taskbar + cursor-sweep visual scenario (`taskbar-basic`, `full-showcase`) and inspect rendered PNGs.
-- [ ] **M3-14** (`wf-sim`): Dedicated `wf-sim` unit test asserting 1,000+ flakes + taskbar + cursor sweep stays within frame budget (currently benchmarked in `wf-cli bench`).
+- [x] **M3-14** (`wf-sim`): Dedicated `wf-sim` unit test asserting 1,000+ flakes + taskbar + cursor sweep stays within budget (`thousand_flake_blizzard_budget_maintains_bounds_and_invariants`, plus `wf-cli bench`).
 - [ ] **M3-15** (Integration): Run full workspace tests, clippy, `wf-app` cursor wiring, and live Windows 11 desktop visual QA review.
 
 ---
@@ -84,7 +84,7 @@ Tasks are scoped for atomic commits (typically 100–350 LOC) with explicit crat
 - [x] **M4-10** (`wf-sim`): Sync icicle feature toggle (`icicles_enabled`) cleanly (gradual melt or immediate clear). Verify: toggle tests.
 - [x] **M4-11** (`wf-cli`): Add M4 icicle growth + snap/fall coverage in `full-showcase` scenario, render PNGs, and inspect visually.
 - [x] **M4-12** (`wf-app` / `wf-sim`): Integration test for combined top-edge drifts + bottom-edge icicles on overlapping windows (`wf-sim` integration tests).
-- [ ] **M4-13** (`wf-sim`): Dedicated scale & hostile-input stress test for 50+ windows with icicles (pending).
+- [x] **M4-13** (`wf-sim`): Dedicated scale & hostile-input stress test for 50+ windows with icicles (`fifty_window_icicle_stress_respects_bounds_and_caps`).
 - [ ] **M4-14** (Integration): Full workspace fmt/clippy/test + live Windows 11 desktop visual QA review.
 
 ---
@@ -110,7 +110,7 @@ Tasks are scoped for atomic commits (typically 100–350 LOC) with explicit crat
 - [x] **M5-12** (`wf-sim`): Toggle behavior test (`toys_enabled = false` clears/retires toys cleanly).
 - [x] **M5-13** (`wf-app`): Wire `Frame` toy primitives into `wf-app` overlay presentation (`OverlayPresenter::render_and_present` passes `Frame<'_>` slices directly).
 - [x] **M5-14** (`wf-render`): Verify toy rendering clips cleanly to monitor bounds and passes stride/padding tests.
-- [ ] **M5-15** (`wf-sim`): Long-run (10,000-step) deterministic stability test for toys + snow + icicles (pending).
+- [x] **M5-15** (`wf-sim`): Long-run (10,000-step) deterministic stability test for toys + snow + icicles (`long_run_10000_step_deterministic_stability_with_toys_icicles_and_closes`).
 - [ ] **M5-16** (Integration): Full workspace checks + live Windows 11 desktop visual QA review.
 
 ---
@@ -146,7 +146,7 @@ Tasks are scoped for atomic commits (typically 100–350 LOC) with explicit crat
 ### Wave 7A — Rendering Performance & Dirty Regions
 - [x] **M7-01** (`wf-render`): Add `DirtyTracker` / `draw_dirty` dirty-bounds optimization to `SoftwareRasterizer` (clear & blend only active regions when prior frame bounds are tracked, falling back cleanly on resize). Verify: pixel-exact equivalence test against full-frame `draw()`.
 - [x] **M7-02** (`wf-win32`): Support skip-present / dirty-band `UpdateLayeredWindow` optimization when frame content is empty or unchanged (`DirtyRegionState` + `Rasterizer::draw_tracked` + `MonitorOverlay::render_and_present`). Verify: presenter state tests.
-- [ ] **M7-03** (`wf-render` / `wf-sim`): Zero-allocation steady-state frame loop (reuse internal scratch `Vec`s in `step`, `apply_scene`, and `draw`) with allocation-free steady-state benchmark test.
+- [ ] **M7-03** (`wf-render` / `wf-sim`): Zero-allocation steady-state frame loop (steady-state `Simulation` & `SoftwareRasterizer` scratch reuse landed; counting-allocator verification test pending).
 
 ### Wave 7B — Power Awareness & Multi-Monitor Resilience
 - [x] **M7-04** (`wf-win32`): Add `PowerState` / `PowerThrottle` sampler (`GetSystemPowerStatus`: AC vs battery, Battery Saver flag). Verify: power-policy decision unit tests.

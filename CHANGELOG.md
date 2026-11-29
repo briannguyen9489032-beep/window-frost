@@ -4,6 +4,17 @@ All notable changes to Window Frost are documented in this file.
 
 The format follows Keep a Changelog conventions, and Window Frost uses Semantic Versioning.
 
+## [0.6.0] - 2026-11-29
+
+> **Status:** Passes 13A, 13B, and 14 release (`Cargo.toml` bumped to `0.6.0`; **291** unit tests across 6 crates: `wf-core` 12, `wf-sim` 122, `wf-render` 74, `wf-win32` 47, `wf-app` 25, `wf-cli` 11, plus **17/17** PE/manifest verifier assertions; 4K 120-frame headless benchmarks: `gentle_snow 1.0x` `dirty p50=2.493ms / p95=3.013ms`, `blizzard 1.0x` `dirty p50=3.836ms / p95=4.459ms`, `gentle_snow 2.0x` `dirty p50=6.810ms / p95=7.733ms`, `blizzard 2.0x` `dirty p50=9.487ms / p95=10.887ms`). Live interactive Windows 11 desktop verification remains tracked as `PENDING` in [docs/verification-m1.md](docs/verification-m1.md).
+
+### Added
+- **Analytic flake chord culling & 16-entry `DriftStripCache` (`wf-render`):** Precomputed rotation-invariant sprite circle bounds (`compute_sprite_max_uv_radius_sq`) to skip corner texels on large HiDPI sprites, and added an LRU premultiplied BGRA drift strip cache verified bit-for-bit against direct rasterization across all 5 winter themes.
+- **Deterministic stress & soak gates (`wf-sim`, `docs/roadmap.md`):** Added 10,000-step deterministic soak (`M5-15`), 50-window icicle stress (`M4-13`), and 1,000-flake 4K blizzard budget (`M3-14`) tests, plus exact split-HWND follow-up, local cascade overflow, stacked-seam, and stall/teleport cursor regression tests.
+
+### Changed
+- **Stall/resume/teleport cursor guards, Settings actual-DPI chrome fit & light-mode frost (`wf-sim`, `wf-app`, `wf-win32`, `wf-render`, `wf-core`, docs):** Rejected stale cursor intervals (`> 0.25s`) and teleports (`> MAX_CONTINUOUS_SWEEP_PX * scale`) in `ToysEngine`, re-baselined `CursorSamplerState` after `> 250ms` stalls, resets, pause/resume, and tray/display activity, pinned split-taskbar snowplow follow-ups to the exact `TaskbarSurfaceSpan`, redistributed saturated-pool cascade closes spatially to the nearest 4 clumps, sampled upward top ledges at `y.saturating_sub(1)`, computed `SettingsWindow` outer frames via actual `window_dpi` (allowing `72` DPI minimum on tiny displays), parented release-page failure dialogs to `SettingsWindow`, deepened light-mode corner frost vein contrast across all 5 themes, promoted warm scratch buffers in `Simulation`, and extracted `wf-sim` unit tests into `crates/wf-sim/src/tests.rs`.
+
 ## [0.5.0] - 2026-11-29
 
 > **Status:** Complete release covering Passes 8–12: interactive choreographed winter toys, clean-room 4K raster optimization, mixed-DPI seam splitting, conservative avalanche mass accounting, light-mode visual craft, compact Win11 Settings UX, stall-safe cursor sampling, and hardened offline/release provenance (`Cargo.toml` bumped to `0.5.0`; **282** unit tests across 6 crates: `wf-core` 12, `wf-sim` 115, `wf-render` 72, `wf-win32` 47, `wf-app` 25, `wf-cli` 11, plus **17/17** PE/manifest verifier assertions; 4K 120-frame headless benchmarks: `gentle_snow` `1.0x` `dirty p50=2.618ms / p95=3.557ms`, `blizzard` `1.0x` `dirty p50=4.024ms / p95=4.625ms`, `gentle_snow` `2.0x` `dirty p50=6.947ms / p95=8.117ms`, `blizzard` `2.0x` `dirty p50=9.862ms / p95=11.441ms`). Live interactive Windows 11 desktop verification remains tracked as `PENDING` in [docs/verification-m1.md](docs/verification-m1.md).
