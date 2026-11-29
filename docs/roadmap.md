@@ -146,7 +146,7 @@ Tasks are scoped for atomic commits (typically 100–350 LOC) with explicit crat
 ### Wave 7A — Rendering Performance & Dirty Regions
 - [x] **M7-01** (`wf-render`): Add `DirtyTracker` / `draw_dirty` dirty-bounds optimization to `SoftwareRasterizer` (clear & blend only active regions when prior frame bounds are tracked, falling back cleanly on resize). Verify: pixel-exact equivalence test against full-frame `draw()`.
 - [x] **M7-02** (`wf-win32`): Support skip-present / dirty-band `UpdateLayeredWindow` optimization when frame content is empty or unchanged (`DirtyRegionState` + `Rasterizer::draw_tracked` + `MonitorOverlay::render_and_present`). Verify: presenter state tests.
-- [ ] **M7-03** (`wf-render` / `wf-sim`): Zero-allocation steady-state frame loop (steady-state `Simulation` & `SoftwareRasterizer` scratch reuse landed; counting-allocator verification test pending).
+- [ ] **M7-03** (`wf-render` / `wf-sim`): Zero-allocation steady-state frame loop (steady-state `Simulation`, `occlusion`, `icicles`, `apply_scene_ref_with_dt`, and `SoftwareRasterizer` scratch reuse + safe capacity-invariance tests landed with `unsafe_code = "deny"` preserved; external `GlobalAlloc` counting test remains open under workspace `unsafe_code` policy).
 
 ### Wave 7B — Power Awareness & Multi-Monitor Resilience
 - [x] **M7-04** (`wf-win32`): Add `PowerState` / `PowerThrottle` sampler (`GetSystemPowerStatus`: AC vs battery, Battery Saver flag). Verify: power-policy decision unit tests.
