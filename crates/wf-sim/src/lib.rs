@@ -541,9 +541,10 @@ impl Simulation {
 
         if self.app_config.toys_enabled {
             self.scratch_toy_spray.clear();
-            if self.toys.apply_cursor_knock(
+            if self.toys.apply_cursor_knock_with_dt(
                 sample,
                 prev_cursor,
+                dt_secs,
                 &mut self.rng,
                 &mut self.scratch_toy_spray,
             ) {
@@ -1419,6 +1420,19 @@ impl Simulation {
                     ttl: p.ttl,
                     max_ttl: p.max_ttl,
                 });
+            }
+            if self.app_config.icicles_enabled
+                && let Some((plow_rect, facing, p_scale)) = self.toys.active_plow_hit_rect()
+            {
+                let dir = match facing {
+                    Facing::Right => 1.0,
+                    Facing::Left => -1.0,
+                };
+                let _ = self.icicles.snap_icicles_in_rect(
+                    plow_rect,
+                    dir * 55.0 * p_scale,
+                    -25.0 * p_scale,
+                );
             }
         }
 
@@ -6806,6 +6820,76 @@ mod tests {
         assert!(
             sim.frame().snowmen.is_empty(),
             "expected TriggerSnowman on fully blocked taskbar to produce zero ghost frame"
+        );
+    }
+
+    #[test]
+    fn snowplow_snaps_low_hanging_icicles_into_falling_shards() {
+        let mut sim = Simulation::new(0x5A99_1C1C);
+        let screen = Rect::new(0, 0, 1280, 720);
+        let taskbar =
+            WindowSurface::taskbar(WindowId(1), Rect::new(0, 672, 1280, 720), Edge::Top, true);
+        // Low window hangs 24px above taskbar (y=648), inside snowplow cab/blade sweep.
+        let low_win = WindowSurface::app(WindowId(2), Rect::new(220, 420, 460, 648), true);
+        // High window far above the taskbar whose icicles must remain untouched.
+        let high_win = WindowSurface::app(WindowId(3), Rect::new(720, 120, 960, 320), true);
+        sim.apply_scene(Scene {
+            monitors: vec![screen],
+            surfaces: vec![taskbar, low_win, high_win],
+            cursor: None,
+        });
+
+        let _ = sim.apply_command(Command::SetToysEnabled(false));
+        for _ in 0..320 {
+            sim.step(1.0 / 30.0);
+        }
+        let low_before = sim
+            .frame()
+            .icicles
+            .iter()
+            .filter(|ic| ic.owner == WindowId(2))
+            .count();
+        let high_before = sim
+            .frame()
+            .icicles
+            .iter()
+            .filter(|ic| ic.owner == WindowId(3))
+            .count();
+        assert!(
+            low_before > 0 && high_before > 0,
+            "expected icicles on both low ({low_before}) and high ({high_before}) windows"
+        );
+
+        let _ = sim.apply_command(Command::SetToysEnabled(true));
+        sim.trigger_snowplow_for_test();
+        let mut saw_shards = false;
+        let mut min_low_after = low_before;
+        for _ in 0..240 {
+            sim.step(1.0 / 30.0);
+            if !sim.frame().shards.is_empty() {
+                saw_shards = true;
+            }
+            let cur_low = sim
+                .frame()
+                .icicles
+                .iter()
+                .filter(|ic| ic.owner == WindowId(2))
+                .count();
+            min_low_after = min_low_after.min(cur_low);
+        }
+        let high_after = sim
+            .frame()
+            .icicles
+            .iter()
+            .filter(|ic| ic.owner == WindowId(3))
+            .count();
+        assert!(
+            min_low_after < low_before && saw_shards,
+            "expected snowplow to snap low-hanging icicles into shards: before={low_before} min_after={min_low_after} saw_shards={saw_shards}"
+        );
+        assert_eq!(
+            high_after, high_before,
+            "high window icicles must remain untouched by taskbar snowplow"
         );
     }
 }

@@ -16,6 +16,7 @@ const MENU_OPEN_SETTINGS: u32 = 1004;
 const MENU_TRIGGER_SNOWPLOW: u32 = 1005;
 const MENU_TRIGGER_SNOWMAN: u32 = 1006;
 const MENU_SHAKE_ALL_SNOW: u32 = 1007;
+const MENU_OPEN_RELEASE_PAGE: u32 = 1008;
 const MENU_PRESET_LIGHT_FLURRY: u32 = 1101;
 const MENU_PRESET_GENTLE_SNOW: u32 = 1102;
 const MENU_PRESET_WINTER_STORM: u32 = 1103;
@@ -40,6 +41,7 @@ pub const fn decode_menu_command(menu_id: u32) -> Option<Command> {
         MENU_TRIGGER_SNOWPLOW => Some(Command::TriggerSnowplow),
         MENU_TRIGGER_SNOWMAN => Some(Command::TriggerSnowman),
         MENU_SHAKE_ALL_SNOW => Some(Command::ShakeAllSnow),
+        MENU_OPEN_RELEASE_PAGE => Some(Command::OpenReleasePage),
         MENU_PRESET_LIGHT_FLURRY => Some(Command::SetPreset(WeatherPreset::LightFlurry)),
         MENU_PRESET_GENTLE_SNOW => Some(Command::SetPreset(WeatherPreset::GentleSnow)),
         MENU_PRESET_WINTER_STORM => Some(Command::SetPreset(WeatherPreset::WinterStorm)),
@@ -127,13 +129,13 @@ mod imp {
     use windows::core::{PCWSTR, w};
 
     use super::{
-        MENU_CLEAR_SNOW, MENU_OPEN_SETTINGS, MENU_PRESET_BLIZZARD, MENU_PRESET_GENTLE_SNOW,
-        MENU_PRESET_LIGHT_FLURRY, MENU_PRESET_WINTER_STORM, MENU_QUIT, MENU_SHAKE_ALL_SNOW,
-        MENU_THEME_ARCTIC_AURORA, MENU_THEME_CLASSIC_FROST, MENU_THEME_COZY_HEARTH,
-        MENU_THEME_HOLIDAY_SPARKLE, MENU_THEME_MOONLIT_SILVER, MENU_TOGGLE_PAUSE,
-        MENU_TRIGGER_SNOWMAN, MENU_TRIGGER_SNOWPLOW, MENU_WIND_MODE_CALM, MENU_WIND_MODE_GUSTY,
-        MENU_WIND_MODE_STEADY, MENU_WIND_MODE_SWIRLING, TrayCommand, choose_menu_anchor,
-        decode_menu_command, decode_tray_event, is_menu_trigger_event,
+        MENU_CLEAR_SNOW, MENU_OPEN_RELEASE_PAGE, MENU_OPEN_SETTINGS, MENU_PRESET_BLIZZARD,
+        MENU_PRESET_GENTLE_SNOW, MENU_PRESET_LIGHT_FLURRY, MENU_PRESET_WINTER_STORM, MENU_QUIT,
+        MENU_SHAKE_ALL_SNOW, MENU_THEME_ARCTIC_AURORA, MENU_THEME_CLASSIC_FROST,
+        MENU_THEME_COZY_HEARTH, MENU_THEME_HOLIDAY_SPARKLE, MENU_THEME_MOONLIT_SILVER,
+        MENU_TOGGLE_PAUSE, MENU_TRIGGER_SNOWMAN, MENU_TRIGGER_SNOWPLOW, MENU_WIND_MODE_CALM,
+        MENU_WIND_MODE_GUSTY, MENU_WIND_MODE_STEADY, MENU_WIND_MODE_SWIRLING, TrayCommand,
+        choose_menu_anchor, decode_menu_command, decode_tray_event, is_menu_trigger_event,
     };
     use crate::error::Win32Error;
 
@@ -148,6 +150,7 @@ mod imp {
         commands: Vec<TrayCommand>,
         paused: bool,
         active_preset: WeatherPreset,
+        preset_is_custom: bool,
         active_theme: WinterTheme,
         active_wind_mode: WindMode,
         menu_open: bool,
@@ -283,7 +286,7 @@ mod imp {
     }
 
     fn show_menu(hwnd: HWND, cell: &RefCell<TrayState>) {
-        let (paused, active_preset, active_theme, active_wind_mode) = {
+        let (paused, active_preset, preset_is_custom, active_theme, active_wind_mode) = {
             let mut st = cell.borrow_mut();
             if st.menu_open {
                 return;
@@ -292,6 +295,7 @@ mod imp {
             (
                 st.paused,
                 st.active_preset,
+                st.preset_is_custom,
                 st.active_theme,
                 st.active_wind_mode,
             )
@@ -305,7 +309,7 @@ mod imp {
             if let Ok(preset_menu) = unsafe { CreatePopupMenu() } {
                 for preset in WeatherPreset::ALL {
                     let flags = MF_STRING
-                        | if preset == active_preset {
+                        | if preset == active_preset && !preset_is_custom {
                             MF_CHECKED
                         } else {
                             MF_UNCHECKED
@@ -321,9 +325,14 @@ mod imp {
                         );
                     }
                 }
+                let preset_menu_title = if preset_is_custom {
+                    w!("Weather Preset (Custom)")
+                } else {
+                    w!("Weather Preset")
+                };
                 // SAFETY: `menu` and `preset_menu` are valid popup menus on this thread.
                 let attached = unsafe {
-                    AppendMenuW(menu, MF_POPUP, preset_menu.0 as usize, w!("Weather Preset"))
+                    AppendMenuW(menu, MF_POPUP, preset_menu.0 as usize, preset_menu_title)
                 };
                 if attached.is_err() {
                     // SAFETY: `preset_menu` was not attached to `menu`, so destroy it to avoid leaking.
@@ -430,6 +439,12 @@ mod imp {
                     MENU_OPEN_SETTINGS as usize,
                     w!("Settings..."),
                 );
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    MENU_OPEN_RELEASE_PAGE as usize,
+                    w!("Check for Updates..."),
+                );
                 let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE_PAUSE as usize, toggle_label);
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                 let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT as usize, w!("Quit Window Frost"));
@@ -470,6 +485,7 @@ mod imp {
                 match cmd {
                     Command::SetPreset(preset) => {
                         st.active_preset = preset;
+                        st.preset_is_custom = false;
                         st.active_wind_mode = preset.default_wind_mode();
                     }
                     Command::SetTheme(theme) => st.active_theme = theme,
@@ -758,6 +774,7 @@ mod imp {
                     commands: Vec::new(),
                     paused: false,
                     active_preset: WeatherPreset::default(),
+                    preset_is_custom: false,
                     active_theme: WinterTheme::default(),
                     active_wind_mode: WindMode::default(),
                     menu_open: false,
@@ -889,6 +906,7 @@ mod imp {
             let cell = unsafe { &*self.state };
             let mut st = cell.borrow_mut();
             st.active_preset = cfg.preset;
+            st.preset_is_custom = !cfg.matches_active_preset();
             st.active_theme = cfg.theme;
             st.active_wind_mode = cfg.wind_mode;
         }
@@ -1021,6 +1039,7 @@ mod tests {
         assert_eq!(decode_menu_command(1005), Some(Command::TriggerSnowplow));
         assert_eq!(decode_menu_command(1006), Some(Command::TriggerSnowman));
         assert_eq!(decode_menu_command(1007), Some(Command::ShakeAllSnow));
+        assert_eq!(decode_menu_command(1008), Some(Command::OpenReleasePage));
         assert_eq!(
             decode_menu_command(1101),
             Some(Command::SetPreset(WeatherPreset::LightFlurry))
@@ -1076,7 +1095,7 @@ mod tests {
 
         assert_eq!(decode_menu_command(0), None);
         assert_eq!(decode_menu_command(1000), None);
-        assert_eq!(decode_menu_command(1008), None);
+        assert_eq!(decode_menu_command(1009), None);
         assert_eq!(decode_menu_command(1100), None);
         assert_eq!(decode_menu_command(1105), None);
         assert_eq!(decode_menu_command(1200), None);

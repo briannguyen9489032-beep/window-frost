@@ -945,11 +945,18 @@ fn capture_motion_sequence(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ToysDemoSummary {
+    initial_tiers: u8,
+    tiers_after_first_sweep: u8,
+    tiers_after_second_sweep: u8,
+}
+
 fn capture_toys_demo_sequence(
     options: &CaptureMotionOptions,
     warmup_frames: usize,
     total_frames: usize,
-) -> Result<(), String> {
+) -> Result<ToysDemoSummary, String> {
     const WIDTH: usize = 1280;
     const HEIGHT: usize = 720;
     const KEYFRAME_INDICES: [usize; 8] = [30, 100, 195, 255, 315, 385, 455, 560];
@@ -1112,7 +1119,11 @@ fn capture_toys_demo_sequence(
         "toys-demo summary: scale={:.2} tiers_before_knock={} after_sweep1={} after_sweep2={}",
         options.scale, initial_tiers, tiers_after_first_sweep, tiers_after_second_sweep
     );
-    Ok(())
+    Ok(ToysDemoSummary {
+        initial_tiers,
+        tiers_after_first_sweep,
+        tiers_after_second_sweep,
+    })
 }
 
 fn run_cli(args: &[String]) -> Result<(), String> {
@@ -1133,7 +1144,8 @@ fn run_cli(args: &[String]) -> Result<(), String> {
         "capture-motion" => {
             let options = parse_capture_motion_args(&args[1..])?;
             if options.toys_demo {
-                capture_toys_demo_sequence(&options, 180, 600)
+                let _ = capture_toys_demo_sequence(&options, 180, 600)?;
+                Ok(())
             } else {
                 capture_motion_sequence(&options, 360, 720)
             }
@@ -1564,5 +1576,24 @@ mod tests {
         let bytes = std::fs::read(&temp_board).expect("storyboard png written");
         assert_eq!(&bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
         let _ = std::fs::remove_file(&temp_board);
+    }
+
+    #[test]
+    fn toys_demo_sequence_builds_snowman_and_knocks_tiers_3_to_2_to_1() {
+        let summary = super::capture_toys_demo_sequence(
+            &CaptureMotionOptions {
+                toys_demo: true,
+                theme: Theme::Dark,
+                preset: WeatherPreset::WinterStorm,
+                wind: Some(0.45),
+                ..CaptureMotionOptions::default()
+            },
+            180,
+            600,
+        )
+        .expect("toys-demo capture should succeed");
+        assert_eq!(summary.initial_tiers, 3);
+        assert_eq!(summary.tiers_after_first_sweep, 2);
+        assert_eq!(summary.tiers_after_second_sweep, 1);
     }
 }

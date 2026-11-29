@@ -327,7 +327,17 @@ try {
         throw "Expected UTF-16LE manifest PE fixture to pass, exited $($utf16Res.ExitCode):`n$($utf16Res.Output)"
     }
 
-    Write-Host "==> test-verify.ps1 passed (12/12 PE fixture assertions)"
+    # 13. Standard networking DLL import rejected
+    $stdNetExe = Join-Path $tempDir 'std_net.exe'
+    New-PeFixture -Path $stdNetExe -StandardDlls @('KERNEL32.dll', 'WINHTTP.dll')
+    Assert-VerifyFailure $stdNetExe 'Network DLL dependency.*WINHTTP\.dll' 'standard WINHTTP.dll'
+
+    # 14. Delay-loaded networking DLL import rejected
+    $delayNetExe = Join-Path $tempDir 'delay_net.exe'
+    New-PeFixture -Path $delayNetExe -StandardDlls @('KERNEL32.dll') -DelayDlls @('ws2_32.dll')
+    Assert-VerifyFailure $delayNetExe 'Network DLL dependency.*ws2_32\.dll' 'delay-loaded ws2_32.dll'
+
+    Write-Host "==> test-verify.ps1 passed (14/14 PE fixture assertions)"
 }
 finally {
     if (Test-Path -LiteralPath $tempDir) {

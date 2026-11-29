@@ -108,6 +108,54 @@ pub fn pump_messages_until(deadline: Instant) -> bool {
     pump_messages_until_with_dialog(deadline, None)
 }
 
+/// Validates that a manually launched release URL uses HTTPS without control characters.
+pub fn is_allowed_release_url(url: &str) -> bool {
+    url.starts_with("https://") && !url.chars().any(char::is_control)
+}
+
+/// Opens the public Window Frost release page in the user's default browser when explicitly requested.
+#[cfg(windows)]
+pub fn open_release_page() -> Result<(), Win32Error> {
+    let url = wf_core::config::RELEASES_LATEST_URL;
+    if !is_allowed_release_url(url) {
+        return Err(Win32Error::new(
+            "open_release_page",
+            "release URL failed HTTPS validation",
+        ));
+    }
+    let wide_url: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: Verb `"open"` is a static null-terminated UTF-16 literal and `wide_url` is a
+    // validated null-terminated `https://` UTF-16 string live for the synchronous `ShellExecuteW` call.
+    let res = unsafe {
+        windows::Win32::UI::Shell::ShellExecuteW(
+            None,
+            windows::core::w!("open"),
+            windows::core::PCWSTR(wide_url.as_ptr()),
+            windows::core::PCWSTR::null(),
+            windows::core::PCWSTR::null(),
+            windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+        )
+    };
+    let code = res.0 as isize;
+    if code > 32 {
+        Ok(())
+    } else {
+        Err(Win32Error::new(
+            "ShellExecuteW",
+            format!("returned code {code}"),
+        ))
+    }
+}
+
+/// Returns an unsupported error on non-Windows hosts.
+#[cfg(not(windows))]
+pub fn open_release_page() -> Result<(), Win32Error> {
+    Err(Win32Error::new(
+        "open_release_page",
+        "unsupported on non-Windows hosts",
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};
@@ -454,5 +502,16 @@ mod tests {
         let monitors = crate::enumerate_monitors().expect("monitor enumeration should succeed");
         assert!(!monitors.is_empty());
         assert!(monitors.iter().all(|m| !m.is_empty()));
+    }
+
+    #[test]
+    fn release_url_validation_allows_https_and_rejects_unsafe_schemes() {
+        assert!(crate::is_allowed_release_url(
+            wf_core::config::RELEASES_LATEST_URL
+        ));
+        assert!(!crate::is_allowed_release_url("http://example.com"));
+        assert!(!crate::is_allowed_release_url("file:///C:/Windows/cmd.exe"));
+        assert!(!crate::is_allowed_release_url("cmd.exe"));
+        assert!(!crate::is_allowed_release_url("https://example.com/\nfoo"));
     }
 }

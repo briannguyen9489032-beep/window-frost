@@ -241,6 +241,14 @@ fn format_wind_percent(slider_pos: i32) -> String {
     }
 }
 
+fn format_preset_label(is_custom: bool) -> &'static str {
+    if is_custom {
+        "Preset (Custom):"
+    } else {
+        "Weather Preset:"
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use std::cell::RefCell;
@@ -288,7 +296,7 @@ mod imp {
         BATTERY_MODES, battery_mode_from_combo_index, clamp_window_rect_to_work_area,
         combo_index_for_battery_mode, combo_index_for_preset, combo_index_for_theme,
         combo_index_for_wind_mode, fit_layout_dpi_to_work_area, flake_size_to_slider,
-        format_intensity_percent, format_percent_clamped, format_wind_percent,
+        format_intensity_percent, format_percent_clamped, format_preset_label, format_wind_percent,
         frost_vignette_to_slider, intensity_to_slider, is_dark_theme_reg_value,
         melt_speed_to_slider, preset_from_combo_index, scale_dpi, slider_to_flake_size,
         slider_to_frost_vignette, slider_to_intensity, slider_to_melt_speed, slider_to_snow_depth,
@@ -299,7 +307,7 @@ mod imp {
 
     const SETTINGS_CLASS_NAME: PCWSTR = w!("WindowFrostSettingsClass");
     const CLIENT_WIDTH_96: i32 = 500;
-    const CLIENT_HEIGHT_96: i32 = 490;
+    const CLIENT_HEIGHT_96: i32 = 518;
 
     const ID_PRESET_COMBO: u16 = 101;
     const ID_THEME_COMBO: u16 = 102;
@@ -329,6 +337,7 @@ mod imp {
     const ID_BTN_PAUSE: u16 = 126;
     const ID_BTN_CLOSE: u16 = 127;
     const ID_WIND_MODE_COMBO: u16 = 128;
+    const ID_BTN_UPDATES: u16 = 129;
     /// Dialog cancel command ID (`IDCANCEL`), sent by `IsDialogMessageW` on Escape.
     const ID_DIALOG_CANCEL: u16 = 2;
 
@@ -346,6 +355,7 @@ mod imp {
     const ID_LBL_FROST_VIGNETTE: u16 = 212;
     const ID_LBL_BATTERY: u16 = 213;
     const ID_LBL_WIND_MODE: u16 = 214;
+    const ID_LBL_VERSION: u16 = 215;
 
     const BST_UNCHECKED_VAL: usize = 0;
     const BST_CHECKED_VAL: usize = 1;
@@ -481,6 +491,7 @@ mod imp {
             controls.btn_clear,
             controls.btn_pause,
             controls.btn_close,
+            controls.btn_updates,
             controls.intensity_slider,
             controls.wind_slider,
             controls.flake_size_slider,
@@ -566,6 +577,8 @@ mod imp {
         btn_clear: HWND,
         btn_pause: HWND,
         btn_close: HWND,
+        lbl_version: HWND,
+        btn_updates: HWND,
     }
 
     impl ChildControls {
@@ -582,7 +595,7 @@ mod imp {
             !hwnd.0.is_null() && self.section_headings().contains(&hwnd)
         }
 
-        fn regular_hwnds(self) -> [HWND; 38] {
+        fn regular_hwnds(self) -> [HWND; 40] {
             [
                 self.lbl_preset,
                 self.preset_combo,
@@ -622,6 +635,8 @@ mod imp {
                 self.btn_clear,
                 self.btn_pause,
                 self.btn_close,
+                self.lbl_version,
+                self.btn_updates,
             ]
         }
     }
@@ -635,6 +650,7 @@ mod imp {
         commands: Vec<Command>,
         syncing: bool,
         last_paused: Option<bool>,
+        last_preset_custom: Option<bool>,
     }
 
     struct SyncGuard<'a>(&'a RefCell<SettingsState>);
@@ -806,6 +822,9 @@ mod imp {
         set_control_rect(controls.btn_clear, 16, 452, 120, 26, dpi);
         set_control_rect(controls.btn_pause, 146, 452, 152, 26, dpi);
         set_control_rect(controls.btn_close, 392, 452, 92, 26, dpi);
+
+        set_control_rect(controls.lbl_version, 16, 489, 280, 18, dpi);
+        set_control_rect(controls.btn_updates, 332, 484, 152, 26, dpi);
     }
 
     fn set_window_text_str(hwnd: HWND, text: &str) {
@@ -1259,6 +1278,19 @@ mod imp {
             btn_style,
             ID_BTN_CLOSE,
         )?;
+        let lbl_version = create_child(parent, hinstance, w!("STATIC"), w!(""), 0, ID_LBL_VERSION)?;
+        set_window_text_str(
+            lbl_version,
+            &format!("Window Frost v{} — Offline", env!("CARGO_PKG_VERSION")),
+        );
+        let btn_updates = create_child(
+            parent,
+            hinstance,
+            w!("BUTTON"),
+            w!("Check for Updates..."),
+            btn_style,
+            ID_BTN_UPDATES,
+        )?;
 
         Ok(ChildControls {
             hdr_atmosphere,
@@ -1303,18 +1335,25 @@ mod imp {
             btn_clear,
             btn_pause,
             btn_close,
+            lbl_version,
+            btn_updates,
         })
     }
 
     fn apply_state_to_controls(cell: &RefCell<SettingsState>, cfg: AppConfig, paused: bool) {
         let cfg = cfg.sanitized();
-        let (controls, prev_paused) = {
+        let (controls, prev_paused, prev_custom) = {
             let mut st = cell.borrow_mut();
             st.syncing = true;
-            (st.controls, st.last_paused)
+            (st.controls, st.last_paused, st.last_preset_custom)
         };
         let _guard = SyncGuard(cell);
 
+        let is_custom = !cfg.matches_active_preset();
+        if prev_custom != Some(is_custom) {
+            set_window_text_str(controls.lbl_preset, format_preset_label(is_custom));
+            cell.borrow_mut().last_preset_custom = Some(is_custom);
+        }
         set_combo_selection(controls.preset_combo, combo_index_for_preset(cfg.preset));
         set_combo_selection(controls.theme_combo, combo_index_for_theme(cfg.theme));
         set_combo_selection(
@@ -1450,6 +1489,7 @@ mod imp {
             ID_BTN_SHAKE if notif == BN_CLICKED as u16 => Some(Command::ShakeAllSnow),
             ID_BTN_CLEAR if notif == BN_CLICKED as u16 => Some(Command::ClearSnow),
             ID_BTN_PAUSE if notif == BN_CLICKED as u16 => Some(Command::TogglePause),
+            ID_BTN_UPDATES if notif == BN_CLICKED as u16 => Some(Command::OpenReleasePage),
             id if id == ID_DIALOG_CANCEL || (id == ID_BTN_CLOSE && notif == BN_CLICKED as u16) => {
                 // SAFETY: `hwnd` is the settings window; hiding avoids destroying or quitting.
                 unsafe {
@@ -1699,8 +1739,10 @@ mod imp {
                     let st = cell.borrow();
                     (st.bg_brush, st.palette, st.controls)
                 };
+                let target_hwnd = HWND(lparam.0 as *mut c_void);
                 let fg = if msg == WM_CTLCOLORSTATIC
-                    && controls.is_section_heading(HWND(lparam.0 as *mut c_void))
+                    && (controls.is_section_heading(target_hwnd)
+                        || target_hwnd == controls.lbl_version)
                 {
                     palette.muted
                 } else {
@@ -1931,6 +1973,7 @@ mod imp {
                     commands: Vec::new(),
                     syncing: false,
                     last_paused: None,
+                    last_preset_custom: None,
                 })));
 
             let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
@@ -2199,11 +2242,11 @@ mod tests {
         SettingsWindow, battery_mode_from_combo_index, clamp_window_rect_to_work_area,
         combo_index_for_battery_mode, combo_index_for_preset, combo_index_for_theme,
         fit_layout_dpi_to_work_area, flake_size_to_slider, format_intensity_percent,
-        format_percent_clamped, format_wind_percent, frost_vignette_to_slider, intensity_to_slider,
-        is_dark_theme_reg_value, melt_speed_to_slider, preset_from_combo_index, scale_dpi,
-        slider_to_flake_size, slider_to_frost_vignette, slider_to_intensity, slider_to_melt_speed,
-        slider_to_snow_depth, slider_to_wind, snow_depth_to_slider, theme_from_combo_index,
-        wind_to_slider,
+        format_percent_clamped, format_preset_label, format_wind_percent, frost_vignette_to_slider,
+        intensity_to_slider, is_dark_theme_reg_value, melt_speed_to_slider,
+        preset_from_combo_index, scale_dpi, slider_to_flake_size, slider_to_frost_vignette,
+        slider_to_intensity, slider_to_melt_speed, slider_to_snow_depth, slider_to_wind,
+        snow_depth_to_slider, theme_from_combo_index, wind_to_slider,
     };
 
     #[test]
@@ -2304,6 +2347,8 @@ mod tests {
         assert_eq!(format_wind_percent(65), "-35%");
         assert_eq!(format_percent_clamped(120, 50, 200), "120%");
         assert_eq!(format_percent_clamped(10, 50, 200), "50%");
+        assert_eq!(format_preset_label(false), "Weather Preset:");
+        assert_eq!(format_preset_label(true), "Preset (Custom):");
     }
 
     #[test]

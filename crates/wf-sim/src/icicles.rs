@@ -383,6 +383,31 @@ impl IcicleEngine {
         }
     }
 
+    /// Snaps any attached icicle whose hanging body intersects `rect`, returning snapped count.
+    pub fn snap_icicles_in_rect(&mut self, rect: Rect, vx: f32, vy: f32) -> usize {
+        if self.paused || rect.is_empty() {
+            return 0;
+        }
+        let mut snapped = 0usize;
+        let mut idx = 0usize;
+        while idx < self.slots.len() {
+            let slot = &self.slots[idx];
+            let half_w = slot.root_width * 0.5;
+            let overlaps_x =
+                (slot.x + half_w) > rect.left as f32 && (slot.x - half_w) < rect.right as f32;
+            let overlaps_y = (slot.root_y as f32 + slot.length) > rect.top as f32
+                && (slot.root_y as f32) < rect.bottom as f32;
+            if overlaps_x && overlaps_y {
+                let removed = self.slots.swap_remove(idx);
+                Self::push_shard_with_velocity(&mut self.shards, &removed, vx, vy, false);
+                snapped += 1;
+            } else {
+                idx += 1;
+            }
+        }
+        snapped
+    }
+
     /// Returns the number of active attached icicles.
     pub fn icicle_count(&self) -> usize {
         self.slots.len()

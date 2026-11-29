@@ -1025,11 +1025,15 @@ fn draw_snowman_scarf(
     } else {
         (-head.dir, 0.0)
     };
-    let flutter_freq = 2.0 + wind_mag * 2.0;
+    let p = f64::from(sway_phase);
+    let calm_x = (p * 2.0).sin();
+    let gust_x = (p * 4.0).sin();
+    let calm_y = (p * 2.0 + 0.8).cos();
+    let gust_y = (p * 4.0 + 0.8).cos();
     let flutter_x =
-        (f64::from(sway_phase) * flutter_freq).sin() * (2.0 + wind_mag * 1.3) * head.scale;
+        (calm_x * (1.0 - wind_mag) + gust_x * wind_mag) * (2.0 + wind_mag * 1.3) * head.scale;
     let flutter_y =
-        (f64::from(sway_phase) * flutter_freq + 0.8).cos() * (0.8 + wind_mag * 0.5) * head.scale;
+        (calm_y * (1.0 - wind_mag) + gust_y * wind_mag) * (0.8 + wind_mag * 0.5) * head.scale;
     let tail_ax = head.cx + tail_dir * head.rx * 0.68;
     let tail_ay = neck_y + band_r * 0.4;
     let tail_bx = head.cx + tail_dir * head.rx * (1.15 + wind_mag * 0.85) + flutter_x;
@@ -2146,6 +2150,65 @@ mod tests {
         assert!(
             has_bark_brown(&grown_buf),
             "full-grown Stacking torso must render twig arms"
+        );
+    }
+
+    #[test]
+    fn snowman_scarf_flutter_is_continuous_across_tau_wrap_under_fractional_wind() {
+        use super::draw_snowman_scaled_with_wind;
+
+        let screen = Rect::new(0, 0, 96, 96);
+        let stride = 96 * 4;
+        let base = SnowmanState {
+            x: 48.0,
+            baseline_y: 88.0,
+            facing: Facing::Right,
+            pose: SnowmanPose::Idle,
+            visible_tiers: 3,
+            tier_radii: [10.0, 7.5, 5.2],
+            melt: 0.0,
+            sway_phase: std::f32::consts::TAU - 1e-4,
+            scarf_color: 0,
+            hat_style: 0,
+        };
+
+        let mut before_wrap = vec![0u8; 96 * stride];
+        let mut after_wrap = vec![0u8; 96 * stride];
+        draw_snowman_scaled_with_wind(
+            &base,
+            1.5,
+            0.45,
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut before_wrap,
+            },
+        );
+        draw_snowman_scaled_with_wind(
+            &SnowmanState {
+                sway_phase: 0.0,
+                ..base
+            },
+            1.5,
+            0.45,
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut after_wrap,
+            },
+        );
+
+        assert_premul_invariant(&before_wrap);
+        assert_premul_invariant(&after_wrap);
+        let max_diff = before_wrap
+            .iter()
+            .zip(after_wrap.iter())
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_diff <= 2,
+            "expected continuous scarf wrap across TAU at fractional wind, got max channel diff={max_diff}"
         );
     }
 }

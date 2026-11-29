@@ -546,6 +546,7 @@ trait CommandHost {
     fn set_tray_paused(&mut self, paused: bool);
     fn sync_settings(&mut self, cfg: AppConfig, paused: bool);
     fn show_settings(&mut self);
+    fn open_release_page(&mut self) -> Result<(), String>;
     fn set_startup_enabled(&mut self, enabled: bool) -> Result<(), String>;
     fn sample_power(&mut self) -> PowerState;
 }
@@ -571,6 +572,10 @@ impl CommandHost for Win32CommandHost<'_> {
 
     fn show_settings(&mut self) {
         self.settings.show();
+    }
+
+    fn open_release_page(&mut self) -> Result<(), String> {
+        wf_win32::open_release_page().map_err(|e| e.to_string())
     }
 
     fn set_startup_enabled(&mut self, enabled: bool) -> Result<(), String> {
@@ -648,6 +653,11 @@ fn dispatch_user_command<O: OverlaySurface, H: CommandHost>(
             ctx.host
                 .sync_settings(ctx.sim.config(), ctx.state.user_paused);
             ctx.host.show_settings();
+        }
+        Command::OpenReleasePage => {
+            if let Err(err) = ctx.host.open_release_page() {
+                eprintln!("window-frost: failed to open release page: {err}");
+            }
         }
         Command::TogglePause => {
             ctx.state.user_paused = !ctx.state.user_paused;
@@ -1483,6 +1493,7 @@ mod tests {
         tray_paused: Vec<bool>,
         synced_settings: Vec<(AppConfig, bool)>,
         show_settings_calls: usize,
+        release_page_opens: u32,
         startup_calls: Vec<bool>,
         startup_error: Option<&'static str>,
         power_state: PowerState,
@@ -1495,6 +1506,7 @@ mod tests {
                 tray_paused: Vec::new(),
                 synced_settings: Vec::new(),
                 show_settings_calls: 0,
+                release_page_opens: 0,
                 startup_calls: Vec::new(),
                 startup_error: None,
                 power_state: PowerState::default(),
@@ -1517,6 +1529,11 @@ mod tests {
 
         fn show_settings(&mut self) {
             self.show_settings_calls += 1;
+        }
+
+        fn open_release_page(&mut self) -> Result<(), String> {
+            self.release_page_opens += 1;
+            Ok(())
         }
 
         fn set_startup_enabled(&mut self, enabled: bool) -> Result<(), String> {
@@ -1701,6 +1718,55 @@ mod tests {
         // 7) Quit returns ControlFlow::Break(()).
         let flow = dispatch_user_command(Command::Quit, t0 + Duration::from_millis(100), &mut ctx);
         assert!(matches!(flow, ControlFlow::Break(())));
+    }
+
+    #[test]
+    fn open_release_page_dispatch_opens_url_without_modifying_config_or_running_state() {
+        let t0 = Instant::now();
+        let monitor = Rect::new(0, 0, 1920, 1080);
+        let mut sim = Simulation::with_config(
+            17,
+            SimConfig {
+                auto_spawn: false,
+                ..SimConfig::default()
+            },
+        );
+        sim.apply_scene(Scene {
+            monitors: vec![monitor],
+            surfaces: Vec::new(),
+            cursor: None,
+        });
+
+        let mut surface = MockSurface::new();
+        surface.visible = true;
+        let mut pacer = FramePacer::new(t0);
+        let mut saver = ConfigSaver::new();
+        let mut host = MockCommandHost::new();
+        let mut state = LoopState {
+            mode: RunMode::Running,
+            user_paused: false,
+            power_paused: false,
+            last_power_poll: t0,
+        };
+        let mut ctx = DispatchContext {
+            sim: &mut sim,
+            surface: &mut surface,
+            pacer: &mut pacer,
+            config_saver: &mut saver,
+            host: &mut host,
+            state: &mut state,
+        };
+
+        let flow = dispatch_user_command(
+            Command::OpenReleasePage,
+            t0 + Duration::from_millis(10),
+            &mut ctx,
+        );
+        assert!(matches!(flow, ControlFlow::Continue(())));
+        assert_eq!(ctx.host.release_page_opens, 1);
+        assert!(!ctx.config_saver.is_dirty());
+        assert!(!ctx.state.user_paused);
+        assert_eq!(ctx.state.mode, RunMode::Running);
     }
 
     #[test]

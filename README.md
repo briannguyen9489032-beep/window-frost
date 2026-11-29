@@ -44,6 +44,19 @@ The portable release executable is built at:
 target\x86_64-pc-windows-msvc\release\window-frost.exe
 ```
 
+## Updates & Verification
+
+Window Frost is offline-by-default and contains **zero background networking or telemetry** (enforced at build verification by rejecting imports of `winhttp`, `wininet`, `ws2_32`, `wsock32`, `dnsapi`, `mswsock`, and `urlmon`).
+
+- **Check for updates manually:** Open **Tray -> Check for Updates...** or click **Check for Updates...** in Settings to open the public GitHub Releases page (`https://github.com/briannguyen9489032-beep/window-frost/releases/latest`) in your default browser.
+- **Same-path portable upgrade:**
+  1. Right-click the tray icon and choose **Quit Window Frost**.
+  2. Verify the downloaded release checksum before replacing the binary:
+     ```powershell
+     Get-FileHash -Algorithm SHA256 .\window-frost.exe
+     ```
+  3. Rename your previous executable to `window-frost.exe.bak` for instant rollback, then copy the new `window-frost.exe` to the exact same path so any Windows Startup registry entry and your saved `%APPDATA%\WindowFrost\config.json` settings continue working seamlessly.
+
 ## Headless Visual QA & Benchmark CLI (`wf-cli`)
 
 Render deterministic desktop scenarios to PNG over synthetic dark or light backdrops:

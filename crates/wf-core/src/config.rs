@@ -223,6 +223,10 @@ impl WinterTheme {
     }
 }
 
+/// Canonical public release page opened manually when the user clicks "Check for Updates...".
+pub const RELEASES_LATEST_URL: &str =
+    "https://github.com/briannguyen9489032-beep/window-frost/releases/latest";
+
 /// Default normalized flake size multiplier.
 pub const DEFAULT_FLAKE_SIZE: f32 = 1.20;
 /// Default normalized drift thickness multiplier.
@@ -280,6 +284,13 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// Returns `true` when `intensity`, `wind`, and `wind_mode` match the active [`WeatherPreset`] defaults.
+    pub fn matches_active_preset(&self) -> bool {
+        (self.intensity - self.preset.default_intensity()).abs() <= 0.005
+            && (self.wind - self.preset.default_wind()).abs() <= 0.005
+            && self.wind_mode == self.preset.default_wind_mode()
+    }
+
     /// Clamps numeric fields to valid ranges and replaces non-finite floats with defaults.
     pub fn sanitized(mut self) -> Self {
         self.schema_version = CONFIG_SCHEMA_VERSION;
@@ -773,5 +784,33 @@ mod tests {
                 "malformed JSON must fall back to defaults: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn matches_active_preset_detects_custom_weather_overrides_only() {
+        use crate::{Command, WindMode, WinterTheme};
+
+        let mut cfg = AppConfig::default();
+        assert!(cfg.matches_active_preset());
+
+        // Non-weather visual/theme tweaks must NOT mark the weather preset as custom.
+        cfg.flake_size = 1.75;
+        cfg.theme = WinterTheme::ArcticAurora;
+        assert!(cfg.matches_active_preset());
+
+        // Overriding intensity, wind, or wind_mode marks the preset as custom until SetPreset resets it.
+        cfg.intensity = 0.90;
+        assert!(!cfg.matches_active_preset());
+
+        cfg.intensity = cfg.preset.default_intensity();
+        cfg.wind = -0.60;
+        assert!(!cfg.matches_active_preset());
+
+        cfg.wind = cfg.preset.default_wind();
+        cfg.wind_mode = WindMode::Swirling;
+        assert!(!cfg.matches_active_preset());
+
+        let _ = cfg.apply_command(Command::SetPreset(WeatherPreset::WinterStorm));
+        assert!(cfg.matches_active_preset());
     }
 }

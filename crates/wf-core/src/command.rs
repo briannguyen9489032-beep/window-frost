@@ -27,6 +27,7 @@ pub enum Command {
     TogglePause,
     SetStartupEnabled(bool),
     OpenSettings,
+    OpenReleasePage,
     Quit,
 }
 
@@ -36,6 +37,7 @@ pub enum HostAction {
     PersistConfig,
     SetStartup(bool),
     OpenSettings,
+    OpenReleasePage,
     Quit,
 }
 
@@ -167,6 +169,11 @@ pub const COMMAND_CATALOG: &[CommandMeta] = &[
         persistent: false,
     },
     CommandMeta {
+        id: "app.open_release_page",
+        label: "Check for Updates",
+        persistent: false,
+    },
+    CommandMeta {
         id: "app.quit",
         label: "Quit Window Frost",
         persistent: false,
@@ -199,7 +206,8 @@ impl Command {
             Self::TogglePause => 19,
             Self::SetStartupEnabled(_) => 20,
             Self::OpenSettings => 21,
-            Self::Quit => 22,
+            Self::OpenReleasePage => 22,
+            Self::Quit => 23,
         };
         &COMMAND_CATALOG[idx]
     }
@@ -379,6 +387,10 @@ impl AppConfig {
                 config_changed: false,
                 host_action: Some(HostAction::OpenSettings),
             },
+            Command::OpenReleasePage => CommandOutcome {
+                config_changed: false,
+                host_action: Some(HostAction::OpenReleasePage),
+            },
             Command::Quit => CommandOutcome {
                 config_changed: false,
                 host_action: Some(HostAction::Quit),
@@ -417,6 +429,7 @@ mod tests {
             Command::TogglePause,
             Command::SetStartupEnabled(true),
             Command::OpenSettings,
+            Command::OpenReleasePage,
             Command::Quit,
         ];
         assert_eq!(samples.len(), COMMAND_CATALOG.len());
@@ -453,6 +466,10 @@ mod tests {
         let startup = cfg.apply_command(Command::SetStartupEnabled(true));
         assert!(startup.config_changed);
         assert_eq!(startup.host_action, Some(HostAction::SetStartup(true)));
+
+        let updates = cfg.apply_command(Command::OpenReleasePage);
+        assert!(!updates.config_changed);
+        assert_eq!(updates.host_action, Some(HostAction::OpenReleasePage));
 
         let quit = cfg.apply_command(Command::Quit);
         assert!(!quit.config_changed);
