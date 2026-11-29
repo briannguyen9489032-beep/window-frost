@@ -26,7 +26,7 @@ pub use occlusion::{
     compute_exposed_ledges_with_limit,
 };
 use rng::SplitMix64;
-use toys::{TaskbarSurfaceSpan, ToySprayParticle, ToysEngine};
+use toys::{TaskbarSurfaceSpan, ToySprayParticle, ToyStepSpans, ToysEngine};
 use wind::{WindField, pick_depth_layer, profile_for_layer};
 
 const MAX_GENTLE_SHED_COLS: usize = 5;
@@ -135,6 +135,7 @@ pub struct Simulation {
     toys: ToysEngine,
     last_cursor: Option<CursorSample>,
     taskbar_spans: Vec<TaskbarSurfaceSpan>,
+    snowman_spans: Vec<TaskbarSurfaceSpan>,
     scratch_owner_ids: Vec<WindowId>,
     scratch_span_masses: Vec<u32>,
     scratch_brush_spray: Vec<BrushedParticle>,
@@ -193,6 +194,7 @@ impl Simulation {
             toys: ToysEngine::new(),
             last_cursor: None,
             taskbar_spans: Vec::new(),
+            snowman_spans: Vec::new(),
             scratch_owner_ids: Vec::new(),
             scratch_span_masses: Vec::new(),
             scratch_brush_spray: Vec::new(),
@@ -240,6 +242,7 @@ impl Simulation {
         if self.config.max_drift_height != prev_max_drift {
             self.refresh_ledges_and_caps();
         }
+        self.rebuild_snowman_spans();
         self.rescale_ambient_radii();
         if !self.paused && self.config.auto_spawn && !self.monitors.is_empty() {
             self.sync_ambient_population();
@@ -349,10 +352,13 @@ impl Simulation {
         }
         if !cfg.taskbar_snow_enabled {
             self.taskbar_spans.clear();
+            self.snowman_spans.clear();
         }
         if self.config.max_drift_height != prev_max_drift {
             self.refresh_ledges_and_caps();
         }
+        self.rebuild_snowman_spans();
+        self.rebuild_snowman_spans();
         self.rescale_ambient_radii();
         if !self.paused && self.config.auto_spawn && !self.monitors.is_empty() {
             self.sync_ambient_population();
@@ -371,14 +377,18 @@ impl Simulation {
                     && self.app_config.taskbar_snow_enabled
                     && let Some(&span) = self.taskbar_spans.first()
                 {
-                    self.toys.trigger_snowplow_now(span, Facing::Right);
+                    self.toys.trigger_snowplow_smart(span);
                     self.rebuild_frame();
                 }
             }
             Command::TriggerSnowman => {
                 if self.app_config.toys_enabled
                     && self.app_config.taskbar_snow_enabled
-                    && let Some(&span) = self.taskbar_spans.first()
+                    && let Some(&span) = self
+                        .snowman_spans
+                        .iter()
+                        .max_by_key(|s| s.width())
+                        .or_else(|| self.taskbar_spans.first())
                 {
                     self.toys.trigger_snowman_now(span, &mut self.rng);
                     self.rebuild_frame();
@@ -1161,6 +1171,7 @@ impl Simulation {
         self.monitors = effective_scene.monitors.clone();
         let cursor = effective_scene.cursor;
         self.last_effective_scene = Some(effective_scene);
+        self.rebuild_snowman_spans();
         if let Some(cursor) = cursor {
             let _ = self.apply_cursor_inner(Some(cursor), dt);
         }
@@ -1314,10 +1325,14 @@ impl Simulation {
             }
             self.scratch_toy_spray.clear();
             let owners = &mut self.owners;
-            self.toys.step_toys(
+            let step_spans = ToyStepSpans {
+                plow_spans: &self.taskbar_spans,
+                snowman_spans: &self.snowman_spans,
+                span_drift_masses: &self.scratch_span_masses,
+            };
+            self.toys.step_toys_with_clearance(
                 dt,
-                &self.taskbar_spans,
-                &self.scratch_span_masses,
+                step_spans,
                 |owner_id, x0, x1| {
                     let Some(owner) = owners.get_mut(&owner_id) else {
                         return 0;
@@ -1358,6 +1373,45 @@ impl Simulation {
         self.rebuild_frame();
     }
 
+    fn rebuild_snowman_spans(&mut self) {
+        self.snowman_spans.clear();
+        if !self.app_config.taskbar_snow_enabled {
+            return;
+        }
+        let Some(scene) = self.last_effective_scene.as_ref() else {
+            self.snowman_spans.extend_from_slice(&self.taskbar_spans);
+            return;
+        };
+        let min_clearance = (48.0 * self.display_scale.clamp(0.75, 2.5)).round() as i32;
+        let pad = (16.0 * self.display_scale.clamp(0.75, 2.5)).round() as i32;
+        let mut cuts = Vec::new();
+        for &span in &self.taskbar_spans {
+            cuts.clear();
+            for s in &scene.surfaces {
+                if s.kind == SurfaceKind::AppWindow
+                    && s.rect.bottom <= span.baseline_y
+                    && span.baseline_y.saturating_sub(s.rect.bottom) < min_clearance
+                {
+                    let ca = s.rect.left.saturating_sub(pad);
+                    let cb = s.rect.right.saturating_add(pad);
+                    if cb > ca {
+                        cuts.push((ca, cb));
+                    }
+                }
+            }
+            for (x0, x1) in subtract_intervals((span.x0, span.x1), &cuts) {
+                if x1.saturating_sub(x0) >= toys::MIN_TOY_SPAN_WIDTH {
+                    self.snowman_spans.push(TaskbarSurfaceSpan {
+                        owner: span.owner,
+                        x0,
+                        x1,
+                        baseline_y: span.baseline_y,
+                    });
+                }
+            }
+        }
+    }
+
     /// Returns the latest frame view for rendering.
     pub fn frame(&self) -> Frame<'_> {
         Frame {
@@ -1373,6 +1427,7 @@ impl Simulation {
             theme: self.app_config.theme,
             frost_vignette: self.app_config.frost_vignette,
             ui_scale: self.display_scale,
+            wind: self.wind_field.effective_wind(),
         }
     }
 
@@ -6530,6 +6585,32 @@ mod tests {
         assert!(
             (0.70..=1.30).contains(&ratio),
             "expected 200% DPI mean logical drift height within +/-30% of 100% DPI: logical_1x={logical_1x:.2}, logical_2x={logical_2x:.2} (ratio={ratio:.2})"
+        );
+    }
+
+    #[test]
+    fn snowman_avoids_low_clearance_windows_on_hidpi_taskbar() {
+        let mut sim = Simulation::new(0x5A0_C1EA);
+        sim.set_display_scale(2.0);
+        let screen = Rect::new(0, 0, 2560, 1440);
+        // Taskbar baseline at y=1344; low app window bottom at y=1300 leaves only 44px (< 96px @ 200% DPI)
+        // across x=[900, 2560), while [0, 868) has full sky clearance.
+        let taskbar =
+            WindowSurface::taskbar(WindowId(1), Rect::new(0, 1344, 2560, 1440), Edge::Top, true);
+        let low_win = WindowSurface::app(WindowId(2), Rect::new(900, 600, 2560, 1300), true);
+        sim.apply_scene(Scene {
+            monitors: vec![screen],
+            surfaces: vec![taskbar, low_win],
+            cursor: None,
+        });
+
+        let _ = sim.apply_command(Command::TriggerSnowman);
+        let frame = sim.frame();
+        assert_eq!(frame.snowmen.len(), 1);
+        let snowman_x = frame.snowmen[0].x;
+        assert!(
+            snowman_x < 900.0 - 16.0,
+            "expected HiDPI snowman to spawn in clear span outside low window overhang, got x={snowman_x}"
         );
     }
 }

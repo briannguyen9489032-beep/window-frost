@@ -1,6 +1,6 @@
 //! Hidden top-level tray icon host (NotifyIcon v4, weather preset, settings, pause, quit).
 
-use wf_core::{Command, Rect, WeatherPreset, WinterTheme};
+use wf_core::{Command, Rect, WeatherPreset, WindMode, WinterTheme};
 
 /// User or desktop event delivered by [`TrayHost`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -25,6 +25,10 @@ const MENU_THEME_ARCTIC_AURORA: u32 = 1202;
 const MENU_THEME_MOONLIT_SILVER: u32 = 1203;
 const MENU_THEME_COZY_HEARTH: u32 = 1204;
 const MENU_THEME_HOLIDAY_SPARKLE: u32 = 1205;
+const MENU_WIND_MODE_CALM: u32 = 1301;
+const MENU_WIND_MODE_STEADY: u32 = 1302;
+const MENU_WIND_MODE_GUSTY: u32 = 1303;
+const MENU_WIND_MODE_SWIRLING: u32 = 1304;
 
 /// Decodes a tray context menu item ID into a canonical [`Command`].
 pub const fn decode_menu_command(menu_id: u32) -> Option<Command> {
@@ -45,6 +49,10 @@ pub const fn decode_menu_command(menu_id: u32) -> Option<Command> {
         MENU_THEME_MOONLIT_SILVER => Some(Command::SetTheme(WinterTheme::MoonlitSilver)),
         MENU_THEME_COZY_HEARTH => Some(Command::SetTheme(WinterTheme::CozyHearth)),
         MENU_THEME_HOLIDAY_SPARKLE => Some(Command::SetTheme(WinterTheme::HolidaySparkle)),
+        MENU_WIND_MODE_CALM => Some(Command::SetWindMode(WindMode::Calm)),
+        MENU_WIND_MODE_STEADY => Some(Command::SetWindMode(WindMode::Steady)),
+        MENU_WIND_MODE_GUSTY => Some(Command::SetWindMode(WindMode::Gusty)),
+        MENU_WIND_MODE_SWIRLING => Some(Command::SetWindMode(WindMode::Swirling)),
         _ => None,
     }
 }
@@ -94,7 +102,7 @@ mod imp {
     use std::sync::Once;
     use std::time::{Duration, Instant};
 
-    use wf_core::{AppConfig, Command, Rect, WeatherPreset, WinterTheme};
+    use wf_core::{AppConfig, Command, Rect, WeatherPreset, WindMode, WinterTheme};
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateCompatibleDC, CreateDIBSection,
@@ -123,7 +131,8 @@ mod imp {
         MENU_PRESET_LIGHT_FLURRY, MENU_PRESET_WINTER_STORM, MENU_QUIT, MENU_SHAKE_ALL_SNOW,
         MENU_THEME_ARCTIC_AURORA, MENU_THEME_CLASSIC_FROST, MENU_THEME_COZY_HEARTH,
         MENU_THEME_HOLIDAY_SPARKLE, MENU_THEME_MOONLIT_SILVER, MENU_TOGGLE_PAUSE,
-        MENU_TRIGGER_SNOWMAN, MENU_TRIGGER_SNOWPLOW, TrayCommand, choose_menu_anchor,
+        MENU_TRIGGER_SNOWMAN, MENU_TRIGGER_SNOWPLOW, MENU_WIND_MODE_CALM, MENU_WIND_MODE_GUSTY,
+        MENU_WIND_MODE_STEADY, MENU_WIND_MODE_SWIRLING, TrayCommand, choose_menu_anchor,
         decode_menu_command, decode_tray_event, is_menu_trigger_event,
     };
     use crate::error::Win32Error;
@@ -140,6 +149,7 @@ mod imp {
         paused: bool,
         active_preset: WeatherPreset,
         active_theme: WinterTheme,
+        active_wind_mode: WindMode,
         menu_open: bool,
         menu_completed: bool,
         needs_reregister: bool,
@@ -164,6 +174,15 @@ mod imp {
             WinterTheme::MoonlitSilver => MENU_THEME_MOONLIT_SILVER,
             WinterTheme::CozyHearth => MENU_THEME_COZY_HEARTH,
             WinterTheme::HolidaySparkle => MENU_THEME_HOLIDAY_SPARKLE,
+        }
+    }
+
+    const fn wind_mode_menu_id(mode: WindMode) -> u32 {
+        match mode {
+            WindMode::Calm => MENU_WIND_MODE_CALM,
+            WindMode::Steady => MENU_WIND_MODE_STEADY,
+            WindMode::Gusty => MENU_WIND_MODE_GUSTY,
+            WindMode::Swirling => MENU_WIND_MODE_SWIRLING,
         }
     }
 
@@ -264,13 +283,18 @@ mod imp {
     }
 
     fn show_menu(hwnd: HWND, cell: &RefCell<TrayState>) {
-        let (paused, active_preset, active_theme) = {
+        let (paused, active_preset, active_theme, active_wind_mode) = {
             let mut st = cell.borrow_mut();
             if st.menu_open {
                 return;
             }
             st.menu_open = true;
-            (st.paused, st.active_preset, st.active_theme)
+            (
+                st.paused,
+                st.active_preset,
+                st.active_theme,
+                st.active_wind_mode,
+            )
         };
         let _guard = MenuOpenGuard(cell);
 
@@ -337,6 +361,37 @@ mod imp {
                     // SAFETY: `theme_menu` was not attached to `menu`, so destroy it to avoid leaking.
                     unsafe {
                         let _ = DestroyMenu(theme_menu);
+                    }
+                }
+            }
+
+            // SAFETY: `CreatePopupMenu` creates the Wind Mode submenu.
+            if let Ok(wind_menu) = unsafe { CreatePopupMenu() } {
+                for mode in WindMode::ALL {
+                    let flags = MF_STRING
+                        | if mode == active_wind_mode {
+                            MF_CHECKED
+                        } else {
+                            MF_UNCHECKED
+                        };
+                    let label_w = to_wide_null(mode.label());
+                    // SAFETY: `wind_menu` is valid and `label_w` is null-terminated UTF-16.
+                    unsafe {
+                        let _ = AppendMenuW(
+                            wind_menu,
+                            flags,
+                            wind_mode_menu_id(mode) as usize,
+                            PCWSTR(label_w.as_ptr()),
+                        );
+                    }
+                }
+                // SAFETY: `menu` and `wind_menu` are valid popup menus on this thread.
+                let attached =
+                    unsafe { AppendMenuW(menu, MF_POPUP, wind_menu.0 as usize, w!("Wind Mode")) };
+                if attached.is_err() {
+                    // SAFETY: `wind_menu` was not attached to `menu`, so destroy it to avoid leaking.
+                    unsafe {
+                        let _ = DestroyMenu(wind_menu);
                     }
                 }
             }
@@ -413,8 +468,12 @@ mod imp {
             if let Some(cmd) = decode_menu_command(selected.0 as u32) {
                 let mut st = cell.borrow_mut();
                 match cmd {
-                    Command::SetPreset(preset) => st.active_preset = preset,
+                    Command::SetPreset(preset) => {
+                        st.active_preset = preset;
+                        st.active_wind_mode = preset.default_wind_mode();
+                    }
                     Command::SetTheme(theme) => st.active_theme = theme,
+                    Command::SetWindMode(mode) => st.active_wind_mode = mode,
                     _ => {}
                 }
                 st.commands.push(TrayCommand::App(cmd));
@@ -700,6 +759,7 @@ mod imp {
                     paused: false,
                     active_preset: WeatherPreset::default(),
                     active_theme: WinterTheme::default(),
+                    active_wind_mode: WindMode::default(),
                     menu_open: false,
                     menu_completed: false,
                     needs_reregister: false,
@@ -830,6 +890,7 @@ mod imp {
             let mut st = cell.borrow_mut();
             st.active_preset = cfg.preset;
             st.active_theme = cfg.theme;
+            st.active_wind_mode = cfg.wind_mode;
         }
     }
 
@@ -913,7 +974,7 @@ impl TrayHost {
 
 #[cfg(test)]
 mod tests {
-    use wf_core::{Command, Rect, WeatherPreset, WinterTheme};
+    use wf_core::{Command, Rect, WeatherPreset, WindMode, WinterTheme};
 
     use super::{
         choose_menu_anchor, decode_menu_command, decode_tray_event, is_menu_trigger_event,
@@ -996,6 +1057,22 @@ mod tests {
             decode_menu_command(1205),
             Some(Command::SetTheme(WinterTheme::HolidaySparkle))
         );
+        assert_eq!(
+            decode_menu_command(1301),
+            Some(Command::SetWindMode(WindMode::Calm))
+        );
+        assert_eq!(
+            decode_menu_command(1302),
+            Some(Command::SetWindMode(WindMode::Steady))
+        );
+        assert_eq!(
+            decode_menu_command(1303),
+            Some(Command::SetWindMode(WindMode::Gusty))
+        );
+        assert_eq!(
+            decode_menu_command(1304),
+            Some(Command::SetWindMode(WindMode::Swirling))
+        );
 
         assert_eq!(decode_menu_command(0), None);
         assert_eq!(decode_menu_command(1000), None);
@@ -1004,6 +1081,8 @@ mod tests {
         assert_eq!(decode_menu_command(1105), None);
         assert_eq!(decode_menu_command(1200), None);
         assert_eq!(decode_menu_command(1206), None);
+        assert_eq!(decode_menu_command(1300), None);
+        assert_eq!(decode_menu_command(1305), None);
         assert_eq!(decode_menu_command(u32::MAX), None);
     }
 }

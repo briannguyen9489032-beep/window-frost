@@ -185,6 +185,7 @@ pub struct Frame<'a> {
     pub theme: WinterTheme,
     pub frost_vignette: f32,
     pub ui_scale: f32,
+    pub wind: f32,
 }
 
 impl<'a> Frame<'a> {
@@ -203,6 +204,7 @@ impl<'a> Frame<'a> {
             theme: WinterTheme::ClassicFrost,
             frost_vignette: 0.0,
             ui_scale: 1.0,
+            wind: 0.0,
         }
     }
 

@@ -335,7 +335,7 @@ impl SoftwareRasterizer {
             toy::draw_snowplow_scaled(plow, ui_scale, target);
         }
         for snowman in frame.snowmen {
-            toy::draw_snowman_scaled(snowman, ui_scale, target);
+            toy::draw_snowman_scaled_with_wind(snowman, ui_scale, frame.wind, target);
         }
         for flake in frame.flakes {
             if flake.depth != DepthLayer::Far {
@@ -1867,6 +1867,7 @@ mod tests {
                     theme,
                     frost_vignette: 0.5,
                     ui_scale: 1.5,
+                    wind: 0.0,
                 },
                 BgraTarget {
                     screen,

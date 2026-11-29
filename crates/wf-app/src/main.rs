@@ -701,7 +701,10 @@ fn dispatch_user_command<O: OverlaySurface, H: CommandHost>(
 }
 
 fn sample_and_apply_cursor<C: CursorSource>(source: &mut C, sim: &mut Simulation, dt: f32) {
-    let sample = if sim.config().cursor_brush_enabled {
+    let cfg = sim.config();
+    let needs_cursor =
+        cfg.cursor_brush_enabled || (cfg.toys_enabled && !sim.frame().snowmen.is_empty());
+    let sample = if needs_cursor {
         source.sample_cursor().ok()
     } else {
         None
@@ -2087,6 +2090,64 @@ mod tests {
             sim.owner_drift_mass(WindowId(3)) < initial_mass,
             "expected cursor sweep to brush snow off window ledge"
         );
+    }
+
+    #[test]
+    fn sample_and_apply_cursor_knocks_snowman_even_when_cursor_brush_disabled() {
+        use wf_core::{CursorSample, Edge};
+
+        let monitor = Rect::new(0, 0, 1920, 1080);
+        let mut sim = Simulation::with_config(
+            88,
+            SimConfig {
+                auto_spawn: false,
+                ..SimConfig::default()
+            },
+        );
+        sim.apply_scene(Scene {
+            monitors: vec![monitor],
+            surfaces: vec![WindowSurface::taskbar(
+                WindowId(1),
+                Rect::new(0, 1032, 1920, 1080),
+                Edge::Top,
+                true,
+            )],
+            cursor: None,
+        });
+        let _ = sim.apply_command(Command::SetCursorBrushEnabled(false));
+        let _ = sim.apply_command(Command::SetToysEnabled(true));
+        let _ = sim.apply_command(Command::TriggerSnowman);
+
+        for _ in 0..80 {
+            sim.step(0.05);
+        }
+        assert_eq!(sim.frame().snowmen.len(), 1);
+        let man = sim.frame().snowmen[0];
+        assert_eq!(man.visible_tiers, 3);
+        let mx = man.x.round() as i32;
+        let my = (man.baseline_y - 12.0).round() as i32;
+
+        let mut source = ScriptedCursorSource {
+            responses: VecDeque::from([
+                Ok(CursorSample {
+                    x: mx - 30,
+                    y: my,
+                    active: true,
+                }),
+                Ok(CursorSample {
+                    x: mx + 30,
+                    y: my,
+                    active: true,
+                }),
+            ]),
+            calls: 0,
+        };
+        sample_and_apply_cursor(&mut source, &mut sim, SIM_DT_SECS);
+        sample_and_apply_cursor(&mut source, &mut sim, SIM_DT_SECS);
+
+        assert_eq!(source.calls, 2);
+        assert_eq!(sim.frame().snowmen.len(), 1);
+        assert_eq!(sim.frame().snowmen[0].visible_tiers, 2);
     }
 
     #[test]

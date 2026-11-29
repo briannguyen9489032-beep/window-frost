@@ -478,6 +478,7 @@ struct CaptureMotionOptions {
     shake_hz: f32,
     shake_amp: f32,
     snapshot_every: usize,
+    toys_demo: bool,
     raw_out: Option<PathBuf>,
     storyboard_out: Option<PathBuf>,
 }
@@ -495,6 +496,7 @@ impl Default for CaptureMotionOptions {
             shake_hz: 2.2,
             shake_amp: 45.0,
             snapshot_every: 2,
+            toys_demo: false,
             raw_out: None,
             storyboard_out: None,
         }
@@ -593,6 +595,9 @@ fn parse_capture_motion_args(args: &[String]) -> Result<CaptureMotionOptions, St
                     .get(idx)
                     .ok_or_else(|| "--storyboard-out requires a path".to_string())?;
                 options.storyboard_out = Some(PathBuf::from(val));
+            }
+            "--toys-demo" => {
+                options.toys_demo = true;
             }
             other => return Err(format!("unknown capture-motion flag: {other}")),
         }
@@ -931,6 +936,176 @@ fn capture_motion_sequence(
     Ok(())
 }
 
+fn capture_toys_demo_sequence(
+    options: &CaptureMotionOptions,
+    warmup_frames: usize,
+    total_frames: usize,
+) -> Result<(), String> {
+    const WIDTH: usize = 1280;
+    const HEIGHT: usize = 720;
+    const KEYFRAME_INDICES: [usize; 8] = [30, 100, 195, 255, 315, 385, 455, 560];
+
+    let screen = Rect::new(0, 0, WIDTH as i32, HEIGHT as i32);
+    let mut sim = Simulation::new(0x0057_4731);
+    sim.set_monitor_bottom_fallback(true);
+    sim.set_display_scale(options.scale);
+    sim.set_monitor_scales(vec![(screen, options.scale)]);
+    let _ = sim.apply_command(Command::SetPreset(options.preset));
+    if let Some(wind) = options.wind {
+        let _ = sim.apply_command(Command::SetWind(wind));
+    }
+    if let Some(wind_mode) = options.wind_mode {
+        let _ = sim.apply_command(Command::SetWindMode(wind_mode));
+    }
+    let _ = sim.apply_command(Command::SetTheme(options.winter_theme));
+    let _ = sim.apply_command(Command::SetFrostVignette(options.frost));
+
+    let taskbar =
+        WindowSurface::taskbar(WindowId(3), Rect::new(0, 672, 1280, 720), Edge::Top, true);
+    let left_win = WindowSurface::app(WindowId(1), Rect::new(140, 120, 620, 320), true);
+    let right_win = WindowSurface::app(WindowId(2), Rect::new(560, 210, 1140, 440), true);
+    let scene = Scene {
+        monitors: vec![screen],
+        surfaces: vec![taskbar, left_win, right_win],
+        cursor: None,
+    };
+    sim.apply_scene_with_dt(scene.clone(), 1.0 / 30.0);
+
+    // Build natural taskbar & window snow before triggering the live toy lifecycle sequence.
+    let _ = sim.apply_command(Command::SetToysEnabled(false));
+    for _ in 0..warmup_frames {
+        sim.step(1.0 / 60.0);
+    }
+    let _ = sim.apply_command(Command::SetToysEnabled(true));
+
+    let mut raw_writer = if let Some(raw_path) = &options.raw_out {
+        ensure_parent_dir(raw_path)?;
+        let file = File::create(raw_path)
+            .map_err(|e| format!("failed to create {}: {e}", raw_path.display()))?;
+        Some(BufWriter::with_capacity(WIDTH * HEIGHT * 4, file))
+    } else {
+        None
+    };
+
+    let board_w = WIDTH;
+    let board_h = 360usize;
+    let mut storyboard = options
+        .storyboard_out
+        .as_ref()
+        .map(|_| vec![0u8; board_w * board_h * 4]);
+    let stride = WIDTH * 4;
+    let mut overlay = vec![0u8; stride * HEIGHT];
+    let mut raster = SoftwareRasterizer::new();
+
+    let mut initial_tiers = 0u8;
+    let mut tiers_after_first_sweep = 0u8;
+    let mut tiers_after_second_sweep = 0u8;
+
+    for frame_idx in 0..total_frames {
+        if frame_idx == 10 {
+            let _ = sim.apply_command(Command::TriggerSnowman);
+        } else if frame_idx == 180 && sim.frame().snowplows.is_empty() {
+            let _ = sim.apply_command(Command::TriggerSnowplow);
+        }
+
+        let mut cursor_pos: Option<(i32, i32)> = None;
+        if let Some(man) = sim.frame().snowmen.first().copied() {
+            let mx = man.x.round() as i32;
+            let hit_y = (man.baseline_y - 22.0 * options.scale).round() as i32;
+            let span_hw = (54.0 * options.scale).round() as i32;
+            if (380..=392).contains(&frame_idx) {
+                let u = (frame_idx - 380) as f32 / 12.0;
+                let cx = ((mx - span_hw) as f32 + u * (2 * span_hw) as f32).round() as i32;
+                cursor_pos = Some((cx, hit_y));
+                sim.apply_cursor(
+                    Some(CursorSample {
+                        x: cx,
+                        y: hit_y,
+                        active: true,
+                    }),
+                    1.0 / 60.0,
+                );
+            } else if (450..=462).contains(&frame_idx) {
+                let u = (frame_idx - 450) as f32 / 12.0;
+                let cx = ((mx + span_hw) as f32 - u * (2 * span_hw) as f32).round() as i32;
+                cursor_pos = Some((cx, hit_y));
+                sim.apply_cursor(
+                    Some(CursorSample {
+                        x: cx,
+                        y: hit_y,
+                        active: true,
+                    }),
+                    1.0 / 60.0,
+                );
+            } else if frame_idx == 393 || frame_idx == 463 {
+                sim.apply_cursor(None, 1.0 / 60.0);
+            }
+        }
+
+        sim.step(1.0 / 60.0);
+
+        if frame_idx == 370 {
+            initial_tiers = sim.frame().snowmen.first().map_or(0, |m| m.visible_tiers);
+        } else if frame_idx == 400 {
+            tiers_after_first_sweep = sim.frame().snowmen.first().map_or(0, |m| m.visible_tiers);
+        } else if frame_idx == 470 {
+            tiers_after_second_sweep = sim.frame().snowmen.first().map_or(0, |m| m.visible_tiers);
+        }
+
+        overlay.fill(0);
+        raster.draw(
+            sim.frame(),
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut overlay,
+            },
+        );
+        let backdrop = render_synthetic_backdrop(&scene, screen, options.theme);
+        let mut composited =
+            composite_premul_bgra_over_backdrop(&overlay, &backdrop, WIDTH, HEIGHT)?;
+        if let Some((cx, cy)) = cursor_pos {
+            draw_cursor_arrow(&mut composited, WIDTH, HEIGHT, cx, cy);
+        }
+
+        if let Some(writer) = raw_writer.as_mut() {
+            writer
+                .write_all(&composited)
+                .map_err(|e| format!("failed to write raw frame {frame_idx}: {e}"))?;
+        }
+        if let Some(board) = storyboard.as_mut()
+            && let Some(slot) = KEYFRAME_INDICES.iter().position(|&idx| idx == frame_idx)
+        {
+            downsample_4x_into_tile(&composited, WIDTH, board, board_w, slot % 4, slot / 4);
+        }
+    }
+
+    if let Some(mut writer) = raw_writer {
+        writer
+            .flush()
+            .map_err(|e| format!("failed to flush raw toys demo video: {e}"))?;
+    }
+    if let (Some(board_path), Some(board)) = (&options.storyboard_out, &storyboard) {
+        ensure_parent_dir(board_path)?;
+        let png = encode_rgba_png(board_w as u32, board_h as u32, board)?;
+        fs::write(board_path, &png)
+            .map_err(|e| format!("failed to write {}: {e}", board_path.display()))?;
+        println!("wrote {} ({} bytes)", board_path.display(), png.len());
+    }
+    if let Some(raw_path) = &options.raw_out {
+        println!(
+            "wrote {} ({} frames @ 1280x720 RGBA)",
+            raw_path.display(),
+            total_frames
+        );
+    }
+    println!(
+        "toys-demo summary: scale={:.2} tiers_before_knock={} after_sweep1={} after_sweep2={}",
+        options.scale, initial_tiers, tiers_after_first_sweep, tiers_after_second_sweep
+    );
+    Ok(())
+}
+
 fn run_cli(args: &[String]) -> Result<(), String> {
     let Some(cmd) = args.first().map(String::as_str) else {
         return Err("usage: wf-cli <render|commands|bench> ...".to_string());
@@ -948,7 +1123,11 @@ fn run_cli(args: &[String]) -> Result<(), String> {
         }
         "capture-motion" => {
             let options = parse_capture_motion_args(&args[1..])?;
-            capture_motion_sequence(&options, 360, 720)
+            if options.toys_demo {
+                capture_toys_demo_sequence(&options, 180, 600)
+            } else {
+                capture_motion_sequence(&options, 360, 720)
+            }
         }
         "render" => {
             let (options, out_path) = parse_render_args(&args[1..])?;
