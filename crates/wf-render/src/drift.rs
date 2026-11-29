@@ -4,9 +4,10 @@ use crate::blend_premul_bgra;
 use wf_core::{BgraTarget, DriftSegment, WinterTheme};
 
 const COLOR_CREST: [f64; 3] = [255.0, 255.0, 255.0]; // #FFFFFF
-const COLOR_UPPER: [f64; 3] = [244.0, 250.0, 255.0]; // #F4FAFF
-const COLOR_LOWER: [f64; 3] = [176.0, 206.0, 240.0]; // #B0CEF0
-const COLOR_BASE: [f64; 3] = [124.0, 164.0, 212.0]; // #7CA4D4
+const COLOR_UPPER: [f64; 3] = [242.0, 249.0, 255.0]; // #F2F9FF
+const COLOR_LOWER: [f64; 3] = [160.0, 194.0, 232.0]; // #A0C2E8
+const COLOR_BASE: [f64; 3] = [100.0, 140.0, 188.0]; // #648CBC
+const COLOR_RIM: [f64; 3] = [156.0, 186.0, 220.0]; // #9CBADC
 
 /// Minimum drift segment width in columns required to render a bezel overhang lip.
 pub const OVERHANG_MIN_SEGMENT_LEN: usize = 20;
@@ -20,6 +21,7 @@ struct DriftPalette {
     upper: [f64; 3],
     lower: [f64; 3],
     base: [f64; 3],
+    rim: [f64; 3],
     sparkle_a: [f64; 3],
     sparkle_b: [f64; 3],
 }
@@ -32,38 +34,43 @@ fn drift_palette(theme: WinterTheme) -> DriftPalette {
             upper: COLOR_UPPER,
             lower: COLOR_LOWER,
             base: COLOR_BASE,
+            rim: COLOR_RIM,
             sparkle_a: COLOR_CREST,
             sparkle_b: COLOR_CREST,
         },
         WinterTheme::ArcticAurora => DriftPalette {
             crest: [248.0, 255.0, 253.0],
             upper: [232.0, 252.0, 248.0],
-            lower: [156.0, 226.0, 218.0],
-            base: [110.0, 188.0, 186.0],
+            lower: [142.0, 214.0, 208.0],
+            base: [92.0, 168.0, 168.0],
+            rim: [132.0, 206.0, 204.0],
             sparkle_a: [216.0, 255.0, 245.0],
             sparkle_b: [236.0, 255.0, 250.0],
         },
         WinterTheme::MoonlitSilver => DriftPalette {
             crest: [252.0, 253.0, 255.0],
             upper: [238.0, 242.0, 252.0],
-            lower: [182.0, 196.0, 224.0],
-            base: [138.0, 156.0, 192.0],
+            lower: [168.0, 184.0, 216.0],
+            base: [116.0, 136.0, 176.0],
+            rim: [162.0, 178.0, 210.0],
             sparkle_a: [245.0, 248.0, 255.0],
             sparkle_b: [255.0, 255.0, 255.0],
         },
         WinterTheme::CozyHearth => DriftPalette {
             crest: [255.0, 252.0, 246.0],
             upper: [255.0, 246.0, 232.0],
-            lower: [226.0, 204.0, 178.0],
-            base: [190.0, 164.0, 138.0],
+            lower: [214.0, 190.0, 164.0],
+            base: [166.0, 138.0, 114.0],
+            rim: [204.0, 182.0, 158.0],
             sparkle_a: [255.0, 244.0, 214.0],
             sparkle_b: [255.0, 250.0, 235.0],
         },
         WinterTheme::HolidaySparkle => DriftPalette {
             crest: COLOR_CREST,
             upper: [244.0, 248.0, 255.0],
-            lower: [196.0, 216.0, 244.0],
-            base: [154.0, 180.0, 218.0],
+            lower: [180.0, 202.0, 236.0],
+            base: [128.0, 158.0, 202.0],
+            rim: [168.0, 192.0, 226.0],
             sparkle_a: [255.0, 228.0, 148.0],
             sparkle_b: [255.0, 192.0, 214.0],
         },
@@ -123,9 +130,9 @@ fn validate_target(target: &BgraTarget<'_>) -> Option<(i64, i64)> {
 /// Renders a sculpted 3D snow drift strictly within `[y - heights[i], y)` clipped to `target.screen`
 /// using [`WinterTheme::ClassicFrost`].
 ///
-/// Smooths each column with an 11-tap pillow kernel clamped `<= heights[i]`, anti-aliases the top
-/// crest, applies a 4-stop winter shading gradient down to the bottom 2 contact rows, and adds
-/// subtle deterministic crystal glints on thicker crests (`heights[i] >= 6`).
+/// Smooths each column with a 15-tap pillow kernel clamped `<= heights[i]`, anti-aliases the top
+/// crest with a delicate frosted rim, applies a 4-stop winter shading gradient down to the grounded
+/// base rows, and adds subtle deterministic crystal glints on thicker crests (`heights[i] >= 6`).
 pub fn draw_sculpted_drift(drift: &DriftSegment, heights: &[u8], target: &mut BgraTarget<'_>) {
     draw_sculpted_drift_with_theme(drift, heights, WinterTheme::ClassicFrost, target);
 }
@@ -171,6 +178,8 @@ pub fn draw_sculpted_drift_with_theme(
             continue;
         }
 
+        let h_m7 = f64::from(heights[col_idx.saturating_sub(7)]);
+        let h_m6 = f64::from(heights[col_idx.saturating_sub(6)]);
         let h_m5 = f64::from(heights[col_idx.saturating_sub(5)]);
         let h_m4 = f64::from(heights[col_idx.saturating_sub(4)]);
         let h_m3 = f64::from(heights[col_idx.saturating_sub(3)]);
@@ -182,17 +191,16 @@ pub fn draw_sculpted_drift_with_theme(
         let h_p3 = f64::from(heights[(col_idx + 3).min(last_col)]);
         let h_p4 = f64::from(heights[(col_idx + 4).min(last_col)]);
         let h_p5 = f64::from(heights[(col_idx + 5).min(last_col)]);
-        let smooth_h = (0.015 * h_m5
-            + 0.025 * h_m4
-            + 0.04 * h_m3
-            + 0.06 * h_m2
-            + 0.08 * h_m1
-            + 0.56 * center_h
-            + 0.08 * h_p1
-            + 0.06 * h_p2
-            + 0.04 * h_p3
-            + 0.025 * h_p4
-            + 0.015 * h_p5)
+        let h_p6 = f64::from(heights[(col_idx + 6).min(last_col)]);
+        let h_p7 = f64::from(heights[(col_idx + 7).min(last_col)]);
+        let smooth_h = (0.004 * (h_m7 + h_p7)
+            + 0.008 * (h_m6 + h_p6)
+            + 0.012 * (h_m5 + h_p5)
+            + 0.020 * (h_m4 + h_p4)
+            + 0.032 * (h_m3 + h_p3)
+            + 0.050 * (h_m2 + h_p2)
+            + 0.075 * (h_m1 + h_p1)
+            + 0.598 * center_h)
             .clamp(0.0, center_h);
         if smooth_h <= 0.0 {
             continue;
@@ -227,6 +235,10 @@ pub fn draw_sculpted_drift_with_theme(
             let body_t = smoothstep((depth_from_crest - 1.5) / body_span);
             let body_rgb = lerp_rgb(palette.upper, palette.lower, body_t);
             let mut rgb = lerp_rgb(palette.crest, body_rgb, crest_t);
+            if depth_from_crest < 0.95 {
+                let rim_strength = (1.0 - depth_from_crest / 0.95).clamp(0.0, 1.0) * 0.52;
+                rgb = lerp_rgb(rgb, palette.rim, rim_strength);
+            }
 
             let contact_weight = if dist_from_base == 1 {
                 if smooth_h >= 3.0 {
@@ -240,6 +252,8 @@ pub fn draw_sculpted_drift_with_theme(
                 } else {
                     0.55 * ((smooth_h - 2.0) / 1.5).clamp(0.0, 1.0)
                 }
+            } else if dist_from_base == 3 && smooth_h >= 6.0 {
+                0.22
             } else {
                 0.0
             };
@@ -261,11 +275,11 @@ pub fn draw_sculpted_drift_with_theme(
             }
 
             let mut base_alpha = if depth_from_crest < 1.0 {
-                230.0
+                236.0
             } else if dist_from_base == 1 {
-                238.0
+                244.0
             } else {
-                246.0
+                248.0
             };
 
             if raw_h >= 6
@@ -344,9 +358,9 @@ pub fn draw_drift_bezel_overhang_clamped(
 
     let palette = drift_palette(theme);
     let shadow_rgb = [
-        palette.base[0] * 0.42,
-        palette.base[1] * 0.42,
-        palette.base[2] * 0.42,
+        palette.base[0] * 0.36,
+        palette.base[1] * 0.36,
+        palette.base[2] * 0.36,
     ];
     let owner_phase = (drift.owner.0.wrapping_mul(2_654_435_761) & 0xFFFF) as f64 * 0.01;
     let last_col = heights.len() - 1;
@@ -378,9 +392,9 @@ pub fn draw_drift_bezel_overhang_clamped(
         }
 
         let x_f = col_idx as f64;
-        let scallop = 0.55
-            + 0.27 * (x_f * 0.17 + owner_phase).sin()
-            + 0.18 * (x_f * 0.31 - owner_phase * 1.7).cos();
+        let scallop = 0.58
+            + 0.25 * (x_f * 0.075 + owner_phase).sin()
+            + 0.17 * (x_f * 0.14 - owner_phase * 1.7).cos();
         let height_factor = ((f64::from(raw_h) - 7.0) / 8.0).clamp(0.0, 1.0);
         let drop_f = ((1.0 + 2.4 * scallop) * height_factor * edge_fade).clamp(0.0, max_drop_f);
         if drop_f <= 0.0 {
@@ -399,7 +413,7 @@ pub fn draw_drift_bezel_overhang_clamped(
 
             if lip_cov < 1.0 && row_top < drop_f + 1.0 {
                 let shadow_cov = (1.0 - lip_cov) * (drop_f + 1.0 - row_top).clamp(0.0, 1.0);
-                let shadow_a = (48.0 * shadow_cov * height_factor * edge_fade)
+                let shadow_a = (86.0 * shadow_cov * height_factor * edge_fade)
                     .round()
                     .clamp(0.0, 255.0) as u8;
                 if shadow_a > 0 {
@@ -920,6 +934,84 @@ mod tests {
         assert!(
             lower_buf.iter().all(|&b| b == 0),
             "upper monitor bottom ledge overhang must not paint into lower stacked monitor"
+        );
+    }
+
+    #[test]
+    fn sculpted_drift_and_overhang_remain_legible_on_white_and_win11_light_titlebar() {
+        use super::{
+            OVERHANG_MAX_DROP, draw_drift_bezel_overhang_with_theme, draw_sculpted_drift_with_theme,
+        };
+        use wf_core::WinterTheme;
+
+        let screen = Rect::new(0, 0, 80, 48);
+        let stride = 80 * 4;
+        let heights = vec![12u8; 48];
+        let drift = DriftSegment {
+            owner: WindowId(31),
+            x0: 16,
+            y: 28,
+            contour_start: 0,
+            contour_len: heights.len() as u32,
+        };
+
+        let mut overlay = vec![0u8; 48 * stride];
+        draw_sculpted_drift_with_theme(
+            &drift,
+            &heights,
+            WinterTheme::ClassicFrost,
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut overlay,
+            },
+        );
+        draw_drift_bezel_overhang_with_theme(
+            &drift,
+            &heights,
+            WinterTheme::ClassicFrost,
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut overlay,
+            },
+        );
+        assert_premul_invariant(&overlay);
+
+        let composite_red = |x: i32, y: i32, bg: u8| -> u8 {
+            let off = (y as usize) * stride + (x as usize) * 4;
+            let r_premul = overlay[off + 2];
+            let a = overlay[off + 3];
+            let bg_contrib = (u16::from(bg) * u16::from(255u8.saturating_sub(a)) + 127) / 255;
+            u16::from(r_premul).saturating_add(bg_contrib).min(255) as u8
+        };
+
+        let sample_x = 40;
+        let crest_r_white = composite_red(sample_x, drift.y - 12, 255);
+        assert!(
+            crest_r_white < 242,
+            "expected frosted upper rim contrast on #FFFFFF, got R={crest_r_white}"
+        );
+
+        let body_r_titlebar = composite_red(sample_x, drift.y - 4, 243);
+        assert!(
+            body_r_titlebar < 220,
+            "expected lower bank contrast on #F3F3F3 titlebar, got R={body_r_titlebar}"
+        );
+
+        let base_r_titlebar = composite_red(sample_x, drift.y - 1, 243);
+        assert!(
+            base_r_titlebar < 160,
+            "expected grounded base contact row on #F3F3F3 titlebar, got R={base_r_titlebar}"
+        );
+
+        let min_overhang_r_titlebar = (drift.y..drift.y + OVERHANG_MAX_DROP as i32)
+            .map(|y| composite_red(sample_x, y, 243))
+            .min()
+            .unwrap_or(255);
+        assert!(
+            min_overhang_r_titlebar < 238,
+            "expected legible overhang/shadow contrast on #F3F3F3 titlebar, got min R={min_overhang_r_titlebar}"
         );
     }
 }

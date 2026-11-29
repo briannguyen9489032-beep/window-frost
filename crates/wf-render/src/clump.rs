@@ -5,8 +5,8 @@ use crate::sprites::{SPRITE_COUNT, sample_sprite_bilinear, shared_sprites};
 use wf_core::{BgraTarget, CascadeClump};
 
 const COLOR_CENTER: [f64; 3] = [255.0, 255.0, 255.0];
-const COLOR_UPPER_ICE: [f64; 3] = [234.0, 244.0, 255.0];
-const COLOR_UNDERSIDE_ICE: [f64; 3] = [176.0, 208.0, 240.0];
+const COLOR_UPPER_ICE: [f64; 3] = [222.0, 236.0, 252.0];
+const COLOR_UNDERSIDE_ICE: [f64; 3] = [138.0, 176.0, 220.0];
 
 #[inline]
 fn lerp_rgb(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {

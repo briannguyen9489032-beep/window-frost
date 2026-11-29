@@ -7,6 +7,7 @@ use wf_core::{Rect, Scene, SurfaceKind};
 pub enum Theme {
     Dark,
     Light,
+    Win11Light,
 }
 
 impl Theme {
@@ -14,7 +15,10 @@ impl Theme {
         match value {
             "dark" => Ok(Self::Dark),
             "light" => Ok(Self::Light),
-            other => Err(format!("unknown theme '{other}' (expected dark or light)")),
+            "win11-light" => Ok(Self::Win11Light),
+            other => Err(format!(
+                "unknown theme '{other}' (expected dark, light, or win11-light)"
+            )),
         }
     }
 }
@@ -43,6 +47,11 @@ pub fn render_synthetic_backdrop(scene: &Scene, screen: Rect, theme: Theme) -> V
                 (218.0 + 20.0 * fy).round() as u8,
                 (240.0 + 12.0 * fy).round() as u8,
             ),
+            Theme::Win11Light => (
+                (236.0 + 12.0 * fy).round() as u8,
+                (242.0 + 9.0 * fy).round() as u8,
+                (250.0 + 3.0 * fy).round() as u8,
+            ),
         };
         let row = ly * w * 4;
         for lx in 0..w {
@@ -69,6 +78,9 @@ pub fn render_synthetic_backdrop(scene: &Scene, screen: Rect, theme: Theme) -> V
             (SurfaceKind::Taskbar, Theme::Light) => {
                 ([226, 232, 240], [226, 232, 240], [180, 190, 204])
             }
+            (SurfaceKind::Taskbar, Theme::Win11Light) => {
+                ([243, 243, 243], [243, 243, 243], [214, 218, 224])
+            }
             (_, Theme::Dark) => {
                 let tint = ((idx % 3) as u8) * 10;
                 (
@@ -83,6 +95,14 @@ pub fn render_synthetic_backdrop(scene: &Scene, screen: Rect, theme: Theme) -> V
                     [246 - tint, 248 - tint, 252 - tint],
                     [230 - tint, 236 - tint, 244 - tint],
                     [156, 168, 184],
+                )
+            }
+            (_, Theme::Win11Light) => {
+                let tint = ((idx % 2) as u8) * 7;
+                (
+                    [255, 255, 255],
+                    [243 + tint, 243 + tint, 243 + tint],
+                    [212, 216, 222],
                 )
             }
         };
@@ -193,5 +213,33 @@ mod tests {
         // Off-edge clipping must not panic or corrupt unrelated buffers.
         draw_cursor_arrow(&mut rgba, width, height, -4, -3);
         draw_cursor_arrow(&mut rgba, width, height, 28, 20);
+    }
+
+    #[test]
+    fn win11_light_theme_renders_near_white_titlebar_and_body() {
+        use super::{Theme, render_synthetic_backdrop};
+        use wf_core::{Edge, Rect, Scene, WindowId, WindowSurface};
+
+        let screen = Rect::new(0, 0, 160, 120);
+        let scene = Scene {
+            monitors: vec![screen],
+            surfaces: vec![
+                WindowSurface::taskbar(WindowId(1), Rect::new(0, 96, 160, 120), Edge::Top, true),
+                WindowSurface::app(WindowId(2), Rect::new(20, 20, 140, 88), true),
+            ],
+            cursor: None,
+        };
+        let rgba = render_synthetic_backdrop(&scene, screen, Theme::parse("win11-light").unwrap());
+
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let off = (y * 160 + x) * 4;
+            [rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]]
+        };
+        // Titlebar interior (idx=1 -> tint=7 -> #FAFAFA or #F3F3F3 depending on app idx)
+        assert_eq!(px(60, 30), [250, 250, 250, 255]);
+        // Window client body (#FFFFFF)
+        assert_eq!(px(60, 60), [255, 255, 255, 255]);
+        // Taskbar body (#F3F3F3)
+        assert_eq!(px(60, 108), [243, 243, 243, 255]);
     }
 }

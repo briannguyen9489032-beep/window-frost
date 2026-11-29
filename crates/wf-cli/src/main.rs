@@ -692,6 +692,7 @@ fn capture_motion_sequence(
     let mut back_before_close = sim.owner_drift_mass(back_id);
     let mut back_after_close = back_before_close;
 
+    let shake_amp_px = options.shake_amp * options.scale;
     for frame_idx in 0..total_frames {
         let mut cursor_pos: Option<(i32, i32)> = None;
         let mut front_closed = false;
@@ -719,9 +720,8 @@ fn capture_motion_sequence(
         } else if (360..510).contains(&frame_idx) {
             // Phase C (6.0s..8.5s): centered horizontal shake away from screen edges above back.
             let shake_t = (frame_idx - 360) as f32 / 60.0;
-            let dx = (options.shake_amp
-                * (shake_t * std::f32::consts::TAU * options.shake_hz).sin())
-            .round() as i32;
+            let dx = (shake_amp_px * (shake_t * std::f32::consts::TAU * options.shake_hz).sin())
+                .round() as i32;
             let new_left =
                 (shake_origin.left + dx).clamp(screen.left, screen.right - shake_origin.width());
             let rect = Rect::new(
@@ -862,8 +862,14 @@ fn capture_motion_sequence(
         );
     }
     let init_f = initial_mass.max(1) as f32;
+    let post_shake_pct = (post_shake_mass as f32 * 100.0) / init_f;
+    let post_shake_vs_drag = if post_drag_mass > 0 {
+        (post_shake_mass as f32 * 100.0) / post_drag_mass as f32
+    } else {
+        0.0
+    };
     println!(
-        "capture-motion summary: snap_every={} shake_hz={:.2} shake_amp={:.1} scale={:.2} initial_mass={} post_drag_mass={} ({:.1}%) post_shake_mass={} ({:.1}%) peak_shake_clumps={} remnant_slits={} back_before_close={} back_after_close={} (+{})",
+        "capture-motion summary: snap_every={} shake_hz={:.2} shake_amp={:.1} scale={:.2} initial_mass={} post_drag_mass={} ({:.1}%) post_shake_mass={} (vs_init={:.1}%, vs_drag={:.1}%) peak_shake_clumps={} remnant_slits={} back_before_close={} back_after_close={} (+{})",
         options.snapshot_every,
         options.shake_hz,
         options.shake_amp,
@@ -872,7 +878,8 @@ fn capture_motion_sequence(
         post_drag_mass,
         (post_drag_mass as f32 * 100.0) / init_f,
         post_shake_mass,
-        (post_shake_mass as f32 * 100.0) / init_f,
+        post_shake_pct,
+        post_shake_vs_drag,
         peak_shake_clumps,
         remnant_slits,
         back_before_close,

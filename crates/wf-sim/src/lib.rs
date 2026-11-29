@@ -2149,7 +2149,7 @@ fn deposit_and_relax(owner: &mut OwnerPile, hit_x: i32) {
 }
 
 fn deposit_live_snow_pillow(owner: &mut OwnerPile, hit_x: i32) {
-    const PILLOW_PUFF: [(isize, u8); 15] = [
+    const PILLOW_PUFF: [(isize, u8); 23] = [
         (0, 3),
         (-1, 3),
         (1, 3),
@@ -2159,14 +2159,22 @@ fn deposit_live_snow_pillow(owner: &mut OwnerPile, hit_x: i32) {
         (3, 2),
         (-4, 2),
         (4, 2),
-        (-5, 1),
-        (5, 1),
+        (-5, 2),
+        (5, 2),
         (-6, 1),
         (6, 1),
         (-7, 1),
         (7, 1),
+        (-8, 1),
+        (8, 1),
+        (-9, 1),
+        (9, 1),
+        (-10, 1),
+        (10, 1),
+        (-11, 1),
+        (11, 1),
     ];
-    deposit_profile_and_relax(owner, hit_x, &PILLOW_PUFF, 22, 6, true);
+    deposit_profile_and_relax(owner, hit_x, &PILLOW_PUFF, 34, 8, true);
 }
 
 fn deposit_profile_and_relax(
@@ -2290,6 +2298,71 @@ fn relax_curvature_and_peaks(cells: &mut [u8], caps: &[u8], start: usize, end: u
             } else if right_ok {
                 cells[idx] = h - 1;
                 cells[idx + 1] = right_h + 1;
+            }
+        }
+    }
+    // Bidirectional 3-step gentle-slope leveling broadens domes smoothly.
+    if end.saturating_sub(start) >= 4 {
+        for idx in start..(end - 3) {
+            let far = idx + 3;
+            let left_h = cells[idx];
+            let mid1_h = cells[idx + 1];
+            let mid2_h = cells[idx + 2];
+            let right_h = cells[far];
+            if left_h >= right_h.saturating_add(2)
+                && left_h >= mid1_h
+                && mid1_h >= mid2_h
+                && right_h < caps[far]
+            {
+                cells[idx] = left_h - 1;
+                cells[far] = right_h + 1;
+            } else if right_h >= left_h.saturating_add(2)
+                && right_h >= mid2_h
+                && mid2_h >= mid1_h
+                && left_h < caps[idx]
+            {
+                cells[far] = right_h - 1;
+                cells[idx] = left_h + 1;
+            }
+        }
+        for idx in (start..(end - 3)).rev() {
+            let far = idx + 3;
+            let left_h = cells[idx];
+            let mid1_h = cells[idx + 1];
+            let mid2_h = cells[idx + 2];
+            let right_h = cells[far];
+            if left_h >= right_h.saturating_add(2)
+                && left_h >= mid1_h
+                && mid1_h >= mid2_h
+                && right_h < caps[far]
+            {
+                cells[idx] = left_h - 1;
+                cells[far] = right_h + 1;
+            } else if right_h >= left_h.saturating_add(2)
+                && right_h >= mid2_h
+                && mid2_h >= mid1_h
+                && left_h < caps[idx]
+            {
+                cells[far] = right_h - 1;
+                cells[idx] = left_h + 1;
+            }
+        }
+        // 2-px narrow-crown softening pass turns needle crowns into pillow tops.
+        for idx in (start + 1)..(end - 2) {
+            let h = cells[idx];
+            let next_h = cells[idx + 1];
+            let left_h = cells[idx - 1];
+            let right_h = cells[idx + 2];
+            if h == next_h && h > left_h && h > right_h {
+                let left_ok = left_h < caps[idx - 1];
+                let right_ok = right_h < caps[idx + 2];
+                if left_ok && (!right_ok || left_h <= right_h) {
+                    cells[idx] = h - 1;
+                    cells[idx - 1] = left_h + 1;
+                } else if right_ok {
+                    cells[idx + 1] = next_h - 1;
+                    cells[idx + 2] = right_h + 1;
+                }
             }
         }
     }
@@ -4710,9 +4783,9 @@ mod tests {
         static_sim.step(0.1);
         live_sim.step(0.1);
 
-        // Static mode keeps the exact 5-column spread; live auto_spawn mode deposits the 15-column dome pillow.
+        // Static mode keeps the exact 5-column spread; live auto_spawn mode deposits the 23-column dome pillow.
         assert_eq!(static_sim.owner_drift_mass(WindowId(1)), 9);
-        assert_eq!(live_sim.owner_drift_mass(WindowId(1)), 29);
+        assert_eq!(live_sim.owner_drift_mass(WindowId(1)), 39);
         let static_cols = static_sim.owners[&WindowId(1)]
             .cells
             .iter()
@@ -5631,6 +5704,62 @@ mod tests {
                     "closing upper remnant above lower ledge must increase back drift mass: before={back_before}, after={back_after}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn settled_bank_forms_broad_gentle_domes_without_sharp_triangular_peaks() {
+        let mut single_owner = OwnerPile {
+            kind: SurfaceKind::AppWindow,
+            rect: Rect::new(0, 100, 240, 260),
+            anchor_left: 0,
+            anchor_top: 100,
+            moving: false,
+            cells: vec![0u8; 240],
+            caps: vec![18u8; 240],
+            jitter_stash: Vec::new(),
+        };
+        deposit_live_snow_pillow(&mut single_owner, 120);
+        let single_footprint = single_owner.cells.iter().filter(|&&h| h > 0).count();
+        assert!(
+            single_footprint >= 23,
+            "expected >= 23 non-zero columns from a single center pillow landing, got {single_footprint}"
+        );
+
+        let mut owner = OwnerPile {
+            kind: SurfaceKind::AppWindow,
+            rect: Rect::new(0, 100, 240, 260),
+            anchor_left: 0,
+            anchor_top: 100,
+            moving: false,
+            cells: vec![0u8; 240],
+            caps: vec![18u8; 240],
+            jitter_stash: Vec::new(),
+        };
+        for step in 0..48usize {
+            let hit_x = 40 + ((step * 37) % 160) as i32;
+            deposit_live_snow_pillow(&mut owner, hit_x);
+        }
+        let multi_footprint = owner.cells.iter().filter(|&&h| h > 0).count();
+        assert!(
+            multi_footprint >= 180,
+            "expected broad continuous coverage from multi-point landings, got {multi_footprint}"
+        );
+        for idx in 1..(owner.cells.len() - 1) {
+            let h = owner.cells[idx];
+            assert!(
+                !(h > owner.cells[idx - 1] && h > owner.cells[idx + 1]),
+                "unexpected isolated 1px spike tip at idx={idx}: {:?}",
+                &owner.cells[idx - 1..=idx + 1]
+            );
+        }
+        for idx in 3..(owner.cells.len() - 6) {
+            let diff = owner.cells[idx].abs_diff(owner.cells[idx + 3]);
+            assert!(
+                diff <= 2,
+                "expected gentle 3-step slope <= 2px at idx={idx}, got diff={diff} ({:?})",
+                &owner.cells[idx..=idx + 3]
+            );
         }
     }
 }

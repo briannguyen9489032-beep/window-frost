@@ -15,7 +15,7 @@ const CASCADE_GRAVITY_PX_PER_SEC2: f32 = 320.0;
 const CASCADE_MAX_FALL_SPEED: f32 = 520.0;
 const WIND_DRAG_RATE: f32 = 3.2;
 const DEFAULT_CLUMP_TTL_SECS: f32 = 12.0;
-const TARGET_CLUMP_MASS: u32 = 6;
+const CLOSED_CLUMP_MASS: u32 = 20;
 
 /// Qualitative classification of tracked window movement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -372,8 +372,8 @@ impl CascadeEngine {
             return;
         }
 
-        let mass_per_clump = TARGET_CLUMP_MASS.max(total_mass.div_ceil(remaining_cap as u32));
-        let mut next_target = ((mass_per_clump as f32) * rng.range_f32(0.75, 1.25))
+        let mass_per_clump = CLOSED_CLUMP_MASS.max(total_mass.div_ceil(remaining_cap as u32));
+        let mut next_target = ((mass_per_clump as f32) * rng.range_f32(0.65, 1.45))
             .round()
             .max(1.0) as u32;
         let mut acc_mass = 0u32;
@@ -384,13 +384,13 @@ impl CascadeEngine {
             if *mass > 0 && engine.clumps.len() < MAX_CLUMPS {
                 let center_x = left_x as f32 + (*wx / *mass as f32) + 0.5;
                 let spawn_x = center_x + rng.range_f32(-3.5, 3.5);
-                let spawn_y = top_y as f32 + rng.range_f32(-7.0, 2.0);
+                let spawn_y = top_y as f32 + rng.range_f32(-10.0, 4.0);
                 engine.push_clump(
                     spawn_x,
                     spawn_y,
                     *mass,
-                    rng.range_f32(-42.0, 42.0),
-                    rng.range_f32(8.0, 96.0),
+                    rng.range_f32(-54.0, 54.0),
+                    rng.range_f32(4.0, 128.0),
                     rng,
                 );
             }
@@ -405,7 +405,7 @@ impl CascadeEngine {
             if height == 0 {
                 if acc_mass > 0 {
                     flush(self, &mut acc_mass, &mut weighted_x, rng);
-                    next_target = ((mass_per_clump as f32) * rng.range_f32(0.75, 1.25))
+                    next_target = ((mass_per_clump as f32) * rng.range_f32(0.65, 1.45))
                         .round()
                         .max(1.0) as u32;
                 }
@@ -426,7 +426,7 @@ impl CascadeEngine {
                 rem -= take;
                 if acc_mass >= target_here {
                     flush(self, &mut acc_mass, &mut weighted_x, rng);
-                    next_target = ((mass_per_clump as f32) * rng.range_f32(0.75, 1.25))
+                    next_target = ((mass_per_clump as f32) * rng.range_f32(0.65, 1.45))
                         .round()
                         .max(1.0) as u32;
                 }
