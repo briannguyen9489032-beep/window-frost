@@ -136,6 +136,9 @@ pub struct Simulation {
     last_cursor: Option<CursorSample>,
     taskbar_spans: Vec<TaskbarSurfaceSpan>,
     snowman_spans: Vec<TaskbarSurfaceSpan>,
+    cached_top_spawns: Vec<(Rect, f32, i32, i32)>,
+    cached_left_spawns: Vec<(Rect, f32, i32, i32)>,
+    cached_right_spawns: Vec<(Rect, f32, i32, i32)>,
     scratch_owner_ids: Vec<WindowId>,
     scratch_span_masses: Vec<u32>,
     scratch_brush_spray: Vec<BrushedParticle>,
@@ -195,6 +198,9 @@ impl Simulation {
             last_cursor: None,
             taskbar_spans: Vec::new(),
             snowman_spans: Vec::new(),
+            cached_top_spawns: Vec::new(),
+            cached_left_spawns: Vec::new(),
+            cached_right_spawns: Vec::new(),
             scratch_owner_ids: Vec::new(),
             scratch_span_masses: Vec::new(),
             scratch_brush_spray: Vec::new(),
@@ -243,6 +249,7 @@ impl Simulation {
             self.refresh_ledges_and_caps();
         }
         self.rebuild_snowman_spans();
+        self.rebuild_monitor_spawn_cache();
         self.rescale_ambient_radii();
         if !self.paused && self.config.auto_spawn && !self.monitors.is_empty() {
             self.sync_ambient_population();
@@ -266,6 +273,9 @@ impl Simulation {
                 (rect, sanitized)
             })
             .collect();
+        self.refresh_ledges_and_caps();
+        self.rebuild_snowman_spans();
+        self.rebuild_monitor_spawn_cache();
         self.rescale_ambient_radii();
         if !self.paused && self.config.auto_spawn && !self.monitors.is_empty() {
             self.sync_ambient_population();
@@ -358,7 +368,6 @@ impl Simulation {
             self.refresh_ledges_and_caps();
         }
         self.rebuild_snowman_spans();
-        self.rebuild_snowman_spans();
         self.rescale_ambient_radii();
         if !self.paused && self.config.auto_spawn && !self.monitors.is_empty() {
             self.sync_ambient_population();
@@ -375,7 +384,11 @@ impl Simulation {
             Command::TriggerSnowplow => {
                 if self.app_config.toys_enabled
                     && self.app_config.taskbar_snow_enabled
-                    && let Some(&span) = self.taskbar_spans.first()
+                    && let Some(span) = self
+                        .taskbar_spans
+                        .iter()
+                        .copied()
+                        .max_by_key(|&span| (self.span_drift_mass(span), span.width()))
                 {
                     self.toys.trigger_snowplow_smart(span);
                     self.rebuild_frame();
@@ -384,11 +397,7 @@ impl Simulation {
             Command::TriggerSnowman => {
                 if self.app_config.toys_enabled
                     && self.app_config.taskbar_snow_enabled
-                    && let Some(&span) = self
-                        .snowman_spans
-                        .iter()
-                        .max_by_key(|s| s.width())
-                        .or_else(|| self.taskbar_spans.first())
+                    && let Some(&span) = self.snowman_spans.iter().max_by_key(|s| s.width())
                 {
                     self.toys.trigger_snowman_now(span, &mut self.rng);
                     self.rebuild_frame();
@@ -402,12 +411,18 @@ impl Simulation {
                         if let Some(owner) = self.owners.get_mut(&owner_id)
                             && owner.cells.iter().any(|&h| h > 0)
                         {
-                            let _ = self.cascade.spawn_from_shake(
-                                owner.rect.top,
-                                owner.rect.left,
+                            let mon_scale = resolve_scale_for_point(
+                                &self.monitor_scales,
+                                self.display_scale,
+                                owner.rect.left as f32,
+                                owner.rect.top as f32,
+                            );
+                            let _ = self.cascade.spawn_from_shake_scaled(
+                                (owner.rect.top, owner.rect.left),
                                 &mut owner.cells,
                                 1.15,
                                 (0.0, 45.0),
+                                mon_scale,
                                 &mut self.rng,
                             );
                         }
@@ -465,6 +480,15 @@ impl Simulation {
 
     fn apply_cursor_inner(&mut self, sample: Option<CursorSample>, dt_secs: f32) -> bool {
         let prev_cursor = self.last_cursor;
+        if let Some(cur) = sample {
+            let cursor_scale = resolve_scale_for_point(
+                &self.monitor_scales,
+                self.display_scale,
+                cur.x as f32,
+                cur.y as f32,
+            );
+            self.cursor_brush.set_ui_scale(cursor_scale);
+        }
         self.cursor_brush.update_sample(sample, dt_secs);
         self.last_cursor = sample;
         if self.paused {
@@ -690,10 +714,17 @@ impl Simulation {
                 if let Some(owner) = self.owners.get(&id)
                     && owner.cells.iter().any(|&h| h > 0)
                 {
-                    self.cascade.spawn_from_closed_pile(
+                    let mon_scale = resolve_scale_for_point(
+                        &self.monitor_scales,
+                        self.display_scale,
+                        owner.rect.left as f32,
+                        owner.rect.top as f32,
+                    );
+                    self.cascade.spawn_from_closed_pile_scaled(
                         owner.rect.top,
                         owner.rect.left,
                         &owner.cells,
+                        mon_scale,
                         &mut self.rng,
                     );
                 }
@@ -952,12 +983,12 @@ impl Simulation {
                                         motion.vy,
                                     ));
                                 }
-                                let shed_count = self.cascade.spawn_from_shake(
-                                    surface.rect.top,
-                                    surface.rect.left,
+                                let shed_count = self.cascade.spawn_from_shake_scaled(
+                                    (surface.rect.top, surface.rect.left),
                                     &mut owner.cells,
                                     motion.reversal_impulse,
                                     (motion.vx, motion.vy),
+                                    surf_scale,
                                     &mut self.rng,
                                 );
                                 if shed_count > 0 && !owner.cells.is_empty() {
@@ -1020,12 +1051,12 @@ impl Simulation {
                         } else {
                             // Hard jump, teleport, or static-config test path: detach entire pile.
                             if motion.kind == MotionKind::VigorousShake {
-                                let _ = self.cascade.spawn_from_shake(
-                                    owner.rect.top,
-                                    owner.rect.left,
+                                let _ = self.cascade.spawn_from_shake_scaled(
+                                    (owner.rect.top, owner.rect.left),
                                     &mut owner.cells,
                                     motion.shake_impulse,
                                     (motion.vx, motion.vy),
+                                    mon_scale,
                                     &mut self.rng,
                                 );
                             }
@@ -1074,7 +1105,7 @@ impl Simulation {
         }
 
         self.exposed_ledges =
-            compute_exposed_ledges_with_limit(&effective_scene, self.config.max_drift_height);
+            compute_exposed_ledges_with_limit(&effective_scene, self.max_scene_drift_limit());
 
         self.taskbar_spans.clear();
         if self.app_config.taskbar_snow_enabled {
@@ -1084,12 +1115,20 @@ impl Simulation {
                         && matches!(s.kind, SurfaceKind::Taskbar | SurfaceKind::MonitorBottom)
                 });
                 if is_taskbar_surface {
-                    self.taskbar_spans.push(TaskbarSurfaceSpan {
-                        owner: ledge.owner,
-                        x0: ledge.x0,
-                        x1: ledge.x1,
-                        baseline_y: ledge.y,
-                    });
+                    let mid_x = (i64::from(ledge.x0) + i64::from(ledge.x1)) as f32 * 0.5;
+                    let span_scale = resolve_scale_for_point(
+                        &self.monitor_scales,
+                        self.display_scale,
+                        mid_x,
+                        ledge.y as f32,
+                    );
+                    self.taskbar_spans.push(TaskbarSurfaceSpan::with_scale(
+                        ledge.owner,
+                        ledge.x0,
+                        ledge.x1,
+                        ledge.y,
+                        span_scale,
+                    ));
                 }
             }
         }
@@ -1097,14 +1136,21 @@ impl Simulation {
         for owner in self.owners.values_mut() {
             owner.caps.fill(0);
         }
-        let max_height_limit = self.config.max_drift_height;
         for ledge in &self.exposed_ledges {
+            let mid_x = (i64::from(ledge.x0) + i64::from(ledge.x1)) as f32 * 0.5;
+            let ledge_scale = resolve_scale_for_point(
+                &self.monitor_scales,
+                self.display_scale,
+                mid_x,
+                ledge.y as f32,
+            );
+            let cap_limit = self.drift_cap_for_scale(ledge_scale);
             if let Some(owner) = self.owners.get_mut(&ledge.owner) {
                 let start = (i64::from(ledge.x0) - i64::from(owner.rect.left))
                     .clamp(0, owner.caps.len() as i64) as usize;
                 let end = (i64::from(ledge.x1) - i64::from(owner.rect.left))
                     .clamp(0, owner.caps.len() as i64) as usize;
-                let cap = max_height_limit.min(ledge.max_height);
+                let cap = cap_limit.min(ledge.max_height);
                 for slot in &mut owner.caps[start..end] {
                     *slot = cap;
                 }
@@ -1160,6 +1206,8 @@ impl Simulation {
         }
 
         self.icicles.set_enabled(self.app_config.icicles_enabled);
+        self.icicles
+            .set_scales(&self.monitor_scales, self.display_scale);
         self.icicles.apply_scene_with_motion(
             &effective_scene,
             self.paused,
@@ -1168,7 +1216,11 @@ impl Simulation {
             &self.scratch_closed_vel,
         );
 
-        self.monitors = effective_scene.monitors.clone();
+        let monitors_changed = self.monitors != effective_scene.monitors;
+        if monitors_changed {
+            self.monitors = effective_scene.monitors.clone();
+            self.rebuild_monitor_spawn_cache();
+        }
         let cursor = effective_scene.cursor;
         self.last_effective_scene = Some(effective_scene);
         self.rebuild_snowman_spans();
@@ -1214,7 +1266,7 @@ impl Simulation {
         }
 
         if self.app_config.accumulation_enabled && self.cascade.clump_count() > 0 {
-            let mut landed_hits: Vec<(WindowId, i32, u8)> = Vec::new();
+            let mut landed_hits: Vec<(WindowId, i32, u32)> = Vec::new();
             self.scratch_clump_trails.clear();
             self.cascade.step_with_trails(
                 CascadeStepEnv {
@@ -1262,7 +1314,7 @@ impl Simulation {
                     deposit_clump_mass_and_relax_scaled(
                         owner,
                         hit_x,
-                        u32::from(mass),
+                        mass,
                         self.config.auto_spawn,
                         hit_scale,
                     );
@@ -1382,10 +1434,11 @@ impl Simulation {
             self.snowman_spans.extend_from_slice(&self.taskbar_spans);
             return;
         };
-        let min_clearance = (48.0 * self.display_scale.clamp(0.75, 2.5)).round() as i32;
-        let pad = (16.0 * self.display_scale.clamp(0.75, 2.5)).round() as i32;
         let mut cuts = Vec::new();
         for &span in &self.taskbar_spans {
+            let span_scale = span.resolved_scale(self.display_scale);
+            let min_clearance = (48.0 * span_scale).round() as i32;
+            let pad = (16.0 * span_scale).round() as i32;
             cuts.clear();
             for s in &scene.surfaces {
                 if s.kind == SurfaceKind::AppWindow
@@ -1406,7 +1459,62 @@ impl Simulation {
                         x0,
                         x1,
                         baseline_y: span.baseline_y,
+                        ui_scale_milli: span.ui_scale_milli,
                     });
+                }
+            }
+        }
+    }
+
+    fn span_drift_mass(&self, span: TaskbarSurfaceSpan) -> u32 {
+        self.owners
+            .get(&span.owner)
+            .map(|owner| {
+                let start = (i64::from(span.x0) - i64::from(owner.rect.left))
+                    .clamp(0, owner.cells.len() as i64) as usize;
+                let end = (i64::from(span.x1) - i64::from(owner.rect.left))
+                    .clamp(0, owner.cells.len() as i64) as usize;
+                owner.cells[start..end].iter().map(|&h| u32::from(h)).sum()
+            })
+            .unwrap_or(0)
+    }
+
+    fn drift_cap_for_scale(&self, scale: f32) -> u8 {
+        let base_1x = f32::from(self.config.max_drift_height) / self.display_scale.clamp(0.75, 2.5);
+        (base_1x * scale.clamp(0.75, 2.5)).round().clamp(6.0, 44.0) as u8
+    }
+
+    fn max_scene_drift_limit(&self) -> u8 {
+        let mut limit = self.config.max_drift_height;
+        for &(_, ms) in &self.monitor_scales {
+            limit = limit.max(self.drift_cap_for_scale(ms));
+        }
+        limit
+    }
+
+    fn rebuild_monitor_spawn_cache(&mut self) {
+        self.cached_top_spawns.clear();
+        self.cached_left_spawns.clear();
+        self.cached_right_spawns.clear();
+
+        for &m in &self.monitors {
+            if m.is_empty() {
+                continue;
+            }
+            let ms = self.monitor_scale(m).max(0.5);
+            for (x0, x1) in exposed_top_segments(m, &self.monitors) {
+                if x1 > x0 {
+                    self.cached_top_spawns.push((m, ms, x0, x1));
+                }
+            }
+            for (y0, y1) in exposed_windward_side_segments(m, &self.monitors, true) {
+                if y1 > y0 {
+                    self.cached_left_spawns.push((m, ms, y0, y1));
+                }
+            }
+            for (y0, y1) in exposed_windward_side_segments(m, &self.monitors, false) {
+                if y1 > y0 {
+                    self.cached_right_spawns.push((m, ms, y0, y1));
                 }
             }
         }
@@ -1498,14 +1606,14 @@ impl Simulation {
         let monitor_scales = &self.monitor_scales;
         let default_scale = self.display_scale;
         self.detached.retain_mut(|flake| {
+            let mon_scale =
+                resolve_scale_for_point(monitor_scales, default_scale, flake.x, flake.y);
             if auto_spawn {
-                let mon_scale =
-                    resolve_scale_for_point(monitor_scales, default_scale, flake.x, flake.y);
                 let target_vx =
                     wind_field.sample_vx(sim_time, flake.x, flake.y, DepthLayer::Mid) * mon_scale;
                 flake.vx += (target_vx - flake.vx) * (2.6 * dt).min(1.0);
             }
-            flake.vy += gravity * dt;
+            flake.vy += gravity * mon_scale * dt;
             flake.x += flake.vx * dt;
             flake.y += flake.vy * dt;
             flake.ttl -= dt;
@@ -1792,90 +1900,80 @@ impl Simulation {
             let r = base_radius * (self.app_config.flake_size * mon_scale).clamp(0.5, 3.0);
             (sx, sy, r)
         } else {
-            #[derive(Clone, Copy)]
-            struct BoundarySpawnCandidate {
-                monitor: Rect,
-                mon_scale: f32,
-                seg_start: i32,
-                seg_end: i32,
-                is_side: bool,
-                prefix_flux: f64,
-            }
-
             let approx_vx = self.wind_field.representative_vx(depth);
             let allow_side = approx_vx.abs() >= 14.0;
             let blowing_right = approx_vx > 0.0;
-            let mut total_flux = 0.0f64;
-            let mut candidates: Vec<BoundarySpawnCandidate> =
-                Vec::with_capacity(self.monitors.len() * 2);
+            let top_rate = f64::from(vy.max(10.0));
+            let side_rate = f64::from(approx_vx.abs());
+            let side_spawns = if allow_side {
+                if blowing_right {
+                    self.cached_left_spawns.as_slice()
+                } else {
+                    self.cached_right_spawns.as_slice()
+                }
+            } else {
+                &[]
+            };
 
-            for &m in &self.monitors {
-                if m.is_empty() {
-                    continue;
-                }
-                let ms = self.monitor_scale(m).max(0.5);
-                for (x0, x1) in exposed_top_segments(m, &self.monitors) {
-                    let flux = (f64::from(x1 - x0) / f64::from(ms)) * f64::from(vy.max(10.0));
-                    if flux > 0.0 {
-                        total_flux += flux;
-                        candidates.push(BoundarySpawnCandidate {
-                            monitor: m,
-                            mon_scale: ms,
-                            seg_start: x0,
-                            seg_end: x1,
-                            is_side: false,
-                            prefix_flux: total_flux,
-                        });
-                    }
-                }
-                if allow_side {
-                    for (y0, y1) in exposed_windward_side_segments(m, &self.monitors, blowing_right)
-                    {
-                        let flux =
-                            (f64::from(y1 - y0) / f64::from(ms)) * f64::from(approx_vx.abs());
-                        if flux > 0.0 {
-                            total_flux += flux;
-                            candidates.push(BoundarySpawnCandidate {
-                                monitor: m,
-                                mon_scale: ms,
-                                seg_start: y0,
-                                seg_end: y1,
-                                is_side: true,
-                                prefix_flux: total_flux,
-                            });
-                        }
-                    }
-                }
+            let mut total_flux = 0.0f64;
+            for &(_, ms, x0, x1) in &self.cached_top_spawns {
+                total_flux += (f64::from(x1 - x0) / f64::from(ms)) * top_rate;
+            }
+            for &(_, ms, y0, y1) in side_spawns {
+                total_flux += (f64::from(y1 - y0) / f64::from(ms)) * side_rate;
             }
 
-            if total_flux <= 0.0 || candidates.is_empty() {
+            if total_flux <= 0.0 {
                 return None;
             }
             let pick = f64::from(self.rng.next_f32()) * total_flux;
-            let chosen = candidates
-                .iter()
-                .copied()
-                .find(|c| pick < c.prefix_flux)
-                .unwrap_or(candidates[0]);
-            let r = base_radius * (self.app_config.flake_size * chosen.mon_scale).clamp(0.5, 3.0);
-            if chosen.is_side {
-                let edge_pad = 8.0 * chosen.mon_scale;
+            let mut acc = 0.0f64;
+            let mut picked: Option<(Rect, f32, i32, i32, bool)> = None;
+            for &(monitor, ms, x0, x1) in &self.cached_top_spawns {
+                acc += (f64::from(x1 - x0) / f64::from(ms)) * top_rate;
+                if pick < acc {
+                    picked = Some((monitor, ms, x0, x1, false));
+                    break;
+                }
+            }
+            if picked.is_none() {
+                for &(monitor, ms, y0, y1) in side_spawns {
+                    acc += (f64::from(y1 - y0) / f64::from(ms)) * side_rate;
+                    if pick < acc {
+                        picked = Some((monitor, ms, y0, y1, true));
+                        break;
+                    }
+                }
+            }
+            let (chosen_monitor, chosen_scale, seg_start, seg_end, is_side) =
+                picked.or_else(|| {
+                    self.cached_top_spawns
+                        .first()
+                        .copied()
+                        .map(|(m, ms, a, b)| (m, ms, a, b, false))
+                        .or_else(|| {
+                            side_spawns
+                                .first()
+                                .copied()
+                                .map(|(m, ms, a, b)| (m, ms, a, b, true))
+                        })
+                })?;
+
+            let r = base_radius * (self.app_config.flake_size * chosen_scale).clamp(0.5, 3.0);
+            if is_side {
+                let edge_pad = 14.0 * chosen_scale;
                 let offset = (r + self.rng.range_f32(1.0, 2.5)).min(edge_pad - 0.5);
                 let sx = if blowing_right {
-                    chosen.monitor.left as f32 - offset
+                    chosen_monitor.left as f32 - offset
                 } else {
-                    chosen.monitor.right as f32 + offset
+                    chosen_monitor.right as f32 + offset
                 };
-                let sy = self
-                    .rng
-                    .range_f32(chosen.seg_start as f32, chosen.seg_end as f32);
+                let sy = self.rng.range_f32(seg_start as f32, seg_end as f32);
                 (sx, sy, r)
             } else {
-                let sx = self
-                    .rng
-                    .range_f32(chosen.seg_start as f32, chosen.seg_end as f32);
-                let sy = chosen.monitor.top as f32
-                    - (r + self.rng.range_f32(2.0, 20.0) * chosen.mon_scale);
+                let sx = self.rng.range_f32(seg_start as f32, seg_end as f32);
+                let sy =
+                    chosen_monitor.top as f32 - (r + self.rng.range_f32(2.0, 20.0) * chosen_scale);
                 (sx, sy, r)
             }
         };
@@ -1950,7 +2048,7 @@ impl Simulation {
         };
 
         self.exposed_ledges =
-            compute_exposed_ledges_with_limit(scene, self.config.max_drift_height);
+            compute_exposed_ledges_with_limit(scene, self.max_scene_drift_limit());
         self.taskbar_spans.clear();
         if self.app_config.taskbar_snow_enabled {
             for ledge in &self.exposed_ledges {
@@ -1959,12 +2057,20 @@ impl Simulation {
                         && matches!(s.kind, SurfaceKind::Taskbar | SurfaceKind::MonitorBottom)
                 });
                 if is_taskbar_surface {
-                    self.taskbar_spans.push(TaskbarSurfaceSpan {
-                        owner: ledge.owner,
-                        x0: ledge.x0,
-                        x1: ledge.x1,
-                        baseline_y: ledge.y,
-                    });
+                    let mid_x = (i64::from(ledge.x0) + i64::from(ledge.x1)) as f32 * 0.5;
+                    let span_scale = resolve_scale_for_point(
+                        &self.monitor_scales,
+                        self.display_scale,
+                        mid_x,
+                        ledge.y as f32,
+                    );
+                    self.taskbar_spans.push(TaskbarSurfaceSpan::with_scale(
+                        ledge.owner,
+                        ledge.x0,
+                        ledge.x1,
+                        ledge.y,
+                        span_scale,
+                    ));
                 }
             }
         }
@@ -1972,14 +2078,21 @@ impl Simulation {
         for owner in self.owners.values_mut() {
             owner.caps.fill(0);
         }
-        let max_height_limit = self.config.max_drift_height;
         for ledge in &self.exposed_ledges {
+            let mid_x = (i64::from(ledge.x0) + i64::from(ledge.x1)) as f32 * 0.5;
+            let ledge_scale = resolve_scale_for_point(
+                &self.monitor_scales,
+                self.display_scale,
+                mid_x,
+                ledge.y as f32,
+            );
+            let cap_limit = self.drift_cap_for_scale(ledge_scale);
             if let Some(owner) = self.owners.get_mut(&ledge.owner) {
                 let start = (i64::from(ledge.x0) - i64::from(owner.rect.left))
                     .clamp(0, owner.caps.len() as i64) as usize;
                 let end = (i64::from(ledge.x1) - i64::from(owner.rect.left))
                     .clamp(0, owner.caps.len() as i64) as usize;
-                let cap = max_height_limit.min(ledge.max_height);
+                let cap = cap_limit.min(ledge.max_height);
                 for slot in &mut owner.caps[start..end] {
                     *slot = cap;
                 }
@@ -2341,7 +2454,7 @@ fn is_flake_within_monitors(
         let cx = m.left as f32 + (m.width() as f32) * 0.5;
         let cy = m.top as f32 + (m.height() as f32) * 0.5;
         let ms = resolve_scale_for_point(monitor_scales, default_scale, cx, cy).max(1.0);
-        let edge_pad = 8.0 * ms;
+        let edge_pad = 14.0 * ms;
         let bottom_limit = m.bottom as f32 + 12.0 * ms;
         if x >= m.left as f32 && x < m.right as f32 {
             column_limit = Some(column_limit.map_or(bottom_limit, |b| b.max(bottom_limit)));
@@ -2512,7 +2625,7 @@ fn deposit_and_relax(owner: &mut OwnerPile, hit_x: i32) {
     deposit_profile_and_relax(owner, hit_x, &STATIC_PUFF, 10, 3, false);
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn deposit_live_snow_pillow(owner: &mut OwnerPile, hit_x: i32) {
     deposit_live_snow_pillow_scaled(owner, hit_x, 1.0);
 }
@@ -2854,7 +2967,12 @@ fn relax_curvature_and_peaks(cells: &mut [u8], caps: &[u8], start: usize, end: u
     }
 }
 
-fn resolve_scale_for_point(monitor_scales: &[(Rect, f32)], fallback: f32, x: f32, y: f32) -> f32 {
+pub(crate) fn resolve_scale_for_point(
+    monitor_scales: &[(Rect, f32)],
+    fallback: f32,
+    x: f32,
+    y: f32,
+) -> f32 {
     if monitor_scales.is_empty() || !x.is_finite() || !y.is_finite() {
         return fallback;
     }
@@ -6611,6 +6729,83 @@ mod tests {
         assert!(
             snowman_x < 900.0 - 16.0,
             "expected HiDPI snowman to spawn in clear span outside low window overhang, got x={snowman_x}"
+        );
+    }
+
+    #[test]
+    fn mixed_dpi_100_primary_200_secondary_gives_secondary_2x_snowbank_cap_and_icicles() {
+        let mut sim = Simulation::new(0x100_200);
+        let primary = Rect::new(0, 0, 1920, 1080);
+        let secondary = Rect::new(-3840, 0, 0, 2160);
+        sim.set_display_scale(1.0);
+        sim.set_monitor_scales(vec![(primary, 1.0), (secondary, 2.0)]);
+        let pri_win = WindowSurface::app(WindowId(1), Rect::new(200, 180, 900, 420), true);
+        let sec_win = WindowSurface::app(WindowId(2), Rect::new(-3000, 240, -1600, 620), true);
+        sim.apply_scene(Scene {
+            monitors: vec![primary, secondary],
+            surfaces: vec![pri_win, sec_win],
+            cursor: None,
+        });
+
+        let _ = sim.apply_command(Command::SetPreset(wf_core::WeatherPreset::Blizzard));
+        let _ = sim.apply_command(Command::SetSnowDepth(1.0));
+        let _ = sim.apply_command(Command::SetIntensity(1.0));
+        for _ in 0..720 {
+            sim.step(1.0 / 30.0);
+        }
+
+        let frame = sim.frame();
+        let pri_peak = frame
+            .drifts
+            .iter()
+            .filter(|d| d.owner == WindowId(1))
+            .filter_map(|d| frame.drift_heights(d))
+            .flat_map(|hs| hs.iter().copied())
+            .max()
+            .unwrap_or(0);
+        let sec_peak = frame
+            .drifts
+            .iter()
+            .filter(|d| d.owner == WindowId(2))
+            .filter_map(|d| frame.drift_heights(d))
+            .flat_map(|hs| hs.iter().copied())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            sec_peak > DEFAULT_MAX_DRIFT_HEIGHT && sec_peak > pri_peak,
+            "expected 2.0x secondary snowbank taller than 1.0x cap ({DEFAULT_MAX_DRIFT_HEIGHT}) and primary ({pri_peak}), got sec_peak={sec_peak}"
+        );
+
+        let sec_ic_max_len = frame
+            .icicles
+            .iter()
+            .filter(|ic| ic.owner == WindowId(2))
+            .map(|ic| ic.length)
+            .fold(0.0_f32, f32::max);
+        assert!(
+            sec_ic_max_len > 44.0,
+            "expected 2.0x secondary icicles taller than 44px 1.0x cap, got {sec_ic_max_len}"
+        );
+    }
+
+    #[test]
+    fn manual_trigger_snowman_rejects_fully_blocked_taskbar_without_ghost_frame() {
+        let mut sim = Simulation::new(0xB10C_ACED);
+        let screen = Rect::new(0, 0, 1280, 720);
+        let taskbar =
+            WindowSurface::taskbar(WindowId(1), Rect::new(0, 672, 1280, 720), Edge::Top, true);
+        // Full-width low app window blocks 100% of taskbar vertical headroom.
+        let blocker = WindowSurface::app(WindowId(2), Rect::new(0, 100, 1280, 650), true);
+        sim.apply_scene(Scene {
+            monitors: vec![screen],
+            surfaces: vec![taskbar, blocker],
+            cursor: None,
+        });
+
+        let _ = sim.apply_command(Command::TriggerSnowman);
+        assert!(
+            sim.frame().snowmen.is_empty(),
+            "expected TriggerSnowman on fully blocked taskbar to produce zero ghost frame"
         );
     }
 }

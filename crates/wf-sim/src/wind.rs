@@ -279,11 +279,10 @@ impl WindField {
             }
             WindMode::Gusty => {
                 let swell = (0.5 + 0.5 * (sim_time * 0.55 + y * 0.0008).sin()).powf(2.2);
-                let dir_sign = if abs_w > 0.02 {
-                    w.signum()
-                } else {
-                    (sim_time * 0.23).sin()
-                };
+                let ambient_dir = (sim_time * 0.23).sin();
+                let t = (abs_w / 0.08).clamp(0.0, 1.0);
+                let blend = t * t * (3.0 - 2.0 * t);
+                let dir_sign = ambient_dir * (1.0 - blend) + w.signum() * blend;
                 let surge = dir_sign * swell * (18.0 + abs_w * 95.0);
                 let gust_amp = 10.0 + abs_w * 48.0;
                 steady_base + surge + harmonic * gust_amp
@@ -597,5 +596,23 @@ mod tests {
         field.advance(1.0 / 60.0);
         let after_gusty_1 = field.representative_vx(DepthLayer::Mid);
         assert!((after_gusty_1 - before_gusty).abs() < 4.0);
+    }
+
+    #[test]
+    fn gusty_wind_reversal_across_zero_has_no_discontinuous_velocity_jump() {
+        let mut field = WindField::new(-0.10);
+        field.set_mode(WindMode::Gusty);
+        let mut prev = field.sample_vx(1.0, 500.0, 300.0, DepthLayer::Mid);
+        for step in 1..=40 {
+            let w = -0.10 + (step as f32) * 0.005;
+            field.set_wind(w);
+            let cur = field.sample_vx(1.0, 500.0, 300.0, DepthLayer::Mid);
+            let delta = (cur - prev).abs();
+            assert!(
+                delta <= 6.0,
+                "unexpected discontinuous Gusty jump at wind={w:.3}: prev={prev:.2}, cur={cur:.2}, delta={delta:.2}"
+            );
+            prev = cur;
+        }
     }
 }

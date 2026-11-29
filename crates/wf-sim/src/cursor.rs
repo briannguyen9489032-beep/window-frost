@@ -32,8 +32,9 @@ pub struct BrushedParticle {
 }
 
 /// Tracks cursor motion and resolves wake impulses and snow-drift brushing.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct CursorBrushEngine {
+    ui_scale: f32,
     active: bool,
     x: f32,
     y: f32,
@@ -45,15 +46,43 @@ pub struct CursorBrushEngine {
     has_sweep: bool,
 }
 
+impl Default for CursorBrushEngine {
+    fn default() -> Self {
+        Self {
+            ui_scale: 1.0,
+            active: false,
+            x: 0.0,
+            y: 0.0,
+            prev_x: 0.0,
+            prev_y: 0.0,
+            vx: 0.0,
+            vy: 0.0,
+            speed: 0.0,
+            has_sweep: false,
+        }
+    }
+}
+
 impl CursorBrushEngine {
     /// Creates a new cursor brush engine with no active cursor sample.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Resets all tracked cursor position, velocity, and sweep state.
+    /// Updates the display scale used for cursor wake/brush radii, speed scaling, and spray particles.
+    pub fn set_ui_scale(&mut self, scale: f32) {
+        if scale.is_finite() {
+            self.ui_scale = scale.clamp(0.75, 2.5);
+        }
+    }
+
+    /// Resets all tracked cursor position, velocity, and sweep state while preserving display scale.
     pub fn reset(&mut self) {
-        *self = Self::default();
+        let ui_scale = self.ui_scale;
+        *self = Self {
+            ui_scale,
+            ..Self::default()
+        };
     }
 
     /// Returns whether a valid active cursor sample is currently tracked.
@@ -106,7 +135,8 @@ impl CursorBrushEngine {
         let dy = sy - self.y;
         let dist = dx.hypot(dy);
 
-        if !dist.is_finite() || dist > MAX_CONTINUOUS_SWEEP_PX || dist == 0.0 {
+        let max_sweep = MAX_CONTINUOUS_SWEEP_PX * self.ui_scale;
+        if !dist.is_finite() || dist > max_sweep || dist == 0.0 {
             self.anchor_at(sx, sy);
             return;
         }
@@ -157,11 +187,12 @@ impl CursorBrushEngine {
         let ry = flake_y - closest_y;
         let dist = rx.hypot(ry);
 
-        if !dist.is_finite() || dist >= WAKE_RADIUS_PX {
+        let wake_radius = WAKE_RADIUS_PX * self.ui_scale;
+        if !dist.is_finite() || dist >= wake_radius {
             return (0.0, 0.0);
         }
 
-        let linear = 1.0 - (dist / WAKE_RADIUS_PX);
+        let linear = 1.0 - (dist / wake_radius);
         let falloff = linear * linear;
         let depth_scale = match depth {
             DepthLayer::Near => 1.0,
@@ -177,7 +208,7 @@ impl CursorBrushEngine {
             (-dir_y, dir_x)
         };
 
-        let effective_speed = self.speed.min(900.0);
+        let effective_speed = self.speed.min(900.0 * self.ui_scale);
         let radial = effective_speed * 0.22 * falloff * depth_scale;
         let tangential = effective_speed * 0.14 * falloff * depth_scale;
 
@@ -230,9 +261,10 @@ impl CursorBrushEngine {
             return 0;
         };
 
-        let speed_norm = (self.speed / 800.0).clamp(0.0, 1.0);
-        let brush_radius = BASE_BRUSH_RADIUS_PX + speed_norm * 10.0;
-        let strength = 0.35 + 0.65 * (self.speed / 300.0).clamp(0.0, 1.0);
+        let scale = self.ui_scale;
+        let speed_norm = (self.speed / (800.0 * scale)).clamp(0.0, 1.0);
+        let brush_radius = (BASE_BRUSH_RADIUS_PX + speed_norm * 10.0) * scale;
+        let strength = 0.35 + 0.65 * (self.speed / (300.0 * scale)).clamp(0.0, 1.0);
 
         let left_i64 = i64::from(owner_left);
         let right_i64 = left_i64 + cells.len() as i64;
@@ -292,14 +324,14 @@ impl CursorBrushEngine {
             if carved_cols.is_multiple_of(spray_stride) && spawned < MAX_SPRAY_PER_BRUSH {
                 let max_ttl = rng.range_f32(0.35, 0.85);
                 let px_y = owner_top as f32 - f32::from(old_h) * rng.range_f32(0.2, 0.9);
-                let vx = self.vx * rng.range_f32(0.18, 0.45) + rng.range_f32(-45.0, 45.0);
-                let vy = self.vy * rng.range_f32(0.10, 0.25) - rng.range_f32(25.0, 95.0);
+                let vx = self.vx * rng.range_f32(0.18, 0.45) + rng.range_f32(-45.0, 45.0) * scale;
+                let vy = self.vy * rng.range_f32(0.10, 0.25) - rng.range_f32(25.0, 95.0) * scale;
                 out_spray.push(BrushedParticle {
                     x: col_x,
                     y: px_y,
                     vx,
                     vy,
-                    radius: rng.range_f32(1.5, 3.6),
+                    radius: rng.range_f32(1.5, 3.6) * scale,
                     sprite: SPRAY_SPRITES[(rng.next_u64() & 3) as usize],
                     alpha: rng.range_f32(180.0, 240.0).round() as u8,
                     ttl: max_ttl,
@@ -314,9 +346,10 @@ impl CursorBrushEngine {
             let rim_mass = ((removed_mass * 28) / 100).max(2);
             let lead_mass = (rim_mass * 65) / 100;
             let trail_mass = rim_mass.saturating_sub(lead_mass);
-            let default_cap = max_h.saturating_add(4);
-            let left_range = col_start.saturating_sub(8)..col_start;
-            let right_range = col_end..(col_end + 8).min(cells.len());
+            let default_cap = max_h.saturating_add((4.0 * scale).round().max(4.0) as u8);
+            let shoulder_w = (8.0 * scale).round().clamp(6.0, 24.0) as usize;
+            let left_range = col_start.saturating_sub(shoulder_w)..col_start;
+            let right_range = col_end..(col_end + shoulder_w).min(cells.len());
             let (left_mass, right_mass) = if self.vx >= 0.0 {
                 (trail_mass, lead_mass)
             } else {

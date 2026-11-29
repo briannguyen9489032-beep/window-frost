@@ -37,15 +37,43 @@ pub struct ExposedBottomEdge {
     pub x1: i32,
     pub y: i32,
     pub max_length: u16,
+    /// Per-edge DPI scale encoded in thousandths (`0` means `1.0x`).
+    pub ui_scale_milli: u16,
+}
+
+impl ExposedBottomEdge {
+    /// Returns the decoded DPI scale multiplier (`0.75..=2.5`) for this edge.
+    pub fn ui_scale(self) -> f32 {
+        if self.ui_scale_milli == 0 {
+            1.0
+        } else {
+            (f32::from(self.ui_scale_milli) / 1000.0).clamp(0.75, 2.5)
+        }
+    }
 }
 
 /// Computes all unoccluded stationary `AppWindow` bottom-edge spans bounded by `max_length`,
 /// clipped to physical monitors and higher-z foreground surfaces.
 pub fn compute_exposed_bottom_edges(scene: &Scene, max_length: u16) -> Vec<ExposedBottomEdge> {
-    if max_length == 0 {
+    compute_exposed_bottom_edges_scaled(scene, max_length, &[], 1.0)
+}
+
+/// Computes all unoccluded stationary `AppWindow` bottom-edge spans scaled per monitor DPI.
+pub fn compute_exposed_bottom_edges_scaled(
+    scene: &Scene,
+    base_max_length: u16,
+    monitor_scales: &[(Rect, f32)],
+    default_scale: f32,
+) -> Vec<ExposedBottomEdge> {
+    if base_max_length == 0 {
         return Vec::new();
     }
 
+    let fallback_scale = if default_scale.is_finite() {
+        default_scale.clamp(0.75, 2.5)
+    } else {
+        1.0
+    };
     let mut edges: Vec<ExposedBottomEdge> = Vec::new();
     let mut x_cuts: Vec<i32> = Vec::new();
     let mut events: Vec<(i32, i8, u16)> = Vec::new();
@@ -64,7 +92,19 @@ pub fn compute_exposed_bottom_edges(scene: &Scene, max_length: u16) -> Vec<Expos
         }
         let left = surface.rect.left;
         let right = surface.rect.right;
-        let max_y = i64::from(y) + i64::from(max_length);
+        let mid_x = left as f32 + (surface.rect.width() as f32) * 0.5;
+        let edge_scale =
+            crate::resolve_scale_for_point(monitor_scales, fallback_scale, mid_x, y as f32)
+                .clamp(0.75, 2.5);
+        let ui_scale_milli = if (edge_scale - 1.0).abs() <= 1e-4 {
+            0
+        } else {
+            (edge_scale * 1000.0).round() as u16
+        };
+        let edge_max_len = (f32::from(base_max_length) * edge_scale)
+            .round()
+            .clamp(1.0, 120.0) as u16;
+        let max_y = i64::from(y) + i64::from(edge_max_len);
 
         x_cuts.clear();
         x_cuts.push(left);
@@ -99,7 +139,7 @@ pub fn compute_exposed_bottom_edges(scene: &Scene, max_length: u16) -> Vec<Expos
             let cap = if front.rect.top <= y {
                 0u16
             } else {
-                (i64::from(front.rect.top) - i64::from(y)).clamp(0, i64::from(max_length)) as u16
+                (i64::from(front.rect.top) - i64::from(y)).clamp(0, i64::from(edge_max_len)) as u16
             };
             x_cuts.push(fx0);
             x_cuts.push(fx1);
@@ -140,7 +180,7 @@ pub fn compute_exposed_bottom_edges(scene: &Scene, max_length: u16) -> Vec<Expos
             }
 
             let mut clearance =
-                monitor_downward_clearance(&scene.monitors, ax, y, max_length, &mut y_spans);
+                monitor_downward_clearance(&scene.monitors, ax, y, edge_max_len, &mut y_spans);
             if clearance == 0 {
                 continue;
             }
@@ -158,6 +198,7 @@ pub fn compute_exposed_bottom_edges(scene: &Scene, max_length: u16) -> Vec<Expos
                 && prev.y == y
                 && prev.x1 == ax
                 && prev.max_length == clearance
+                && prev.ui_scale_milli == ui_scale_milli
             {
                 prev.x1 = bx;
             } else {
@@ -168,6 +209,7 @@ pub fn compute_exposed_bottom_edges(scene: &Scene, max_length: u16) -> Vec<Expos
                     x1: bx,
                     y,
                     max_length: clearance,
+                    ui_scale_milli,
                 });
             }
         }
@@ -234,6 +276,7 @@ struct IcicleSlot {
     target_length: f32,
     max_length: f32,
     root_width: f32,
+    scale: f32,
     alpha: u8,
     glint_phase_rad: f32,
     growth_rate: f32,
@@ -247,6 +290,7 @@ struct ActiveShard {
     vy: f32,
     length: f32,
     width: f32,
+    scale: f32,
     angle_rad: f32,
     angular_vel: f32,
     ttl: f32,
@@ -262,6 +306,8 @@ pub struct IcicleEngine {
     paused: bool,
     enabled: bool,
     melt_speed: f32,
+    default_scale: f32,
+    monitor_scales: Vec<(Rect, f32)>,
     hosts: HashMap<WindowId, HostWindowState>,
     exposed_edges: Vec<ExposedBottomEdge>,
     slots: Vec<IcicleSlot>,
@@ -275,6 +321,8 @@ impl Default for IcicleEngine {
             paused: false,
             enabled: false,
             melt_speed: wf_core::config::DEFAULT_MELT_SPEED,
+            default_scale: 1.0,
+            monitor_scales: Vec::new(),
             hosts: HashMap::new(),
             exposed_edges: Vec::new(),
             slots: Vec::new(),
@@ -288,6 +336,15 @@ impl IcicleEngine {
     /// Creates an empty icicle simulation engine.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Updates monitor DPI scale overrides used when reconciling scene edges.
+    pub fn set_scales(&mut self, monitor_scales: &[(Rect, f32)], default_scale: f32) {
+        self.monitor_scales.clear();
+        self.monitor_scales.extend_from_slice(monitor_scales);
+        if default_scale.is_finite() {
+            self.default_scale = default_scale.clamp(0.75, 2.5);
+        }
     }
 
     /// Clears all tracked window hosts, icicles, exposed edges, and falling shards.
@@ -409,7 +466,12 @@ impl IcicleEngine {
         closed_velocities: &[(WindowId, f32, f32)],
     ) {
         self.paused = paused;
-        self.exposed_edges = compute_exposed_bottom_edges(scene, DEFAULT_MAX_ICICLE_LENGTH);
+        self.exposed_edges = compute_exposed_bottom_edges_scaled(
+            scene,
+            DEFAULT_MAX_ICICLE_LENGTH,
+            &self.monitor_scales,
+            self.default_scale,
+        );
 
         let mut active_windows: HashMap<WindowId, Rect> = HashMap::new();
         let mut ordered_windows: Vec<(WindowId, Rect)> = Vec::new();
@@ -562,6 +624,7 @@ impl IcicleEngine {
             match found {
                 Some(edge) if edge.max_length >= MIN_CLEARANCE_PX => {
                     let cap = f32::from(edge.max_length);
+                    slot.scale = edge.ui_scale();
                     slot.max_length = cap;
                     slot.target_length = slot.target_length.min(cap);
                     if slot.length > cap {
@@ -628,12 +691,12 @@ impl IcicleEngine {
             if self.melt_speed > 0.6 {
                 let taper = (self.melt_speed - 0.6) * 2.4 * dt;
                 self.slots.retain_mut(|slot| {
-                    slot.length -= taper;
+                    slot.length -= taper * slot.scale;
                     if slot.length <= 0.5 {
                         return false;
                     }
-                    if slot.length < 6.0 {
-                        let frac = (slot.length / 6.0).clamp(0.0, 1.0);
+                    if slot.length < 6.0 * slot.scale {
+                        let frac = (slot.length / (6.0 * slot.scale)).clamp(0.0, 1.0);
                         slot.alpha = (220.0 * frac).round() as u8;
                     }
                     true
@@ -642,12 +705,12 @@ impl IcicleEngine {
         } else {
             let melt_scale = (0.5 + self.melt_speed).clamp(0.5, 2.5);
             self.slots.retain_mut(|slot| {
-                slot.length -= MELT_RATE_PX_PER_SEC * melt_scale * dt;
+                slot.length -= MELT_RATE_PX_PER_SEC * slot.scale * melt_scale * dt;
                 if slot.length <= 0.5 {
                     return false;
                 }
-                if slot.length < 6.0 {
-                    let frac = (slot.length / 6.0).clamp(0.0, 1.0);
+                if slot.length < 6.0 * slot.scale {
+                    let frac = (slot.length / (6.0 * slot.scale)).clamp(0.0, 1.0);
                     slot.alpha = (220.0 * frac).round() as u8;
                 }
                 true
@@ -745,16 +808,19 @@ impl IcicleEngine {
             0.0
         };
 
-        if split_long && slot.length >= 16.0 && shards.len() + 2 <= MAX_SHARDS {
-            let upper_len = (slot.length * (0.42 + 0.14 * unit_b)).clamp(5.0, slot.length - 4.0);
-            let lower_len = (slot.length - upper_len).clamp(4.0, slot.length);
+        let s = slot.scale.clamp(0.75, 2.5);
+        if split_long && slot.length >= 16.0 * s && shards.len() + 2 <= MAX_SHARDS {
+            let upper_len =
+                (slot.length * (0.42 + 0.14 * unit_b)).clamp(5.0 * s, slot.length - 4.0 * s);
+            let lower_len = (slot.length - upper_len).clamp(4.0 * s, slot.length);
             shards.push(ActiveShard {
-                x: slot.x + signed_unit * 1.5,
+                x: slot.x + signed_unit * 1.5 * s,
                 y: slot.root_y as f32 + upper_len * 0.35,
-                vx: base_vx + signed_unit * 34.0,
-                vy: (base_vy + 16.0 + unit_b * 28.0).max(6.0),
+                vx: base_vx + signed_unit * 34.0 * s,
+                vy: (base_vy + (16.0 + unit_b * 28.0) * s).max(6.0 * s),
                 length: upper_len,
-                width: slot.root_width.max(1.8),
+                width: slot.root_width.max(1.8 * s),
+                scale: s,
                 angle_rad: signed_unit * 0.18,
                 angular_vel: signed_unit * 3.2,
                 ttl: SHARD_TTL_SECS,
@@ -763,12 +829,13 @@ impl IcicleEngine {
                 alpha: slot.alpha.max(185),
             });
             shards.push(ActiveShard {
-                x: slot.x - signed_unit * 1.5,
+                x: slot.x - signed_unit * 1.5 * s,
                 y: slot.root_y as f32 + upper_len + lower_len * 0.3,
-                vx: base_vx - signed_unit * 42.0,
-                vy: (base_vy + 32.0 + (1.0 - unit_b) * 44.0).max(12.0),
+                vx: base_vx - signed_unit * 42.0 * s,
+                vy: (base_vy + (32.0 + (1.0 - unit_b) * 44.0) * s).max(12.0 * s),
                 length: lower_len,
-                width: (slot.root_width * 0.65).max(1.3),
+                width: (slot.root_width * 0.65).max(1.3 * s),
+                scale: s,
                 angle_rad: -signed_unit * 0.28,
                 angular_vel: -signed_unit * 4.6,
                 ttl: SHARD_TTL_SECS * 0.92,
@@ -782,10 +849,11 @@ impl IcicleEngine {
         shards.push(ActiveShard {
             x: slot.x,
             y: slot.root_y as f32,
-            vx: base_vx + signed_unit * 22.0,
-            vy: (base_vy + 18.0 + unit_b * 36.0).max(6.0),
-            length: slot.length.max(3.0),
+            vx: base_vx + signed_unit * 22.0 * s,
+            vy: (base_vy + (18.0 + unit_b * 36.0) * s).max(6.0 * s),
+            length: slot.length.max(3.0 * s),
             width: slot.root_width,
+            scale: s,
             angle_rad: signed_unit * 0.14,
             angular_vel: signed_unit * 2.4,
             ttl: SHARD_TTL_SECS,
@@ -797,7 +865,7 @@ impl IcicleEngine {
 
     fn step_shards(&mut self, dt: f32, monitors: &[Rect]) {
         self.shards.retain_mut(|shard| {
-            shard.vy += SHARD_GRAVITY_PX_PER_SEC2 * dt;
+            shard.vy += SHARD_GRAVITY_PX_PER_SEC2 * shard.scale * dt;
             shard.x += shard.vx * dt;
             shard.y += shard.vy * dt;
             shard.angle_rad += shard.angular_vel * dt;
@@ -812,13 +880,12 @@ impl IcicleEngine {
     }
 
     fn owner_icicle_cap(&self, owner: WindowId) -> usize {
-        let exposed_width: i32 = self
-            .exposed_edges
-            .iter()
-            .filter(|edge| edge.owner == owner)
-            .map(|edge| (edge.x1 - edge.x0).max(0))
-            .sum();
-        ((exposed_width / 44) as usize).clamp(2, 12)
+        let mut exposed_width = 0.0_f32;
+        for edge in self.exposed_edges.iter().filter(|edge| edge.owner == owner) {
+            let w = (edge.x1 - edge.x0).max(0) as f32;
+            exposed_width += w / edge.ui_scale();
+        }
+        ((exposed_width / 44.0) as usize).clamp(2, 12)
     }
 
     fn seed_new_icicles(&mut self, dt: f32, rng: &mut SplitMix64) {
@@ -837,8 +904,11 @@ impl IcicleEngine {
             .iter()
             .copied()
             .filter(|edge| {
-                edge.max_length >= MIN_CLEARANCE_PX
-                    && (edge.x1 - edge.x0) >= MIN_SPAN_WIDTH_PX
+                let s = edge.ui_scale();
+                let min_clearance = (f32::from(MIN_CLEARANCE_PX) * s).round() as u16;
+                let min_span_w = (MIN_SPAN_WIDTH_PX as f32 * s).round() as i32;
+                edge.max_length >= min_clearance
+                    && (edge.x1 - edge.x0) >= min_span_w
                     && self.hosts.get(&edge.owner).is_some_and(|h| !h.moving)
                     && self.slots.iter().filter(|s| s.owner == edge.owner).count()
                         < self.owner_icicle_cap(edge.owner)
@@ -860,8 +930,10 @@ impl IcicleEngine {
             if owner_count >= self.owner_icicle_cap(edge.owner) {
                 continue;
             }
-            let lo = (edge.x0 + EDGE_INSET_PX) as f32;
-            let hi = (edge.x1 - EDGE_INSET_PX) as f32;
+            let s = edge.ui_scale();
+            let inset = (EDGE_INSET_PX as f32 * s).round() as i32;
+            let lo = (edge.x0 + inset) as f32;
+            let hi = (edge.x1 - inset) as f32;
             if hi <= lo {
                 continue;
             }
@@ -880,7 +952,13 @@ impl IcicleEngine {
                 .filter(|&sx| sx >= lo && sx <= hi)
                 .collect();
 
-            // Group contiguous span slots (<= 28px apart) into clusters of 2-3 icicles.
+            // Group contiguous span slots into clusters of 2-3 icicles.
+            let cluster_link_dist = CLUSTER_LINK_DISTANCE_PX * s;
+            let min_cluster_spacing = CLUSTER_MIN_SPACING_PX * s;
+            let max_cluster_spacing = CLUSTER_MAX_SPACING_PX * s;
+            let breathing_min = BREATHING_GAP_MIN_PX * s;
+            let breathing_max = BREATHING_GAP_MAX_PX * s;
+
             let mut extendable_clusters: Vec<(f32, f32)> = Vec::new();
             let mut idx = 0usize;
             while idx < span_slots.len() {
@@ -888,8 +966,7 @@ impl IcicleEngine {
                 let mut c_max = c_min;
                 let mut count = 1usize;
                 idx += 1;
-                while idx < span_slots.len() && span_slots[idx] - c_max <= CLUSTER_LINK_DISTANCE_PX
-                {
+                while idx < span_slots.len() && span_slots[idx] - c_max <= cluster_link_dist {
                     c_max = span_slots[idx];
                     count += 1;
                     idx += 1;
@@ -904,12 +981,12 @@ impl IcicleEngine {
 
             let span_width = hi - lo;
             let prefer_extend = !extendable_clusters.is_empty()
-                && (span_width < BREATHING_GAP_MIN_PX * 1.5 || rng.next_f32() < 0.65);
+                && (span_width < breathing_min * 1.5 || rng.next_f32() < 0.65);
 
             let x = if prefer_extend {
                 let (c_min, c_max) =
                     extendable_clusters[rng.range_usize(extendable_clusters.len())];
-                let offset = rng.range_f32(CLUSTER_MIN_SPACING_PX, CLUSTER_MAX_SPACING_PX);
+                let offset = rng.range_f32(min_cluster_spacing, max_cluster_spacing);
                 let try_left_first = rng.next_u64() & 1 == 0;
                 let left_x = c_min - offset;
                 let right_x = c_max + offset;
@@ -929,9 +1006,9 @@ impl IcicleEngine {
                 }
                 let crowded = owner_slots.iter().any(|&ox| {
                     let min_dist = if ox >= c_min - 0.5 && ox <= c_max + 0.5 {
-                        CLUSTER_MIN_SPACING_PX
+                        min_cluster_spacing
                     } else {
-                        BREATHING_GAP_MIN_PX
+                        breathing_min
                     };
                     (ox - candidate_x).abs() < min_dist
                 });
@@ -940,8 +1017,8 @@ impl IcicleEngine {
                 }
                 candidate_x
             } else {
-                let edge_band = (span_width * 0.22).min(80.0);
-                let candidate_x = if edge_band > 2.0 && rng.next_f32() < 0.35 {
+                let edge_band = (span_width * 0.22).min(80.0 * s);
+                let candidate_x = if edge_band > 2.0 * s && rng.next_f32() < 0.35 {
                     if rng.next_u64() & 1 == 0 {
                         rng.range_f32(lo, lo + edge_band)
                     } else {
@@ -950,7 +1027,7 @@ impl IcicleEngine {
                 } else {
                     rng.range_f32(lo, hi)
                 };
-                let breathing_gap = rng.range_f32(BREATHING_GAP_MIN_PX, BREATHING_GAP_MAX_PX);
+                let breathing_gap = rng.range_f32(breathing_min, breathing_max);
                 let crowded = owner_slots
                     .iter()
                     .any(|&ox| (ox - candidate_x).abs() < breathing_gap);
@@ -961,27 +1038,28 @@ impl IcicleEngine {
             };
 
             let max_len = f32::from(edge.max_length);
-            let min_target = 8.0f32.min(max_len);
-            let max_target = 44.0f32.min(max_len).max(min_target);
+            let min_target = (8.0 * s).min(max_len);
+            let max_target = (44.0 * s).min(max_len).max(min_target);
             let target_length = rng.range_f32(min_target, max_target).max(min_target);
-            let length_frac = ((target_length - 8.0) / 36.0).clamp(0.0, 1.0);
-            let width_lo = 2.8 + 1.7 * length_frac;
-            let width_hi = 4.4 + 4.1 * length_frac;
+            let length_frac = ((target_length / s - 8.0) / 36.0).clamp(0.0, 1.0);
+            let width_lo = (2.8 + 1.7 * length_frac) * s;
+            let width_hi = (4.4 + 4.1 * length_frac) * s;
             let root_width = rng
                 .range_f32(width_lo, width_hi)
-                .min((max_len * 0.45).max(3.5));
+                .min((max_len * 0.45).max(3.5 * s));
 
             self.slots.push(IcicleSlot {
                 owner: edge.owner,
                 x,
                 root_y: edge.y,
-                length: 1.5,
+                length: 1.5 * s,
                 target_length,
                 max_length: max_len,
                 root_width,
+                scale: s,
                 alpha: 170,
                 glint_phase_rad: rng.range_f32(0.0, std::f32::consts::TAU),
-                growth_rate: rng.range_f32(4.0, 8.0),
+                growth_rate: rng.range_f32(4.0, 8.0) * s,
             });
             spawned += 1;
         }
@@ -1062,6 +1140,7 @@ mod tests {
                     x1: 200,
                     y: 400,
                     max_length: 40,
+                    ui_scale_milli: 0,
                 },
                 ExposedBottomEdge {
                     owner: WindowId(2),
@@ -1070,6 +1149,7 @@ mod tests {
                     x1: 500,
                     y: 400,
                     max_length: 40,
+                    ui_scale_milli: 0,
                 },
             ]
         );
@@ -1122,6 +1202,7 @@ mod tests {
                     x1: 200,
                     y: 400,
                     max_length: DEFAULT_MAX_ICICLE_LENGTH,
+                    ui_scale_milli: 0,
                 },
                 ExposedBottomEdge {
                     owner: WindowId(2),
@@ -1130,6 +1211,7 @@ mod tests {
                     x1: 350,
                     y: 400,
                     max_length: 20,
+                    ui_scale_milli: 0,
                 },
                 ExposedBottomEdge {
                     owner: WindowId(2),
@@ -1138,6 +1220,7 @@ mod tests {
                     x1: 400,
                     y: 400,
                     max_length: DEFAULT_MAX_ICICLE_LENGTH,
+                    ui_scale_milli: 0,
                 },
             ]
         );
@@ -1156,6 +1239,7 @@ mod tests {
                 x1: 900,
                 y: 1068,
                 max_length: 12,
+                ui_scale_milli: 0,
             }]
         );
     }
@@ -1467,6 +1551,60 @@ mod tests {
         assert!(
             len_after_taper < len_before_taper * 0.6,
             "expected enabled melt_speed=1.8 to taper icicles: before={len_before_taper}, after={len_after_taper}"
+        );
+    }
+
+    #[test]
+    fn hidpi_200_percent_scales_icicle_length_width_and_shard_gravity() {
+        let mut engine = IcicleEngine::new();
+        let primary = Rect::new(0, 0, 1920, 1080);
+        let secondary = Rect::new(-3840, 0, 0, 2160);
+        let scene = Scene {
+            monitors: vec![primary, secondary],
+            surfaces: vec![
+                WindowSurface::app(WindowId(1), Rect::new(100, 100, 700, 300), true),
+                WindowSurface::app(WindowId(2), Rect::new(-3000, 200, -1800, 500), true),
+            ],
+            cursor: None,
+        };
+        engine.set_scales(&[(primary, 1.0), (secondary, 2.0)], 1.0);
+        engine.apply_scene(&scene, true, false);
+        let mut rng = SplitMix64::new(0x01C1_C200);
+        for _ in 0..180 {
+            engine.step(1.0 / 30.0, &scene.monitors, true, true, &mut rng);
+        }
+        let mut icicles = Vec::new();
+        let mut shards = Vec::new();
+        engine.fill_frame(&mut icicles, &mut shards);
+
+        let pri_max_len = icicles
+            .iter()
+            .filter(|i| i.owner == WindowId(1))
+            .map(|i| i.length)
+            .fold(0.0_f32, f32::max);
+        let sec_max_len = icicles
+            .iter()
+            .filter(|i| i.owner == WindowId(2))
+            .map(|i| i.length)
+            .fold(0.0_f32, f32::max);
+        let pri_max_w = icicles
+            .iter()
+            .filter(|i| i.owner == WindowId(1))
+            .map(|i| i.root_width)
+            .fold(0.0_f32, f32::max);
+        let sec_max_w = icicles
+            .iter()
+            .filter(|i| i.owner == WindowId(2))
+            .map(|i| i.root_width)
+            .fold(0.0_f32, f32::max);
+
+        assert!(
+            sec_max_len > pri_max_len * 1.25 && sec_max_len > f32::from(DEFAULT_MAX_ICICLE_LENGTH),
+            "expected 2.0x secondary icicles longer than 1.0x cap (pri={pri_max_len}, sec={sec_max_len})"
+        );
+        assert!(
+            sec_max_w > pri_max_w * 1.25,
+            "expected 2.0x secondary icicles wider than 1.0x (pri={pri_max_w}, sec={sec_max_w})"
         );
     }
 }

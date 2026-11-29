@@ -33,7 +33,7 @@ const PLOW_SNOWMAN_BUFFER_PX: f32 = 30.0;
 const PLOW_SNOWMAN_Y_TOLERANCE_PX: f32 = 2.0;
 const SNOWMAN_KNOCK_COOLDOWN_SECS: f32 = 0.28;
 
-const SNOWMAN_EDGE_MARGIN: f32 = 20.0;
+const SNOWMAN_EDGE_MARGIN: f32 = 24.0;
 const SNOWMAN_ROLLING_SECS: f32 = 1.2;
 const SNOWMAN_STACKING_SECS: f32 = 2.0;
 const SNOWMAN_IDLE_SECS: f32 = 16.0;
@@ -74,9 +74,41 @@ pub struct TaskbarSurfaceSpan {
     pub x0: i32,
     pub x1: i32,
     pub baseline_y: i32,
+    /// Per-span display scale encoded in thousandths (`0` inherits `ToysEngine::ui_scale`).
+    pub ui_scale_milli: u16,
 }
 
 impl TaskbarSurfaceSpan {
+    /// Creates a taskbar surface span tagged with an explicit monitor DPI scale.
+    pub fn with_scale(owner: WindowId, x0: i32, x1: i32, baseline_y: i32, ui_scale: f32) -> Self {
+        let clamped = if ui_scale.is_finite() {
+            ui_scale.clamp(0.75, 2.5)
+        } else {
+            1.0
+        };
+        Self {
+            owner,
+            x0,
+            x1,
+            baseline_y,
+            ui_scale_milli: (clamped * 1000.0).round() as u16,
+        }
+    }
+
+    /// Returns this span's effective DPI scale, falling back to `fallback` when untagged (`0`).
+    pub fn resolved_scale(self, fallback: f32) -> f32 {
+        let raw = if self.ui_scale_milli == 0 {
+            fallback
+        } else {
+            f32::from(self.ui_scale_milli) / 1000.0
+        };
+        if raw.is_finite() {
+            raw.clamp(0.75, 2.5)
+        } else {
+            1.0
+        }
+    }
+
     /// Returns the non-negative horizontal width in physical pixels.
     pub const fn width(self) -> i32 {
         let w = self.x1 as i64 - self.x0 as i64;
@@ -99,6 +131,7 @@ impl TaskbarSurfaceSpan {
 struct SnowplowAgent {
     span: TaskbarSurfaceSpan,
     x: f32,
+    ui_scale: f32,
     facing: Facing,
     pose: SnowplowPose,
     tread_phase: f32,
@@ -108,8 +141,9 @@ struct SnowplowAgent {
 }
 
 impl SnowplowAgent {
-    fn new(span: TaskbarSurfaceSpan, facing: Facing, ui_scale: f32) -> Self {
-        let margin = PLOW_OFFSCREEN_MARGIN * ui_scale.clamp(0.75, 2.5);
+    fn new(span: TaskbarSurfaceSpan, facing: Facing, engine_scale: f32) -> Self {
+        let ui_scale = span.resolved_scale(engine_scale);
+        let margin = PLOW_OFFSCREEN_MARGIN * ui_scale;
         let (x, cleared_cursor_x) = match facing {
             Facing::Right => (span.x0 as f32 - margin, span.x0),
             Facing::Left => (span.x1 as f32 + margin, span.x1),
@@ -117,6 +151,7 @@ impl SnowplowAgent {
         Self {
             span,
             x,
+            ui_scale,
             facing,
             pose: SnowplowPose::Entering,
             tread_phase: 0.0,
@@ -143,6 +178,7 @@ struct SnowmanAgent {
     owner: WindowId,
     x: f32,
     baseline_y: f32,
+    ui_scale: f32,
     facing: Facing,
     pose: SnowmanPose,
     visible_tiers: u8,
@@ -158,8 +194,9 @@ struct SnowmanAgent {
 }
 
 impl SnowmanAgent {
-    fn spawn(span: TaskbarSurfaceSpan, rng: &mut SplitMix64) -> Self {
-        let (min_x, max_x) = snowman_x_bounds(span);
+    fn spawn(span: TaskbarSurfaceSpan, engine_scale: f32, rng: &mut SplitMix64) -> Self {
+        let ui_scale = span.resolved_scale(engine_scale);
+        let (min_x, max_x) = snowman_x_bounds(span, ui_scale);
         let x = if (max_x - min_x).abs() <= f32::EPSILON {
             min_x
         } else {
@@ -177,6 +214,7 @@ impl SnowmanAgent {
             owner: span.owner,
             x,
             baseline_y: span.baseline_y as f32,
+            ui_scale,
             facing,
             pose: SnowmanPose::Rolling,
             visible_tiers: 1,
@@ -304,7 +342,7 @@ impl ToysEngine {
         if !self.enabled || span.width() < MIN_TOY_SPAN_WIDTH {
             return;
         }
-        self.snowman = Some(SnowmanAgent::spawn(span, rng));
+        self.snowman = Some(SnowmanAgent::spawn(span, self.ui_scale, rng));
         self.snowman_cooldown = 0.0;
     }
 
@@ -391,14 +429,15 @@ impl ToysEngine {
         let dx = (i64::from(cur.x) - i64::from(prev.x)) as f32;
         let dy = (i64::from(cur.y) - i64::from(prev.y)) as f32;
         let dist_sq = dx * dx + dy * dy;
-        let min_sweep = MIN_KNOCK_SWEEP_PX * self.ui_scale;
-        if dist_sq < min_sweep * min_sweep {
-            return false;
-        }
 
         let Some(snowman) = self.snowman.as_mut() else {
             return false;
         };
+        let scale = snowman.ui_scale;
+        let min_sweep = MIN_KNOCK_SWEEP_PX * scale;
+        if dist_sq < min_sweep * min_sweep {
+            return false;
+        }
         if snowman.knock_cooldown > 0.0 {
             return false;
         }
@@ -414,7 +453,6 @@ impl ToysEngine {
         let by = cur.y as f32;
 
         let visible_count = usize::from(snowman.visible_tiers).min(3);
-        let scale = self.ui_scale;
         let hit = (0..visible_count).any(|idx| {
             let (cx, cy) = snowman.tier_center(idx);
             let scaled_cy = snowman.baseline_y - (snowman.baseline_y - cy) * scale;
@@ -499,6 +537,8 @@ impl ToysEngine {
         };
 
         plow.span = updated_span;
+        plow.ui_scale = updated_span.resolved_scale(self.ui_scale);
+        let plow_scale = plow.ui_scale;
         plow.cleared_cursor_x = plow
             .cleared_cursor_x
             .clamp(updated_span.x0, updated_span.x1);
@@ -517,7 +557,7 @@ impl ToysEngine {
         }
 
         let prev_x = plow.x;
-        let step_px = PLOW_SPEED_PX_PER_SEC * self.ui_scale * dt;
+        let step_px = PLOW_SPEED_PX_PER_SEC * plow_scale * dt;
         plow.tread_phase = (plow.tread_phase + step_px * PLOW_TREAD_RAD_PER_PX).rem_euclid(TAU);
 
         match plow.facing {
@@ -525,13 +565,13 @@ impl ToysEngine {
             Facing::Left => plow.x -= step_px,
         }
 
-        let blade_offset = PLOW_BLADE_OFFSET_PX * self.ui_scale;
+        let blade_offset = PLOW_BLADE_OFFSET_PX * plow_scale;
         if let Some(snowman) = self.snowman.as_ref().filter(|m| {
             m.visible_tiers > 0
                 && (updated_span.baseline_y as f32 - m.baseline_y).abs()
                     <= PLOW_SNOWMAN_Y_TOLERANCE_PX
         }) {
-            let buffer = PLOW_SNOWMAN_BUFFER_PX * self.ui_scale;
+            let buffer = PLOW_SNOWMAN_BUFFER_PX * plow_scale;
             match plow.facing {
                 Facing::Right
                     if plow.pose != SnowplowPose::Exiting
@@ -555,7 +595,7 @@ impl ToysEngine {
                                     updated_span.baseline_y as f32,
                                     plow.facing,
                                     cleared_mass,
-                                    self.ui_scale,
+                                    plow_scale,
                                     rng,
                                     out_spray,
                                 );
@@ -566,7 +606,7 @@ impl ToysEngine {
                         plow.x + blade_offset,
                         updated_span.baseline_y as f32,
                         plow.facing,
-                        self.ui_scale,
+                        plow_scale,
                         rng,
                         out_spray,
                     );
@@ -595,7 +635,7 @@ impl ToysEngine {
                                     updated_span.baseline_y as f32,
                                     plow.facing,
                                     cleared_mass,
-                                    self.ui_scale,
+                                    plow_scale,
                                     rng,
                                     out_spray,
                                 );
@@ -606,7 +646,7 @@ impl ToysEngine {
                         plow.x - blade_offset,
                         updated_span.baseline_y as f32,
                         plow.facing,
-                        self.ui_scale,
+                        plow_scale,
                         rng,
                         out_spray,
                     );
@@ -682,7 +722,7 @@ impl ToysEngine {
                         updated_span.baseline_y as f32,
                         plow.facing,
                         cleared_mass,
-                        self.ui_scale,
+                        plow_scale,
                         rng,
                         out_spray,
                     );
@@ -691,7 +731,7 @@ impl ToysEngine {
         }
 
         if plow.pose == SnowplowPose::Exiting {
-            let exit_margin = PLOW_OFFSCREEN_MARGIN * self.ui_scale;
+            let exit_margin = PLOW_OFFSCREEN_MARGIN * plow_scale;
             let exited = match plow.facing {
                 Facing::Right => plow.x >= updated_span.x1 as f32 + exit_margin,
                 Facing::Left => plow.x <= updated_span.x0 as f32 - exit_margin,
@@ -717,7 +757,7 @@ impl ToysEngine {
             if self.snowman_cooldown <= 0.0
                 && let Some(span) = pick_snowman_span(spans, rng)
             {
-                self.snowman = Some(SnowmanAgent::spawn(span, rng));
+                self.snowman = Some(SnowmanAgent::spawn(span, self.ui_scale, rng));
             }
         }
 
@@ -731,7 +771,9 @@ impl ToysEngine {
             return;
         };
 
-        let (min_x, max_x) = snowman_x_bounds(span);
+        snowman.ui_scale = span.resolved_scale(self.ui_scale);
+        let snowman_scale = snowman.ui_scale;
+        let (min_x, max_x) = snowman_x_bounds(span, snowman_scale);
         snowman.x = snowman.x.clamp(min_x, max_x);
         snowman.baseline_y = span.baseline_y as f32;
         snowman.knock_cooldown = (snowman.knock_cooldown - dt).max(0.0);
@@ -746,8 +788,8 @@ impl ToysEngine {
                 if t >= 0.35 && !snowman.scooped_build_snow {
                     // Gather nearby taskbar snow behind the facing side so snow directly under `snowman.x` stays intact.
                     let (offset_lo, offset_hi) = match snowman.facing {
-                        Facing::Right => (-16.0 * self.ui_scale, -10.0 * self.ui_scale),
-                        Facing::Left => (10.0 * self.ui_scale, 16.0 * self.ui_scale),
+                        Facing::Right => (-16.0 * snowman_scale, -10.0 * snowman_scale),
+                        Facing::Left => (10.0 * snowman_scale, 16.0 * snowman_scale),
                     };
                     let sx0 = (snowman.x + offset_lo)
                         .floor()
@@ -932,8 +974,8 @@ fn find_matching_span_by_owner(
     best.map(|(_, span)| span)
 }
 
-fn snowman_x_bounds(span: TaskbarSurfaceSpan) -> (f32, f32) {
-    let margin = SNOWMAN_EDGE_MARGIN.min(span.width() as f32 * 0.25);
+fn snowman_x_bounds(span: TaskbarSurfaceSpan, ui_scale: f32) -> (f32, f32) {
+    let margin = (SNOWMAN_EDGE_MARGIN * ui_scale.clamp(0.75, 2.5)).min(span.width() as f32 * 0.25);
     let min_x = span.x0 as f32 + margin;
     let max_x = span.x1 as f32 - margin;
     if min_x >= max_x {
@@ -1067,6 +1109,7 @@ mod tests {
             x0,
             x1,
             baseline_y,
+            ui_scale_milli: 0,
         }
     }
 
@@ -1837,6 +1880,89 @@ mod tests {
             plow.x >= (s.x1 as f32) + 75.0,
             "expected scaled entry margin >= 75px beyond span.x1, got x={}",
             plow.x
+        );
+    }
+
+    #[test]
+    fn mixed_dpi_secondary_span_uses_own_scale_for_blade_margin_and_knock_hitbox() {
+        let mut engine = ToysEngine::new();
+        // Primary monitor is 1.0x, but secondary span is on a 2.0x HiDPI monitor.
+        engine.set_ui_scale(1.0);
+        let secondary = TaskbarSurfaceSpan::with_scale(WindowId(91), -2000, -1000, 1080, 2.0);
+        let mut rng = SplitMix64::new(0xD0B1);
+        let mut spray = Vec::new();
+        let mut plows = Vec::new();
+        let mut snowmen = Vec::new();
+
+        // Spawn snowman on 2.0x secondary span and advance to full Idle state.
+        engine.trigger_snowman_now(secondary, &mut rng);
+        for _ in 0..80 {
+            engine.step_toys(0.05, &[secondary], &[0], |_, _, _| 0, &mut rng, &mut spray);
+        }
+        engine.fill_frame(&mut plows, &mut snowmen);
+        let man = snowmen[0];
+        assert_eq!(man.visible_tiers, 3);
+        assert!(
+            man.x >= secondary.x0 as f32 + 48.0 - 1e-3
+                && man.x <= secondary.x1 as f32 - 48.0 + 1e-3,
+            "expected 2.0x edge inset >= 48px, got x={}",
+            man.x
+        );
+
+        // Cursor knock at 2.0x head height (~80px above baseline=1080 -> y=1000) must hit!
+        let mx = man.x.round() as i32;
+        let hit = engine.apply_cursor_knock(
+            Some(CursorSample {
+                x: mx + 24,
+                y: 1000,
+                active: true,
+            }),
+            Some(CursorSample {
+                x: mx - 24,
+                y: 1000,
+                active: true,
+            }),
+            &mut rng,
+            &mut spray,
+        );
+        assert!(
+            hit,
+            "expected 2.0x secondary snowman head knock at y=1000 to hit"
+        );
+
+        // Smart snowplow on 2.0x secondary span uses 38*2=76px entry margin and 17.6*2=35.2px blade reach.
+        let mut cells = vec![4u8; secondary.width() as usize];
+        engine.trigger_snowplow_smart(secondary);
+        engine.fill_frame(&mut plows, &mut snowmen);
+        let p0 = plows[0];
+        let margin_ok = match p0.facing {
+            Facing::Right => p0.x <= secondary.x0 as f32 - 75.0,
+            Facing::Left => p0.x >= secondary.x1 as f32 + 75.0,
+        };
+        assert!(
+            margin_ok,
+            "expected 2.0x plow entry margin >= 75px, got {p0:?}"
+        );
+
+        let mut cleared = false;
+        for _ in 0..40 {
+            let mass: u32 = cells.iter().map(|&h| u32::from(h)).sum();
+            engine.step_toys(
+                0.05,
+                &[secondary],
+                &[mass],
+                |_, cx0, cx1| clear_cell_slice(secondary.x0, &mut cells, cx0, cx1),
+                &mut rng,
+                &mut spray,
+            );
+            if engine.plow_clear_span().is_some() {
+                cleared = true;
+                break;
+            }
+        }
+        assert!(
+            cleared,
+            "expected 2.0x plow on secondary span to enter and clear drift"
         );
     }
 }

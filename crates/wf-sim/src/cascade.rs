@@ -313,7 +313,8 @@ struct ActiveClump {
     stretch: f32,
     alpha: u8,
     sprite: u8,
-    mass: u8,
+    mass: u32,
+    scale: f32,
     ttl: f32,
     trail_remaining: f32,
     trail_accum: f32,
@@ -334,6 +335,11 @@ impl CascadeEngine {
     /// Returns the number of active falling clumps.
     pub fn clump_count(&self) -> usize {
         self.clumps.len()
+    }
+
+    /// Returns the total mass across all currently falling cascade clumps.
+    pub fn total_active_mass(&self) -> u64 {
+        self.clumps.iter().map(|c| u64::from(c.mass)).sum()
     }
 
     /// Removes all active clumps.
@@ -363,6 +369,23 @@ impl CascadeEngine {
         cells: &[u8],
         rng: &mut SplitMix64,
     ) {
+        self.spawn_from_closed_pile_scaled(top_y, left_x, cells, 1.0, rng);
+    }
+
+    /// Converts a closed window's accumulated drift `cells` into falling clumps scaled by `scale`.
+    pub fn spawn_from_closed_pile_scaled(
+        &mut self,
+        top_y: i32,
+        left_x: i32,
+        cells: &[u8],
+        scale: f32,
+        rng: &mut SplitMix64,
+    ) {
+        let s = if scale.is_finite() {
+            scale.clamp(0.75, 2.5)
+        } else {
+            1.0
+        };
         let total_mass: u32 = cells.iter().map(|&h| u32::from(h)).sum();
         if total_mass == 0 {
             return;
@@ -384,11 +407,17 @@ impl CascadeEngine {
             if *mass > 0 && engine.clumps.len() < MAX_CLUMPS {
                 let center_x = left_x as f32 + (*wx / *mass as f32) + 0.5;
                 let mass_factor = (*mass as f32 / CLOSED_CLUMP_MASS as f32).clamp(0.4, 2.0);
-                let spawn_x = center_x + rng.range_f32(-5.0, 5.0);
-                let spawn_y = top_y as f32 + rng.range_f32(-12.0, 5.0);
+                let spawn_x = center_x + rng.range_f32(-5.0, 5.0) * s;
+                let spawn_y = top_y as f32 + rng.range_f32(-12.0, 5.0) * s;
                 let vy =
-                    (10.0 + mass_factor * 26.0 + rng.range_f32(-16.0, 82.0)).clamp(-6.0, 145.0);
-                engine.push_clump(spawn_x, spawn_y, *mass, rng.range_f32(-58.0, 58.0), vy, rng);
+                    (10.0 + mass_factor * 26.0 + rng.range_f32(-16.0, 82.0)).clamp(-6.0, 145.0) * s;
+                engine.push_clump_scaled(
+                    (spawn_x, spawn_y),
+                    *mass,
+                    (rng.range_f32(-58.0, 58.0) * s, vy),
+                    s,
+                    rng,
+                );
             }
             *mass = 0;
             *wx = 0.0;
@@ -443,6 +472,25 @@ impl CascadeEngine {
         velocity: (f32, f32),
         rng: &mut SplitMix64,
     ) -> usize {
+        self.spawn_from_shake_scaled((top_y, left_x), cells, shake_impulse, velocity, 1.0, rng)
+    }
+
+    /// Sheds DPI-scaled chunks from `cells` proportional to `shake_impulse` at `origin = (top_y, left_x)`.
+    pub fn spawn_from_shake_scaled(
+        &mut self,
+        origin: (i32, i32),
+        cells: &mut [u8],
+        shake_impulse: f32,
+        velocity: (f32, f32),
+        scale: f32,
+        rng: &mut SplitMix64,
+    ) -> usize {
+        let (top_y, left_x) = origin;
+        let s = if scale.is_finite() {
+            scale.clamp(0.75, 2.5)
+        } else {
+            1.0
+        };
         let (vx, vy) = velocity;
         if !shake_impulse.is_finite() || shake_impulse <= 0.02 {
             return 0;
@@ -602,10 +650,16 @@ impl CascadeEngine {
             }
 
             let center_x = left_x as f32 + (weighted_x / chunk_mass as f32) + 0.5;
-            let clump_vx = safe_vx * 0.55 + rng.range_f32(-75.0, 75.0);
-            let clump_vy = (safe_vy * 0.25 + rng.range_f32(12.0, 88.0)).max(10.0);
-            let spawn_y = top_y as f32 + rng.range_f32(1.0, 4.5);
-            self.push_clump(center_x, spawn_y, chunk_mass, clump_vx, clump_vy, rng);
+            let clump_vx = safe_vx * 0.55 + rng.range_f32(-75.0, 75.0) * s;
+            let clump_vy = (safe_vy * 0.25 + rng.range_f32(12.0, 88.0) * s).max(10.0 * s);
+            let spawn_y = top_y as f32 + rng.range_f32(1.0, 4.5) * s;
+            self.push_clump_scaled(
+                (center_x, spawn_y),
+                chunk_mass,
+                (clump_vx, clump_vy),
+                s,
+                rng,
+            );
             shed_mass += chunk_mass;
             spawned += 1;
         }
@@ -655,7 +709,7 @@ impl CascadeEngine {
         wind: &WindField,
         monitors: &[Rect],
         ledges: &[ExposedLedge],
-        on_land: impl FnMut(WindowId, i32, u8),
+        on_land: impl FnMut(WindowId, i32, u32),
     ) {
         self.step_with_trails(
             CascadeStepEnv {
@@ -677,7 +731,7 @@ impl CascadeEngine {
         &mut self,
         env: CascadeStepEnv<'_>,
         mut trail_sink: Option<TrailSink<'_>>,
-        mut on_land: impl FnMut(WindowId, i32, u8),
+        mut on_land: impl FnMut(WindowId, i32, u32),
     ) {
         let CascadeStepEnv {
             dt,
@@ -710,10 +764,11 @@ impl CascadeEngine {
                     break;
                 }
 
-                let target_vx = wind.sample_vx(t_now, clump.x, clump.y, DepthLayer::Mid);
+                let s = clump.scale;
+                let target_vx = wind.sample_vx(t_now, clump.x, clump.y, DepthLayer::Mid) * s;
                 clump.vx += (target_vx - clump.vx) * drag_blend;
-                clump.vy =
-                    (clump.vy + CASCADE_GRAVITY_PX_PER_SEC2 * sub_dt).min(CASCADE_MAX_FALL_SPEED);
+                clump.vy = (clump.vy + CASCADE_GRAVITY_PX_PER_SEC2 * s * sub_dt)
+                    .min(CASCADE_MAX_FALL_SPEED * s);
 
                 let prev_x = clump.x;
                 let prev_y = clump.y;
@@ -723,7 +778,7 @@ impl CascadeEngine {
                 clump.x = new_x;
                 clump.y = new_y;
                 clump.angle_rad += clump.spin_rate * sub_dt;
-                clump.stretch = 1.0 + (clump.vy.abs() / 900.0).clamp(0.0, 0.22);
+                clump.stretch = 1.0 + (clump.vy.abs() / (900.0 * s)).clamp(0.0, 0.22);
 
                 if clump.trail_remaining > 0.0 {
                     clump.trail_remaining = (clump.trail_remaining - sub_dt).max(0.0);
@@ -734,15 +789,15 @@ impl CascadeEngine {
                             && let Some(sink) = trail_sink.as_mut()
                         {
                             let sprite = if (step_trails_emitted & 1) == 0 { 0 } else { 6 };
-                            let trail_r =
-                                (clump.radius * sink.rng.range_f32(0.34, 0.50)).clamp(1.6, 3.8);
+                            let trail_r = (clump.radius * sink.rng.range_f32(0.34, 0.50))
+                                .clamp(1.6 * s, 3.8 * s);
                             sink.puffs.push(ClumpTrailPuff {
-                                x: new_x - clump.vx.clamp(-200.0, 200.0) * 0.015
-                                    + sink.rng.range_f32(-2.5, 2.5),
-                                y: new_y - clump.vy.clamp(0.0, 200.0) * 0.015
-                                    + sink.rng.range_f32(-2.0, 1.5),
-                                vx: clump.vx * 0.28 + sink.rng.range_f32(-18.0, 18.0),
-                                vy: clump.vy * 0.18 + sink.rng.range_f32(-8.0, 14.0),
+                                x: new_x - clump.vx.clamp(-200.0 * s, 200.0 * s) * 0.015
+                                    + sink.rng.range_f32(-2.5, 2.5) * s,
+                                y: new_y - clump.vy.clamp(0.0, 200.0 * s) * 0.015
+                                    + sink.rng.range_f32(-2.0, 1.5) * s,
+                                vx: clump.vx * 0.28 + sink.rng.range_f32(-18.0, 18.0) * s,
+                                vy: clump.vy * 0.18 + sink.rng.range_f32(-8.0, 14.0) * s,
                                 radius: trail_r,
                                 sprite,
                                 alpha: 175,
@@ -779,33 +834,46 @@ impl CascadeEngine {
         }
     }
 
-    fn push_clump(&mut self, x: f32, y: f32, mass: u32, vx: f32, vy: f32, rng: &mut SplitMix64) {
+    fn push_clump_scaled(
+        &mut self,
+        pos: (f32, f32),
+        mass: u32,
+        vel: (f32, f32),
+        scale: f32,
+        rng: &mut SplitMix64,
+    ) {
         if self.clumps.len() >= MAX_CLUMPS || mass == 0 {
             return;
         }
         const CLUMP_SPRITES: [u8; 4] = [0, 2, 5, 6];
-        let clamped_mass = mass.min(u32::from(u8::MAX)) as u8;
-        let base_radius = (2.4 + (f32::from(clamped_mass)).sqrt() * 0.78).clamp(2.4, 9.8);
-        let radius = (base_radius * rng.range_f32(0.88, 1.15)).clamp(2.2, 10.6);
+        let s = if scale.is_finite() {
+            scale.clamp(0.75, 2.5)
+        } else {
+            1.0
+        };
+        let visual_mass = mass.min(u32::from(u8::MAX)) as f32;
+        let base_radius = (2.4 + visual_mass.sqrt() * 0.78).clamp(2.4, 9.8);
+        let radius = (base_radius * rng.range_f32(0.88, 1.15)).clamp(2.2, 10.6) * s;
         let angle_rad = rng.range_f32(0.0, std::f32::consts::TAU);
         let spin_rate = rng.range_f32(-5.5, 5.5);
         let stretch = rng.range_f32(0.88, 1.45);
         let alpha = (205.0 + rng.range_f32(0.0, 45.0)).round() as u8;
         let sprite = CLUMP_SPRITES[rng.range_usize(CLUMP_SPRITES.len())];
-        let trail_remaining = if clamped_mass >= 18 { 0.42 } else { 0.0 };
+        let trail_remaining = if mass >= 18 { 0.42 } else { 0.0 };
 
         self.clumps.push(ActiveClump {
-            x,
-            y,
-            vx,
-            vy,
+            x: pos.0,
+            y: pos.1,
+            vx: vel.0,
+            vy: vel.1,
             radius,
             angle_rad,
             spin_rate,
             stretch,
             alpha,
             sprite,
-            mass: clamped_mass,
+            mass,
+            scale: s,
             ttl: DEFAULT_CLUMP_TTL_SECS,
             trail_remaining,
             trail_accum: 0.0,
@@ -1033,7 +1101,7 @@ mod tests {
                     assert_eq!(owner, lower_owner);
                     assert!((0..500).contains(&hit_x));
                     assert!(mass > 0);
-                    landed_mass += u32::from(mass);
+                    landed_mass += mass;
                     landed_hits += 1;
                 },
             );
@@ -1251,5 +1319,18 @@ mod tests {
         let spawned = engine.spawn_from_shake(120, 40, &mut cells, 1.2, (700.0, 20.0), &mut rng);
         assert!(spawned > 0);
         assert!(cells.iter().any(|&h| h < u8::MAX));
+    }
+
+    #[test]
+    fn saturated_4k_window_close_preserves_total_mass_without_u8_clump_truncation() {
+        let mut rng = SplitMix64::new(0x3840_0044);
+        let mut engine = CascadeEngine::new();
+        let cells = vec![44u8; 3840];
+        let total_input_mass: u64 = cells.iter().map(|&h| u64::from(h)).sum();
+        assert_eq!(total_input_mass, 168_960);
+
+        engine.spawn_from_closed_pile_scaled(200, 0, &cells, 2.0, &mut rng);
+        assert!(engine.clump_count() <= MAX_CLUMPS);
+        assert_eq!(engine.total_active_mass(), total_input_mass);
     }
 }
