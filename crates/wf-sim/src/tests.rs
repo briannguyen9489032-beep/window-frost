@@ -4868,3 +4868,115 @@ fn desktop_icons_toggle_clears_and_restores_icon_snow_without_affecting_windows(
         "re-enabling desktop icons should allow icon snow caps to regrow"
     );
 }
+
+#[test]
+fn trigger_snowman_command_builds_multiple_companions_across_taskbar() {
+    let mut sim = Simulation::new(0x5A0_3333);
+    let monitor = monitor_1080p();
+    let taskbar =
+        WindowSurface::taskbar(WindowId(1), Rect::new(0, 1032, 1920, 1080), Edge::Top, true);
+    sim.apply_scene(Scene {
+        monitors: vec![monitor],
+        surfaces: vec![taskbar],
+        cursor: None,
+    });
+
+    for expected in 1..=3 {
+        let _ = sim.apply_command(Command::TriggerSnowman);
+        assert_eq!(sim.frame().snowmen.len(), expected);
+    }
+
+    for _ in 0..80 {
+        sim.step(0.05);
+    }
+    let frame = sim.frame();
+    assert_eq!(frame.snowmen.len(), 3);
+    assert!(
+        frame
+            .snowmen
+            .iter()
+            .all(|m| m.pose == wf_core::SnowmanPose::Idle
+                && m.visible_tiers == 3
+                && m.tier_radii == crate::toys::BASE_TIER_RADII)
+    );
+}
+
+#[test]
+fn live_snowbank_builds_organic_rolling_contour_and_wind_spindrift() {
+    let mut sim = Simulation::new(0x00D0_E540);
+    let monitor = monitor_1080p();
+    let app = WindowSurface::app(WindowId(42), Rect::new(220, 220, 760, 560), true);
+    sim.apply_scene(Scene {
+        monitors: vec![monitor],
+        surfaces: vec![app],
+        cursor: None,
+    });
+    let _ = sim.apply_command(Command::SetPreset(wf_core::WeatherPreset::WinterStorm));
+
+    let mut max_detached_count = 0usize;
+    for _ in 0..720 {
+        sim.step(1.0 / 30.0);
+        max_detached_count = max_detached_count.max(sim.detached.len());
+    }
+
+    let owner = sim
+        .owners
+        .get(&app.id)
+        .expect("app owner pile should exist");
+    let interior = &owner.cells[50..490];
+    let min_h = *interior.iter().min().unwrap_or(&0);
+    let max_h = *interior.iter().max().unwrap_or(&0);
+    assert!(
+        max_h > 0 && max_h - min_h >= 3,
+        "expected organic rolling interior mounds instead of flat slab: min={min_h}, max={max_h}"
+    );
+    for (idx, (&cell, &cap)) in owner.cells.iter().zip(owner.caps.iter()).enumerate() {
+        assert!(
+            cell <= cap,
+            "column {idx} exceeded hard occlusion/DPI cap: cell={cell}, cap={cap}"
+        );
+    }
+    assert!(
+        max_detached_count > 0 && !sim.frame().flakes.is_empty(),
+        "expected brisk wind over built snowbank to emit landing/spindrift particles (max_detached={max_detached_count})"
+    );
+}
+
+#[test]
+fn winter_storm_spawns_translucent_hero_dendrites_and_fine_far_specks() {
+    let mut sim = Simulation::new(0xF1AF_5104);
+    let monitor = monitor_1080p();
+    sim.apply_scene(Scene {
+        monitors: vec![monitor],
+        surfaces: Vec::new(),
+        cursor: None,
+    });
+    let _ = sim.apply_command(Command::SetPreset(wf_core::WeatherPreset::WinterStorm));
+    for _ in 0..30 {
+        sim.step(1.0 / 30.0);
+    }
+
+    let flakes = sim.frame().flakes;
+    let far_specks = flakes
+        .iter()
+        .filter(|f| f.depth == wf_core::DepthLayer::Far && f.radius <= 2.2)
+        .count();
+    let hero_dendrites = flakes
+        .iter()
+        .filter(|f| {
+            f.depth == wf_core::DepthLayer::Mid
+                && matches!(f.sprite, 4 | 7)
+                && f.radius >= 7.0
+                && f.alpha <= 170
+        })
+        .count();
+
+    assert!(
+        far_specks >= 20,
+        "expected abundant fine background sky specks (Far <= 2.2px), got {far_specks}"
+    );
+    assert!(
+        hero_dendrites >= 1,
+        "expected translucent oversized dendrite crystals (Mid sprite 4|7, r>=7, a<=170), got {hero_dendrites}"
+    );
+}

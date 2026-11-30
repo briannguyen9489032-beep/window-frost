@@ -159,8 +159,8 @@ pub fn draw_icicle_with_theme(icicle: &Icicle, theme: WinterTheme, target: &mut 
                 * (t / 0.22).min(1.0);
         let width_mod = (drip_mod * root_collar).clamp(0.93, 1.08);
         let hw = (tip_half + (root_half - tip_half) * (1.0 - t).powf(0.86)) * width_mod;
-        let root_frost = if t < 0.10 {
-            (1.0 - t / 0.10).powi(2) * 0.35
+        let root_frost = if t < 0.14 {
+            (1.0 - t / 0.14).powi(2) * 0.45
         } else {
             0.0
         };

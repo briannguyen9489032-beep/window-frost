@@ -51,9 +51,9 @@ impl Default for SimConfig {
     fn default() -> Self {
         Self {
             max_drift_height: DEFAULT_MAX_DRIFT_HEIGHT,
-            flakes_per_megapixel: 240.0,
-            min_flakes: 100,
-            max_flakes: 700,
+            flakes_per_megapixel: 340.0,
+            min_flakes: 160,
+            max_flakes: 960,
             gravity_px_per_sec: 72.0,
             detach_gravity_px_per_sec: 260.0,
             detach_ttl_secs: 1.6,
@@ -122,6 +122,7 @@ pub struct Simulation {
     sim_time: f32,
     relax_accum: f32,
     melt_accum: f32,
+    spindrift_accum: f32,
     monitors: Vec<Rect>,
     has_effective_scene: bool,
     last_effective_scene: Scene,
@@ -199,6 +200,7 @@ impl Simulation {
             sim_time: 0.0,
             relax_accum: 0.0,
             melt_accum: 0.0,
+            spindrift_accum: 0.0,
             monitors: Vec::new(),
             has_effective_scene: false,
             last_effective_scene: Scene {
@@ -376,9 +378,9 @@ impl Simulation {
             (f32::from(DEFAULT_MAX_DRIFT_HEIGHT) * cfg.snow_depth * self.display_scale)
                 .round()
                 .clamp(6.0, 44.0) as u8;
-        self.config.flakes_per_megapixel = 80.0 + cfg.intensity * 440.0;
-        self.config.min_flakes = (40.0 + cfg.intensity * 180.0).round() as usize;
-        self.config.max_flakes = (180.0 + cfg.intensity * 780.0).round() as usize;
+        self.config.flakes_per_megapixel = 110.0 + cfg.intensity * 560.0;
+        self.config.min_flakes = (80.0 + cfg.intensity * 260.0).round() as usize;
+        self.config.max_flakes = (220.0 + cfg.intensity * 780.0).round() as usize;
         if snap_wind {
             self.wind_field.set_wind(cfg.wind);
             self.wind_field.set_mode(cfg.wind_mode);
@@ -455,9 +457,10 @@ impl Simulation {
             Command::TriggerSnowman => {
                 if self.app_config.snowman_enabled
                     && self.app_config.taskbar_snow_enabled
-                    && let Some(&span) = self.snowman_spans.iter().max_by_key(|s| s.width())
+                    && !self.snowman_spans.is_empty()
                 {
-                    self.toys.trigger_snowman_now(span, &mut self.rng);
+                    self.toys
+                        .trigger_snowman_across_spans(&self.snowman_spans, &mut self.rng);
                     self.rebuild_frame();
                 }
             }
@@ -1536,6 +1539,8 @@ impl Simulation {
             }
         }
 
+        self.emit_wind_spindrift(dt);
+
         self.rebuild_frame();
     }
 
@@ -1554,8 +1559,8 @@ impl Simulation {
         let intervals_next = &mut self.scratch_intervals_next;
         for &span in &self.taskbar_spans {
             let span_scale = span.resolved_scale(self.display_scale);
-            let min_clearance = (56.0 * span_scale).round() as i32;
-            let pad = (16.0 * span_scale).round() as i32;
+            let min_clearance = (76.0 * span_scale).round() as i32;
+            let pad = (22.0 * span_scale).round() as i32;
             cuts.clear();
             for s in surfaces {
                 if s.kind == SurfaceKind::AppWindow
@@ -1899,16 +1904,58 @@ impl Simulation {
             }
         }
 
+        let effective_wind = self.wind_field.effective_wind();
+        let wind_vx_hint = self.wind_field.representative_vx(DepthLayer::Mid);
+        let emit_weather_puffs = self.ambient.len() > 20 && effective_wind.abs() >= 0.20;
         for &(owner_id, hit_x) in &hits {
             if let Some(owner) = self.owners.get_mut(&owner_id) {
                 if auto_spawn {
+                    let ledge_y = owner.rect.top;
                     let hit_scale = resolve_scale_for_point(
                         &self.monitor_scales,
                         self.display_scale,
                         hit_x as f32,
-                        owner.rect.top.saturating_sub(1) as f32,
+                        ledge_y.saturating_sub(1) as f32,
                     );
-                    deposit_live_snow_pillow_scaled(owner, hit_x, hit_scale);
+                    deposit_live_snow_pillow_scaled(
+                        owner,
+                        owner_id,
+                        hit_x,
+                        hit_scale,
+                        effective_wind,
+                    );
+                    if emit_weather_puffs
+                        && self.detached.len() < 340
+                        && let Some(col_idx) =
+                            usize::try_from(i64::from(hit_x) - i64::from(owner.rect.left))
+                                .ok()
+                                .filter(|&i| i < owner.cells.len())
+                    {
+                        let col_h = owner.cells[col_idx];
+                        if col_h >= 3 {
+                            let h = mix_u64(
+                                owner_id.0
+                                    ^ (hit_x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                                    ^ u64::from(self.sim_time.to_bits()),
+                            );
+                            if (h & 7) == 0 {
+                                let ttl = 0.24 + hash_unit_f32(h ^ 4) * 0.18;
+                                self.detached.push(DetachedFlake {
+                                    x: hit_x as f32
+                                        + (hash_unit_f32(h ^ 5) - 0.5) * 2.0 * hit_scale,
+                                    y: (ledge_y - i32::from(col_h)) as f32 - 1.0,
+                                    vx: wind_vx_hint * 0.35
+                                        + (hash_unit_f32(h ^ 1) * 2.0 - 1.0) * 14.0 * hit_scale,
+                                    vy: -(16.0 + hash_unit_f32(h ^ 2) * 18.0) * hit_scale,
+                                    radius: (2.25 + hash_unit_f32(h ^ 3) * 0.65) * hit_scale,
+                                    sprite: 0,
+                                    alpha: 85 + ((h >> 8) & 31) as u8,
+                                    ttl,
+                                    max_ttl: ttl,
+                                });
+                            }
+                        }
+                    }
                 } else {
                     deposit_and_relax(owner, hit_x);
                 }
@@ -2082,8 +2129,7 @@ impl Simulation {
 
             let r = base_radius * (self.app_config.flake_size * chosen_scale).clamp(0.5, 3.0);
             if is_side {
-                let edge_pad = 14.0 * chosen_scale;
-                let offset = (r + self.rng.range_f32(1.0, 2.5)).min(edge_pad - 0.5);
+                let offset = (r + self.rng.range_f32(1.0, 2.5)).min(6.5 * chosen_scale);
                 let sx = if blowing_right {
                     chosen_monitor.left as f32 - offset
                 } else {
@@ -2102,7 +2148,7 @@ impl Simulation {
         let sway_phase = self.rng.range_f32(0.0, std::f32::consts::TAU);
         let sway_amp = self.rng.range_f32(6.0, 18.0) * profile.wind_sensitivity;
         const NEAR_SPRITES: [u8; 8] = [0, 0, 5, 6, 0, 5, 6, 5];
-        const MID_SPRITES: [u8; 8] = [1, 2, 3, 4, 5, 7, 1, 6];
+        const MID_SPRITES: [u8; 8] = [1, 4, 3, 7, 2, 5, 4, 7];
         const FAR_SPRITES: [u8; 4] = [0, 3, 0, 6];
         let sprite_roll = self.rng.next_u64();
         let sprite = match depth {
@@ -2115,7 +2161,13 @@ impl Simulation {
             DepthLayer::Near => ((u16::from(raw_alpha) * 82) / 100).clamp(172, 224) as u8,
             DepthLayer::Mid | DepthLayer::Far => raw_alpha,
         };
-        if depth == DepthLayer::Near && sprite == 5 && ((sprite_roll >> 3) & 3) == 0 {
+        if depth == DepthLayer::Mid && matches!(sprite, 4 | 7) && ((sprite_roll >> 3) & 7) == 0 {
+            let hero_scale = 2.00 + (((sprite_roll >> 6) & 7) as f32) * 0.14;
+            base_radius *= hero_scale;
+            radius *= hero_scale;
+            vy *= 0.78;
+            alpha = alpha.clamp(128, 168);
+        } else if depth == DepthLayer::Near && sprite == 5 && ((sprite_roll >> 3) & 3) == 0 {
             base_radius *= 1.45;
             radius *= 1.45;
             vy *= 0.85;
@@ -2271,8 +2323,10 @@ impl Simulation {
                     relax_repose_pass(&mut owner.cells, &owner.caps, run_start, run_end);
                 }
 
-                // Rounded-corner edge taper at AppWindow (6px) and DesktopIcon (4px) outer corners.
-                let edge_taper = if owner.kind == SurfaceKind::AppWindow && width >= 16 {
+                // Soft rounded-corner edge taper at AppWindow (6..12px) and DesktopIcon (4px) corners.
+                let edge_taper = if owner.kind == SurfaceKind::AppWindow && width >= 32 {
+                    Some((12usize, 13u16))
+                } else if owner.kind == SurfaceKind::AppWindow && width >= 16 {
                     Some((6usize, 7u16))
                 } else if owner.kind == SurfaceKind::DesktopIcon && width >= 12 {
                     Some((4usize, 5u16))
@@ -2343,6 +2397,66 @@ impl Simulation {
             }
             if let Some((idx, h)) = best {
                 owner.cells[idx] = h - 1;
+            }
+        }
+        self.scratch_owner_ids = owner_ids;
+    }
+
+    fn emit_wind_spindrift(&mut self, dt: f32) {
+        if !self.config.auto_spawn
+            || !self.app_config.accumulation_enabled
+            || self.ambient.len() <= 20
+            || self.owners.is_empty()
+            || self.detached.len() >= 320
+        {
+            return;
+        }
+        let w = self.wind_field.effective_wind();
+        if w.abs() < 0.20 {
+            return;
+        }
+        self.spindrift_accum += dt * (0.6 + w.abs() * 2.4);
+        let mut owner_ids = std::mem::take(&mut self.scratch_owner_ids);
+        owner_ids.clear();
+        owner_ids.extend(self.owners.keys().copied());
+        owner_ids.sort_unstable();
+
+        let mut emitted = 0usize;
+        while self.spindrift_accum >= 0.14 && emitted < 2 && self.detached.len() < 320 {
+            self.spindrift_accum -= 0.14;
+            emitted += 1;
+            let salt = u64::from(self.sim_time.to_bits()).wrapping_add(emitted as u64);
+            let h0 = mix_u64(salt ^ 0xA076_1D64_78BD_642F);
+            let owner_id = owner_ids[(h0 as usize) % owner_ids.len()];
+            let Some(owner) = self.owners.get(&owner_id) else {
+                continue;
+            };
+            if owner.moving || owner.cells.is_empty() || owner.cells.len() != owner.caps.len() {
+                continue;
+            }
+            for probe_idx in 0..6u64 {
+                let h = mix_u64(h0 ^ owner_id.0 ^ probe_idx.wrapping_mul(0xE703_7ED1_A0B4_28DB));
+                let col = (h as usize) % owner.cells.len();
+                let h_col = owner.cells[col];
+                if h_col >= 7 && owner.caps[col] >= 7 {
+                    let wx = (owner.rect.left + col as i32) as f32;
+                    let wy = (owner.rect.top - i32::from(h_col)) as f32 - 1.0;
+                    let mon_scale =
+                        resolve_scale_for_point(&self.monitor_scales, self.display_scale, wx, wy);
+                    let ttl = 0.34 + hash_unit_f32(h ^ 14) * 0.24;
+                    self.detached.push(DetachedFlake {
+                        x: wx,
+                        y: wy,
+                        vx: w.signum() * (58.0 + hash_unit_f32(h ^ 11) * 68.0) * mon_scale,
+                        vy: -(10.0 + hash_unit_f32(h ^ 12) * 20.0) * mon_scale,
+                        radius: (2.25 + hash_unit_f32(h ^ 13) * 0.65) * mon_scale,
+                        sprite: 0,
+                        alpha: 75 + ((h >> 16) & 47) as u8,
+                        ttl,
+                        max_ttl: ttl,
+                    });
+                    break;
+                }
             }
         }
         self.scratch_owner_ids = owner_ids;
@@ -2615,7 +2729,7 @@ fn is_flake_within_monitors(
         let cx = m.left as f32 + (m.width() as f32) * 0.5;
         let cy = m.top as f32 + (m.height() as f32) * 0.5;
         let ms = resolve_scale_for_point(monitor_scales, default_scale, cx, cy).max(1.0);
-        let edge_pad = 14.0 * ms;
+        let edge_pad = 7.5 * ms;
         let bottom_limit = m.bottom as f32 + 12.0 * ms;
         if x >= m.left as f32 && x < m.right as f32 {
             column_limit = Some(column_limit.map_or(bottom_limit, |b| b.max(bottom_limit)));
@@ -2873,19 +2987,99 @@ fn visible_crest_height_at(cells: &[u8], idx: usize, max_height: u8) -> u8 {
     smoothed.round().clamp(0.0, f32::from(max_height)) as u8
 }
 
-#[cfg(test)]
-fn deposit_live_snow_pillow(owner: &mut OwnerPile, hit_x: i32) {
-    deposit_live_snow_pillow_scaled(owner, hit_x, 1.0);
+#[inline]
+fn mix_u64(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }
 
-fn deposit_live_snow_pillow_scaled(owner: &mut OwnerPile, hit_x: i32, scale: f32) {
+#[inline]
+fn hash_unit_f32(seed: u64) -> f32 {
+    ((mix_u64(seed) >> 40) as f32) * (1.0 / 16_777_216.0)
+}
+
+fn organic_column_cap(
+    owner_id: WindowId,
+    kind: SurfaceKind,
+    col_idx: usize,
+    width: usize,
+    hard_cap: u8,
+    scale: f32,
+    wind_bias: f32,
+) -> u8 {
+    if hard_cap <= 5 || width < 16 {
+        return hard_cap;
+    }
+    let frac = (col_idx as f32) / ((width.saturating_sub(1)).max(1) as f32);
+    let wind = wind_bias.clamp(-1.0, 1.0);
+    if kind == SurfaceKind::DesktopIcon {
+        let dome =
+            0.66 + 0.34 * (std::f32::consts::PI * frac).sin() + 0.06 * wind * (2.0 * frac - 1.0);
+        return (f32::from(hard_cap) * dome.clamp(0.55, 1.0))
+            .round()
+            .clamp(1.0, f32::from(hard_cap)) as u8;
+    }
+    let phase = ((owner_id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as f32) * 0.001;
+    let u = (col_idx as f32) / scale.clamp(0.75, 2.5);
+    let wave = 0.50
+        + 0.28 * (u * 0.048 + phase).sin()
+        + 0.14 * (u * 0.102 - phase * 1.7).cos()
+        + 0.08 * (u * 0.205 + phase * 2.3).sin();
+    let wind_tilt = if kind == SurfaceKind::AppWindow {
+        0.04 * wind * (2.0 * frac - 1.0)
+    } else {
+        0.0
+    };
+    let env = (0.74 + 0.26 * wave + wind_tilt).clamp(0.72, 1.0);
+    (f32::from(hard_cap) * env)
+        .round()
+        .clamp(1.0, f32::from(hard_cap)) as u8
+}
+
+#[cfg(test)]
+fn deposit_live_snow_pillow(owner: &mut OwnerPile, hit_x: i32) {
+    deposit_live_snow_pillow_scaled(owner, WindowId(0), hit_x, 1.0, 0.0);
+}
+
+fn deposit_live_snow_pillow_scaled(
+    owner: &mut OwnerPile,
+    owner_id: WindowId,
+    hit_x: i32,
+    scale: f32,
+    wind_bias: f32,
+) {
     let s = if scale.is_finite() {
         scale.clamp(0.75, 2.5)
     } else {
         1.0
     };
+    let width = owner.cells.len();
     if (s - 1.0).abs() <= 0.05 {
-        deposit_profile_and_relax(owner, hit_x, &PILLOW_PUFF, 34, 8, true);
+        let Some((center, run_start, run_end)) = find_contiguous_exposed_run(owner, hit_x, 34)
+        else {
+            return;
+        };
+        for &(offset, amount) in &PILLOW_PUFF {
+            let pos = center as isize + offset;
+            if pos >= run_start as isize && pos < run_end as isize {
+                let idx = pos as usize;
+                let cap = organic_column_cap(
+                    owner_id,
+                    owner.kind,
+                    idx,
+                    width,
+                    owner.caps[idx],
+                    s,
+                    wind_bias,
+                );
+                let cur = owner.cells[idx];
+                if cur < cap {
+                    owner.cells[idx] = cur.saturating_add(amount).min(cap);
+                }
+            }
+        }
+        relax_exposed_window(owner, center, run_start, run_end, 34, 8, true);
         return;
     }
 
@@ -2915,8 +3109,19 @@ fn deposit_live_snow_pillow_scaled(owner: &mut OwnerPile, hit_x: i32, scale: f32
             }
             let amount = (base * s).round().max(1.0).clamp(1.0, 12.0) as u8;
             let idx = pos as usize;
-            let cap = owner.caps[idx];
-            owner.cells[idx] = owner.cells[idx].saturating_add(amount).min(cap);
+            let cap = organic_column_cap(
+                owner_id,
+                owner.kind,
+                idx,
+                width,
+                owner.caps[idx],
+                s,
+                wind_bias,
+            );
+            let cur = owner.cells[idx];
+            if cur < cap {
+                owner.cells[idx] = cur.saturating_add(amount).min(cap);
+            }
         }
     }
 

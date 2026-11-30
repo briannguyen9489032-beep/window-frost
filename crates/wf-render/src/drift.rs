@@ -4,10 +4,10 @@ use crate::blend_premul_bgra;
 use wf_core::{BgraTarget, DriftSegment, WinterTheme};
 
 const COLOR_CREST: [f64; 3] = [255.0, 255.0, 255.0]; // #FFFFFF
-const COLOR_UPPER: [f64; 3] = [252.0, 254.0, 255.0]; // #FCFEFF
-const COLOR_LOWER: [f64; 3] = [184.0, 208.0, 236.0]; // #B8D0EC
-const COLOR_BASE: [f64; 3] = [118.0, 152.0, 196.0]; // #7698C4
-const COLOR_RIM: [f64; 3] = [156.0, 186.0, 220.0]; // #9CBADC
+const COLOR_UPPER: [f64; 3] = [253.0, 254.0, 255.0]; // #FDFEFF
+const COLOR_LOWER: [f64; 3] = [188.0, 212.0, 238.0]; // #BCD4EE
+const COLOR_BASE: [f64; 3] = [120.0, 154.0, 198.0]; // #789AC6
+const COLOR_RIM: [f64; 3] = [164.0, 192.0, 224.0]; // #A4C0E0
 
 /// Minimum drift segment width in columns required to render a bezel overhang lip.
 pub const OVERHANG_MIN_SEGMENT_LEN: usize = 20;
@@ -109,6 +109,54 @@ fn smoothstep_f32(t: f32) -> f32 {
 }
 
 #[inline]
+fn grain_hash_signed(owner_id: u64, gx: i64, gy: i64) -> f32 {
+    let mut z = owner_id.wrapping_mul(0xD6E8_FEB8_6659_FD93)
+        ^ (gx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (gy as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    let unit = ((z & 0xFFFF) as f32) / 65_535.0;
+    unit * 2.0 - 1.0
+}
+
+#[inline]
+fn snow_grain_value(owner_id: u64, x: i64, y: i64) -> f32 {
+    let cell = 3i64;
+    let gx = x.div_euclid(cell);
+    let gy = y.div_euclid(cell);
+    let fx = x.rem_euclid(cell) as f32 / (cell as f32);
+    let fy = y.rem_euclid(cell) as f32 / (cell as f32);
+    let sx = smoothstep_f32(fx);
+    let sy = smoothstep_f32(fy);
+
+    let v00 = grain_hash_signed(owner_id, gx, gy);
+    let v10 = grain_hash_signed(owner_id, gx + 1, gy);
+    let v01 = grain_hash_signed(owner_id, gx, gy + 1);
+    let v11 = grain_hash_signed(owner_id, gx + 1, gy + 1);
+    let top = v00 + (v10 - v00) * sx;
+    let bot = v01 + (v11 - v01) * sx;
+    top + (bot - top) * sy
+}
+
+#[inline]
+fn apply_snow_grain(rgb: [f32; 3], grain: f32, strength: f32) -> [f32; 3] {
+    if grain >= 0.0 {
+        [
+            rgb[0] + grain * strength * 0.55,
+            rgb[1] + grain * strength * 0.45,
+            rgb[2] + grain * strength * 0.30,
+        ]
+    } else {
+        [
+            rgb[0] + grain * strength * 0.90,
+            rgb[1] + grain * strength * 0.65,
+            rgb[2] + grain * strength * 0.25,
+        ]
+    }
+}
+
+#[inline]
 fn crystal_sparkle(owner_id: u64, col_idx: u64, dist_from_base: u64) -> Option<(u8, bool)> {
     let mut z = owner_id.wrapping_mul(0xD6E8_FEB8_6659_FD93)
         ^ col_idx.wrapping_mul(0x9E37_79B9_7F4A_7C15)
@@ -116,7 +164,7 @@ fn crystal_sparkle(owner_id: u64, col_idx: u64, dist_from_base: u64) -> Option<(
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^= z >> 31;
-    if (z & 0x3F) < 2 {
+    if (z & 0x3F) < 3 {
         let alpha = if (z & 1) == 0 { 252 } else { 255 };
         let variant = ((z >> 6) & 1) == 0;
         Some((alpha, variant))
@@ -271,9 +319,14 @@ pub(crate) fn draw_sculpted_drift_with_scratch(
                 let body_t = smoothstep_f32(raw_body_t.powf(1.35));
                 let mut rgb = lerp_rgb_f32(upper, lower, body_t);
                 if slope_lit > 0.0 {
-                    rgb = lerp_rgb_f32(rgb, crest, slope_lit * 0.22);
+                    rgb = lerp_rgb_f32(rgb, crest, slope_lit * 0.28);
                 } else if slope_lit < 0.0 {
-                    rgb = lerp_rgb_f32(rgb, lower, (-slope_lit) * 0.26);
+                    rgb = lerp_rgb_f32(rgb, lower, (-slope_lit) * 0.30);
+                }
+                if raw_h >= 6 && depth_from_crest <= 5.8 {
+                    let g = snow_grain_value(drift.owner.0, col_idx as i64, dist_from_base);
+                    let fade = (1.0 - (depth_from_crest - 1.95) / 3.85).clamp(0.0, 1.0);
+                    rgb = apply_snow_grain(rgb, g, 11.0 * fade);
                 }
                 let r = rgb[0].round().clamp(0.0, 255.0) as u8;
                 let g = rgb[1].round().clamp(0.0, 255.0) as u8;
@@ -303,16 +356,25 @@ pub(crate) fn draw_sculpted_drift_with_scratch(
                 0.0
             };
             if slope_lit > 0.0 {
-                rgb = lerp_rgb_f32(rgb, crest, slope_lit * 0.22 * (1.0 - contact_weight * 0.7));
+                rgb = lerp_rgb_f32(rgb, crest, slope_lit * 0.28 * (1.0 - contact_weight * 0.7));
             } else if slope_lit < 0.0 {
                 rgb = lerp_rgb_f32(
                     rgb,
                     lower,
-                    (-slope_lit) * 0.26 * (1.0 - contact_weight * 0.5),
+                    (-slope_lit) * 0.30 * (1.0 - contact_weight * 0.5),
                 );
             }
             if contact_weight > 0.0 {
                 rgb = lerp_rgb_f32(rgb, base, contact_weight);
+            }
+            if raw_h >= 6 {
+                let g = snow_grain_value(drift.owner.0, col_idx as i64, dist_from_base);
+                if depth_from_crest <= 5.8 {
+                    let fade = (1.0 - depth_from_crest / 5.8).clamp(0.25, 1.0);
+                    rgb = apply_snow_grain(rgb, g, 9.0 * fade);
+                } else if dist_from_base <= 4 {
+                    rgb = apply_snow_grain(rgb, g, 6.0);
+                }
             }
 
             let mut base_alpha = if depth_from_crest < 1.0 {
@@ -470,12 +532,19 @@ pub fn draw_drift_bezel_overhang_clamped(
 
             if lip_cov > 0.0 {
                 let t = ((row_top + 0.5) / drop_f.max(0.5)).clamp(0.0, 1.0);
-                let lip_rgb = if t < 0.55 {
-                    lerp_rgb(palette.upper, palette.lower, t / 0.55)
+                let base_lip = if t < 0.55 {
+                    lerp_rgb(palette.crest, palette.lower, t / 0.55)
                 } else {
                     lerp_rgb(palette.lower, palette.base, (t - 0.55) / 0.45)
                 };
-                let lip_a = ((220.0 - 45.0 * t) * lip_cov).round().clamp(0.0, 255.0) as u8;
+                let grain =
+                    f64::from(snow_grain_value(drift.owner.0, col_idx as i64, -dy_off - 1)) * 5.0;
+                let lip_rgb = [
+                    base_lip[0] + grain * 0.6,
+                    base_lip[1] + grain * 0.45,
+                    base_lip[2] + grain * 0.25,
+                ];
+                let lip_a = ((228.0 - 45.0 * t) * lip_cov).round().clamp(0.0, 255.0) as u8;
                 if lip_a > 0 {
                     let lr = lip_rgb[0].round().clamp(0.0, 255.0) as u8;
                     let lg = lip_rgb[1].round().clamp(0.0, 255.0) as u8;
@@ -1182,6 +1251,71 @@ mod tests {
         assert!(
             left_corner_top >= center_top + 6 && right_corner_top >= center_top + 6,
             "expected rounded snowbank corners lower than interior crest: left={left_corner_top}, center={center_top}, right={right_corner_top}"
+        );
+    }
+
+    #[test]
+    fn sunlit_upper_snowbank_has_anchored_powdery_snow_grain() {
+        use super::draw_sculpted_drift_with_theme;
+        use wf_core::WinterTheme;
+
+        let screen = Rect::new(0, 0, 96, 48);
+        let stride = 96 * 4;
+        let heights = [16u8; 40];
+        let drift_a = DriftSegment {
+            owner: WindowId(123),
+            x0: 12,
+            y: 36,
+            contour_start: 0,
+            contour_len: heights.len() as u32,
+        };
+        let drift_b = DriftSegment {
+            x0: 31,
+            y: 42,
+            ..drift_a
+        };
+
+        let mut buf_a = vec![0u8; 48 * stride];
+        let mut buf_b = vec![0u8; 48 * stride];
+        draw_sculpted_drift_with_theme(
+            &drift_a,
+            &heights,
+            WinterTheme::ClassicFrost,
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut buf_a,
+            },
+        );
+        draw_sculpted_drift_with_theme(
+            &drift_b,
+            &heights,
+            WinterTheme::ClassicFrost,
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut buf_b,
+            },
+        );
+        assert_premul_invariant(&buf_a);
+        assert_premul_invariant(&buf_b);
+
+        // Sunlit interior band (depth ~ 3px below crest) shows genuine granular texture across X
+        // while staying bit-identical when the host window translates.
+        let mut min_r = u8::MAX;
+        let mut max_r = 0u8;
+        let row_offset_from_top = 3usize;
+        for dx in 6..34usize {
+            let off_a = (20 + row_offset_from_top) * stride + (12 + dx) * 4;
+            let off_b = (26 + row_offset_from_top) * stride + (31 + dx) * 4;
+            assert_eq!(buf_a[off_a..off_a + 4], buf_b[off_b..off_b + 4]);
+            let r = buf_a[off_a + 2];
+            min_r = min_r.min(r);
+            max_r = max_r.max(r);
+        }
+        assert!(
+            max_r - min_r >= 4,
+            "expected powdery snow-grain luminance variation across sunlit crown, got {min_r}..={max_r}"
         );
     }
 }

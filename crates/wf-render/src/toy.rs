@@ -838,7 +838,22 @@ pub fn draw_snowman_scaled_with_wind(
         2.0 * scale,
         68.0 * alpha_scale * shadow_prox,
     );
-    draw_shaded_snowball(&mut canvas, cx0, cy0, rx0, ry0, anchor_y, alpha_scale);
+    let dress_seed = (u64::from(snowman.scarf_color) << 8)
+        | u64::from(snowman.hat_style)
+        | (facing_sign(snowman.facing).to_bits() & 1);
+    draw_shaded_snowball(
+        &mut canvas,
+        &SnowballDrawSpec {
+            cx: cx0,
+            cy: cy0,
+            rx: rx0,
+            ry: ry0,
+            anchor_y,
+            alpha_scale,
+            seed: 0x5101 ^ dress_seed,
+            spin_rad: 0.0,
+        },
+    );
 
     if tiers < 2 || r1 <= 0.0 {
         return;
@@ -868,7 +883,19 @@ pub fn draw_snowman_scaled_with_wind(
     if torso_dressed {
         draw_twig_arms(&mut canvas, &torso, wave_phase, wave_strength);
     }
-    draw_shaded_snowball(&mut canvas, cx1, cy1, rx1, ry1, anchor_y, alpha_scale);
+    draw_shaded_snowball(
+        &mut canvas,
+        &SnowballDrawSpec {
+            cx: cx1,
+            cy: cy1,
+            rx: rx1,
+            ry: ry1,
+            anchor_y,
+            alpha_scale,
+            seed: 0x5102 ^ dress_seed,
+            spin_rad: 0.0,
+        },
+    );
     if torso_dressed {
         draw_coal_buttons(&mut canvas, &torso, look_x);
     }
@@ -907,7 +934,19 @@ pub fn draw_snowman_scaled_with_wind(
             wind,
         );
     }
-    draw_shaded_snowball(&mut canvas, cx2, cy2, rx2, ry2, anchor_y, alpha_scale);
+    draw_shaded_snowball(
+        &mut canvas,
+        &SnowballDrawSpec {
+            cx: cx2,
+            cy: cy2,
+            rx: rx2,
+            ry: ry2,
+            anchor_y,
+            alpha_scale,
+            seed: 0x5103 ^ dress_seed,
+            spin_rad: 0.0,
+        },
+    );
     if head_dressed {
         draw_snowman_face(&mut canvas, &head, look_x);
         draw_snowman_hat(&mut canvas, &head, snowman.hat_style, snowman.scarf_color);
@@ -962,7 +1001,19 @@ pub fn draw_snowball_scaled(ball: &SnowballState, scale: f32, target: &mut BgraT
         );
     }
 
-    draw_shaded_snowball(&mut canvas, cx, cy, rx, ry, anchor_y, alpha_scale);
+    draw_shaded_snowball(
+        &mut canvas,
+        &SnowballDrawSpec {
+            cx,
+            cy,
+            rx,
+            ry,
+            anchor_y,
+            alpha_scale,
+            seed: u64::from(ball.radius.to_bits()),
+            spin_rad: f64::from(ball.spin_rad),
+        },
+    );
 
     // Subtle orbiting snow-texture dimples so rolling/tossing spin reads crisply.
     let dimple_r = (r * 0.16).clamp(0.55 * scale, 1.5 * scale);
@@ -990,20 +1041,45 @@ struct SnowballGeom {
     alpha_scale: f64,
 }
 
-fn draw_shaded_snowball(
-    canvas: &mut Canvas<'_, '_>,
+#[inline]
+fn snowball_phase_params(seed: u64) -> (f64, f64, f64) {
+    let mut z = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD6E8_FEB8_6659_FD93;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    let p1 = ((z & 0xFFFF) as f64 / 65_535.0) * std::f64::consts::TAU;
+    let p2 = (((z >> 16) & 0xFFFF) as f64 / 65_535.0) * std::f64::consts::TAU;
+    let p3 = (((z >> 32) & 0xFFFF) as f64 / 65_535.0) * std::f64::consts::TAU;
+    (p1, p2, p3)
+}
+
+struct SnowballDrawSpec {
     cx: f64,
     cy: f64,
     rx: f64,
     ry: f64,
     anchor_y: f64,
     alpha_scale: f64,
-) {
+    seed: u64,
+    spin_rad: f64,
+}
+
+fn draw_shaded_snowball(canvas: &mut Canvas<'_, '_>, spec: &SnowballDrawSpec) {
+    let SnowballDrawSpec {
+        cx,
+        cy,
+        rx,
+        ry,
+        anchor_y,
+        alpha_scale,
+        seed,
+        spin_rad,
+    } = *spec;
     let Some((x0, y0, x1, y1)) = canvas.clip_box(
-        cx - rx - 1.5,
-        cy - ry - 1.5,
-        cx + rx + 1.5,
-        (cy + ry + 1.5).min(anchor_y),
+        cx - rx * 1.05 - 1.5,
+        cy - ry * 1.05 - 1.5,
+        cx + rx * 1.05 + 1.5,
+        (cy + ry * 1.05 + 1.5).min(anchor_y),
     ) else {
         return;
     };
@@ -1013,6 +1089,12 @@ fn draw_shaded_snowball(
     let ly_dir = -0.62;
     let lz_dir = 0.587;
     let min_r = rx.min(ry).max(0.5);
+    let (p1, p2, p3) = snowball_phase_params(seed);
+    let (spin_sin, spin_cos) = if spin_rad.abs() > 1e-6 {
+        spin_rad.sin_cos()
+    } else {
+        (0.0, 1.0)
+    };
 
     for ly in y0..y1 {
         let py = f64::from(ly) + 0.5;
@@ -1026,24 +1108,47 @@ fn draw_shaded_snowball(
             let ny = dy / ry;
             let r2 = nx * nx + ny * ny;
             let radial = r2.sqrt();
-            let cov = ((1.0 - radial) * min_r + 0.5).clamp(0.0, 1.0);
+            let theta = ny.atan2(nx) - spin_rad;
+            let edge_bump = 0.022 * (theta * 5.0 + p1).sin()
+                + 0.015 * (theta * 9.0 - p2).cos()
+                + 0.009 * (theta * 13.0 + p3).sin();
+            let eff_r = (1.0 + edge_bump).clamp(0.955, 1.038);
+            let cov = ((eff_r - radial) * min_r + 0.5).clamp(0.0, 1.0);
             if cov <= 0.0 {
                 continue;
             }
 
-            let nz = (1.0 - r2).max(0.0).sqrt();
-            let ndotl = (nx * lx_dir + ny * ly_dir + nz * lz_dir).clamp(0.0, 1.0);
-            let shade = (0.28 + 0.72 * ndotl).clamp(0.0, 1.0);
-            // Cool slate-blue rim definition so white snowballs remain distinct against bright wallpapers.
-            let rim = if nz < 0.36 { (0.36 - nz) / 0.36 } else { 0.0 };
+            let nz = (eff_r * eff_r - r2).max(0.0).sqrt();
+            let base_ndotl = (nx * lx_dir + ny * ly_dir + nz * lz_dir).clamp(0.0, 1.0);
 
-            let r = (192.0 + 63.0 * shade - 30.0 * rim)
+            // Rotate coordinates by sphere spin so rolling snowballs show packed texture turning.
+            let snx = nx * spin_cos + ny * spin_sin;
+            let sny = -nx * spin_sin + ny * spin_cos;
+            let medium_dimple = ((snx * 5.5 + p1).sin() * (sny * 5.5 - p2).cos()
+                + (snx * 7.2 - sny * 4.8 + p3).cos())
+                * 0.5;
+            let fine_grain = ((snx * 12.5 - p3).sin() * (sny * 12.5 + p1).sin()
+                + (snx * 11.0 + sny * 13.5 - p2).cos())
+                * 0.5;
+            let grain = (medium_dimple * 0.65 + fine_grain * 0.35).clamp(-1.0, 1.0);
+            let ndotl = (base_ndotl + grain * 0.16).clamp(0.0, 1.0);
+            let shade = (0.28 + 0.72 * ndotl).clamp(0.0, 1.0);
+            let rim = if nz < 0.36 { (0.36 - nz) / 0.36 } else { 0.0 };
+            let sparkle = if ndotl > 0.62 && fine_grain > 0.74 {
+                12.0
+            } else {
+                0.0
+            };
+
+            let r = (202.0 + 53.0 * shade - 26.0 * rim + grain * 10.0 + sparkle)
                 .clamp(0.0, 255.0)
                 .round() as u8;
-            let g = (210.0 + 45.0 * shade - 22.0 * rim)
+            let g = (217.0 + 38.0 * shade - 19.0 * rim + grain * 8.0 + sparkle)
                 .clamp(0.0, 255.0)
                 .round() as u8;
-            let b = (234.0 + 21.0 * shade - 8.0 * rim).clamp(0.0, 255.0).round() as u8;
+            let b = (238.0 + 17.0 * shade - 7.0 * rim + grain * 4.0 + sparkle * 0.5)
+                .clamp(0.0, 255.0)
+                .round() as u8;
             let src_a = (cov * alpha_scale * 255.0).clamp(0.0, 255.0).round() as u8;
             canvas.blend(lx, ly, b, g, r, src_a);
         }
@@ -2570,5 +2675,78 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn hand_packed_snowball_renders_organic_contour_spin_and_surface_grain() {
+        use super::draw_snowball_scaled;
+        use wf_core::SnowballState;
+
+        let screen = Rect::new(0, 0, 96, 96);
+        let stride = 96 * 4;
+        let baseline_y = 82.0_f32;
+        let mut buf_a = vec![0u8; 96 * stride];
+        let mut buf_b = vec![0u8; 96 * stride];
+
+        let ball_a = SnowballState {
+            x: 48.0,
+            y: 44.0,
+            radius: 16.0,
+            baseline_y,
+            alpha: 255,
+            spin_rad: 0.0,
+            squash: 0.0,
+            clip_x0: i32::MIN,
+            clip_x1: i32::MAX,
+            ui_scale: 1.5,
+        };
+        let ball_b = SnowballState {
+            spin_rad: 1.25,
+            ..ball_a
+        };
+
+        draw_snowball_scaled(
+            &ball_a,
+            1.5,
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut buf_a,
+            },
+        );
+        draw_snowball_scaled(
+            &ball_b,
+            1.5,
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut buf_b,
+            },
+        );
+
+        assert_premul_invariant(&buf_a);
+        assert_premul_invariant(&buf_b);
+        assert_ne!(
+            buf_a, buf_b,
+            "spinning hand-packed snowball must rotate its organic silhouette and snow grain"
+        );
+        for y in (baseline_y as usize)..96 {
+            let row = &buf_a[y * stride..y * stride + 96 * 4];
+            assert!(row.as_chunks::<4>().0.iter().all(|px| px[3] == 0));
+        }
+
+        // Verify surface red channel across the inner lit patch isn't purely radial-smooth by
+        // comparing opposite symmetric horizontal samples relative to vertical key light.
+        let mut min_r = u8::MAX;
+        let mut max_r = 0u8;
+        for x in 36..=56usize {
+            let r = buf_a[36 * stride + x * 4 + 2];
+            min_r = min_r.min(r);
+            max_r = max_r.max(r);
+        }
+        assert!(
+            max_r - min_r >= 8,
+            "expected varied hand-packed snow surface shading: {min_r}..={max_r}"
+        );
     }
 }
