@@ -4108,7 +4108,7 @@ mod tests {
             contour_start: 0,
             contour_len: heights.len() as u32,
         };
-        let screen = Rect::new(0, 1740, 420, 1812);
+        let screen = Rect::new(0, 0, 420, 1820);
         let stride = (screen.width() as usize) * 4;
 
         let mut cached_bytes = vec![0u8; (screen.height() as usize) * stride];
@@ -4149,6 +4149,14 @@ mod tests {
             &mut direct_target,
         );
 
+        let body_row = (seg.y - 1) as usize * stride;
+        assert!(
+            direct_bytes[body_row..body_row + stride]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[3] > 0)
+        );
         assert_eq!(cached_bytes, direct_bytes);
     }
 
