@@ -4868,3 +4868,35 @@ fn desktop_icons_toggle_clears_and_restores_icon_snow_without_affecting_windows(
         "re-enabling desktop icons should allow icon snow caps to regrow"
     );
 }
+
+#[test]
+fn trigger_snowman_command_builds_multiple_companions_across_taskbar() {
+    let mut sim = Simulation::new(0x5A0_3333);
+    let monitor = monitor_1080p();
+    let taskbar =
+        WindowSurface::taskbar(WindowId(1), Rect::new(0, 1032, 1920, 1080), Edge::Top, true);
+    sim.apply_scene(Scene {
+        monitors: vec![monitor],
+        surfaces: vec![taskbar],
+        cursor: None,
+    });
+
+    for expected in 1..=3 {
+        let _ = sim.apply_command(Command::TriggerSnowman);
+        assert_eq!(sim.frame().snowmen.len(), expected);
+    }
+
+    for _ in 0..80 {
+        sim.step(0.05);
+    }
+    let frame = sim.frame();
+    assert_eq!(frame.snowmen.len(), 3);
+    assert!(
+        frame
+            .snowmen
+            .iter()
+            .all(|m| m.pose == wf_core::SnowmanPose::Idle
+                && m.visible_tiers == 3
+                && m.tier_radii == crate::toys::BASE_TIER_RADII)
+    );
+}

@@ -455,9 +455,10 @@ impl Simulation {
             Command::TriggerSnowman => {
                 if self.app_config.snowman_enabled
                     && self.app_config.taskbar_snow_enabled
-                    && let Some(&span) = self.snowman_spans.iter().max_by_key(|s| s.width())
+                    && !self.snowman_spans.is_empty()
                 {
-                    self.toys.trigger_snowman_now(span, &mut self.rng);
+                    self.toys
+                        .trigger_snowman_across_spans(&self.snowman_spans, &mut self.rng);
                     self.rebuild_frame();
                 }
             }
@@ -1554,8 +1555,8 @@ impl Simulation {
         let intervals_next = &mut self.scratch_intervals_next;
         for &span in &self.taskbar_spans {
             let span_scale = span.resolved_scale(self.display_scale);
-            let min_clearance = (56.0 * span_scale).round() as i32;
-            let pad = (16.0 * span_scale).round() as i32;
+            let min_clearance = (76.0 * span_scale).round() as i32;
+            let pad = (22.0 * span_scale).round() as i32;
             cuts.clear();
             for s in surfaces {
                 if s.kind == SurfaceKind::AppWindow
