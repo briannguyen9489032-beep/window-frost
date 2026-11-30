@@ -116,7 +116,7 @@ fn crystal_sparkle(owner_id: u64, col_idx: u64, dist_from_base: u64) -> Option<(
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^= z >> 31;
-    if (z & 0x3F) < 2 {
+    if (z & 0x3F) < 3 {
         let alpha = if (z & 1) == 0 { 252 } else { 255 };
         let variant = ((z >> 6) & 1) == 0;
         Some((alpha, variant))
@@ -271,9 +271,9 @@ pub(crate) fn draw_sculpted_drift_with_scratch(
                 let body_t = smoothstep_f32(raw_body_t.powf(1.35));
                 let mut rgb = lerp_rgb_f32(upper, lower, body_t);
                 if slope_lit > 0.0 {
-                    rgb = lerp_rgb_f32(rgb, crest, slope_lit * 0.22);
+                    rgb = lerp_rgb_f32(rgb, crest, slope_lit * 0.28);
                 } else if slope_lit < 0.0 {
-                    rgb = lerp_rgb_f32(rgb, lower, (-slope_lit) * 0.26);
+                    rgb = lerp_rgb_f32(rgb, lower, (-slope_lit) * 0.30);
                 }
                 let r = rgb[0].round().clamp(0.0, 255.0) as u8;
                 let g = rgb[1].round().clamp(0.0, 255.0) as u8;
@@ -303,12 +303,12 @@ pub(crate) fn draw_sculpted_drift_with_scratch(
                 0.0
             };
             if slope_lit > 0.0 {
-                rgb = lerp_rgb_f32(rgb, crest, slope_lit * 0.22 * (1.0 - contact_weight * 0.7));
+                rgb = lerp_rgb_f32(rgb, crest, slope_lit * 0.28 * (1.0 - contact_weight * 0.7));
             } else if slope_lit < 0.0 {
                 rgb = lerp_rgb_f32(
                     rgb,
                     lower,
-                    (-slope_lit) * 0.26 * (1.0 - contact_weight * 0.5),
+                    (-slope_lit) * 0.30 * (1.0 - contact_weight * 0.5),
                 );
             }
             if contact_weight > 0.0 {

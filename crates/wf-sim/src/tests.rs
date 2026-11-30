@@ -4900,3 +4900,44 @@ fn trigger_snowman_command_builds_multiple_companions_across_taskbar() {
                 && m.tier_radii == crate::toys::BASE_TIER_RADII)
     );
 }
+
+#[test]
+fn live_snowbank_builds_organic_rolling_contour_and_wind_spindrift() {
+    let mut sim = Simulation::new(0x00D0_E540);
+    let monitor = monitor_1080p();
+    let app = WindowSurface::app(WindowId(42), Rect::new(220, 220, 760, 560), true);
+    sim.apply_scene(Scene {
+        monitors: vec![monitor],
+        surfaces: vec![app],
+        cursor: None,
+    });
+    let _ = sim.apply_command(Command::SetPreset(wf_core::WeatherPreset::WinterStorm));
+
+    let mut max_detached_count = 0usize;
+    for _ in 0..720 {
+        sim.step(1.0 / 30.0);
+        max_detached_count = max_detached_count.max(sim.detached.len());
+    }
+
+    let owner = sim
+        .owners
+        .get(&app.id)
+        .expect("app owner pile should exist");
+    let interior = &owner.cells[50..490];
+    let min_h = *interior.iter().min().unwrap_or(&0);
+    let max_h = *interior.iter().max().unwrap_or(&0);
+    assert!(
+        max_h > 0 && max_h - min_h >= 3,
+        "expected organic rolling interior mounds instead of flat slab: min={min_h}, max={max_h}"
+    );
+    for (idx, (&cell, &cap)) in owner.cells.iter().zip(owner.caps.iter()).enumerate() {
+        assert!(
+            cell <= cap,
+            "column {idx} exceeded hard occlusion/DPI cap: cell={cell}, cap={cap}"
+        );
+    }
+    assert!(
+        max_detached_count > 0 && !sim.frame().flakes.is_empty(),
+        "expected brisk wind over built snowbank to emit landing/spindrift particles (max_detached={max_detached_count})"
+    );
+}
