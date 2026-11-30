@@ -17,6 +17,9 @@ const MENU_TRIGGER_SNOWPLOW: u32 = 1005;
 const MENU_TRIGGER_SNOWMAN: u32 = 1006;
 const MENU_SHAKE_ALL_SNOW: u32 = 1007;
 const MENU_OPEN_RELEASE_PAGE: u32 = 1008;
+const MENU_CHECK_UPDATES: u32 = 1009;
+const MENU_AUTO_UPDATE_ON: u32 = 1010;
+const MENU_AUTO_UPDATE_OFF: u32 = 1011;
 const MENU_PRESET_LIGHT_FLURRY: u32 = 1101;
 const MENU_PRESET_GENTLE_SNOW: u32 = 1102;
 const MENU_PRESET_WINTER_STORM: u32 = 1103;
@@ -42,6 +45,9 @@ pub const fn decode_menu_command(menu_id: u32) -> Option<Command> {
         MENU_TRIGGER_SNOWMAN => Some(Command::TriggerSnowman),
         MENU_SHAKE_ALL_SNOW => Some(Command::ShakeAllSnow),
         MENU_OPEN_RELEASE_PAGE => Some(Command::OpenReleasePage),
+        MENU_CHECK_UPDATES => Some(Command::CheckForUpdates),
+        MENU_AUTO_UPDATE_ON => Some(Command::SetAutoUpdateCheckEnabled(true)),
+        MENU_AUTO_UPDATE_OFF => Some(Command::SetAutoUpdateCheckEnabled(false)),
         MENU_PRESET_LIGHT_FLURRY => Some(Command::SetPreset(WeatherPreset::LightFlurry)),
         MENU_PRESET_GENTLE_SNOW => Some(Command::SetPreset(WeatherPreset::GentleSnow)),
         MENU_PRESET_WINTER_STORM => Some(Command::SetPreset(WeatherPreset::WinterStorm)),
@@ -67,6 +73,7 @@ pub const fn decode_tray_event(lparam: isize) -> u32 {
 const TRAY_EVENT_CONTEXTMENU: u32 = 0x007B;
 const TRAY_EVENT_NIN_SELECT: u32 = 0x0400;
 const TRAY_EVENT_NIN_KEYSELECT: u32 = 0x0401;
+const TRAY_EVENT_NIN_BALLOONUSERCLICK: u32 = 0x0405;
 
 /// Returns `true` for `NOTIFYICON_VERSION_4` events that should open the tray menu.
 ///
@@ -77,6 +84,11 @@ pub const fn is_menu_trigger_event(event: u32) -> bool {
         event,
         TRAY_EVENT_CONTEXTMENU | TRAY_EVENT_NIN_SELECT | TRAY_EVENT_NIN_KEYSELECT
     )
+}
+
+/// Returns `true` when the user clicked an active tray balloon toast notification.
+pub const fn is_balloon_click_event(event: u32) -> bool {
+    event == TRAY_EVENT_NIN_BALLOONUSERCLICK
 }
 
 /// Chooses the popup menu anchor point in signed screen coordinates.
@@ -112,9 +124,9 @@ mod imp {
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::{
-        NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETFOCUS,
-        NIM_SETVERSION, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
-        Shell_NotifyIconGetRect, Shell_NotifyIconW,
+        NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIIF_RESPECT_QUIET_TIME,
+        NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETFOCUS, NIM_SETVERSION, NOTIFYICON_VERSION_4,
+        NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect, Shell_NotifyIconW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CREATESTRUCTW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
@@ -129,13 +141,14 @@ mod imp {
     use windows::core::{PCWSTR, w};
 
     use super::{
-        MENU_CLEAR_SNOW, MENU_OPEN_RELEASE_PAGE, MENU_OPEN_SETTINGS, MENU_PRESET_BLIZZARD,
-        MENU_PRESET_GENTLE_SNOW, MENU_PRESET_LIGHT_FLURRY, MENU_PRESET_WINTER_STORM, MENU_QUIT,
-        MENU_SHAKE_ALL_SNOW, MENU_THEME_ARCTIC_AURORA, MENU_THEME_CLASSIC_FROST,
-        MENU_THEME_COZY_HEARTH, MENU_THEME_HOLIDAY_SPARKLE, MENU_THEME_MOONLIT_SILVER,
-        MENU_TOGGLE_PAUSE, MENU_TRIGGER_SNOWMAN, MENU_TRIGGER_SNOWPLOW, MENU_WIND_MODE_CALM,
-        MENU_WIND_MODE_GUSTY, MENU_WIND_MODE_STEADY, MENU_WIND_MODE_SWIRLING, TrayCommand,
-        choose_menu_anchor, decode_menu_command, decode_tray_event, is_menu_trigger_event,
+        MENU_AUTO_UPDATE_OFF, MENU_AUTO_UPDATE_ON, MENU_CHECK_UPDATES, MENU_CLEAR_SNOW,
+        MENU_OPEN_RELEASE_PAGE, MENU_OPEN_SETTINGS, MENU_PRESET_BLIZZARD, MENU_PRESET_GENTLE_SNOW,
+        MENU_PRESET_LIGHT_FLURRY, MENU_PRESET_WINTER_STORM, MENU_QUIT, MENU_SHAKE_ALL_SNOW,
+        MENU_THEME_ARCTIC_AURORA, MENU_THEME_CLASSIC_FROST, MENU_THEME_COZY_HEARTH,
+        MENU_THEME_HOLIDAY_SPARKLE, MENU_THEME_MOONLIT_SILVER, MENU_TOGGLE_PAUSE,
+        MENU_TRIGGER_SNOWMAN, MENU_TRIGGER_SNOWPLOW, MENU_WIND_MODE_CALM, MENU_WIND_MODE_GUSTY,
+        MENU_WIND_MODE_STEADY, MENU_WIND_MODE_SWIRLING, TrayCommand, choose_menu_anchor,
+        decode_menu_command, decode_tray_event, is_balloon_click_event, is_menu_trigger_event,
     };
     use crate::error::Win32Error;
 
@@ -153,6 +166,9 @@ mod imp {
         preset_is_custom: bool,
         active_theme: WinterTheme,
         active_wind_mode: WindMode,
+        auto_update_check_enabled: bool,
+        available_update: Option<String>,
+        balloon_opens_releases: bool,
         menu_open: bool,
         menu_completed: bool,
         needs_reregister: bool,
@@ -203,6 +219,14 @@ mod imp {
         }
     }
 
+    fn format_tray_tip(paused: bool, available_update: Option<&str>) -> String {
+        match (paused, available_update) {
+            (true, _) => "Window Frost (Paused)".to_string(),
+            (false, Some(tag)) => format!("Window Frost - Update {tag} available"),
+            (false, None) => "Window Frost".to_string(),
+        }
+    }
+
     fn build_full_nid(hwnd: HWND, icon: HICON, paused: bool) -> NOTIFYICONDATAW {
         let mut nid = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -213,12 +237,8 @@ mod imp {
             hIcon: icon,
             ..Default::default()
         };
-        let tip = if paused {
-            "Window Frost (Paused)"
-        } else {
-            "Window Frost"
-        };
-        copy_wide_into(&mut nid.szTip, tip);
+        let tip = format_tray_tip(paused, None);
+        copy_wide_into(&mut nid.szTip, &tip);
         nid
     }
 
@@ -241,7 +261,7 @@ mod imp {
         Ok(())
     }
 
-    fn update_tray_tip(hwnd: HWND, paused: bool) {
+    fn update_tray_tip(hwnd: HWND, paused: bool, available_update: Option<&str>) {
         let mut nid = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
@@ -249,12 +269,8 @@ mod imp {
             uFlags: NIF_TIP | NIF_SHOWTIP,
             ..Default::default()
         };
-        let tip = if paused {
-            "Window Frost (Paused)"
-        } else {
-            "Window Frost"
-        };
-        copy_wide_into(&mut nid.szTip, tip);
+        let tip = format_tray_tip(paused, available_update);
+        copy_wide_into(&mut nid.szTip, &tip);
         // SAFETY: `nid` has valid `cbSize`, live owner `hwnd`, and null-terminated UTF-16 `szTip`.
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
@@ -286,7 +302,15 @@ mod imp {
     }
 
     fn show_menu(hwnd: HWND, cell: &RefCell<TrayState>) {
-        let (paused, active_preset, preset_is_custom, active_theme, active_wind_mode) = {
+        let (
+            paused,
+            active_preset,
+            preset_is_custom,
+            active_theme,
+            active_wind_mode,
+            auto_update_check_enabled,
+            available_update,
+        ) = {
             let mut st = cell.borrow_mut();
             if st.menu_open {
                 return;
@@ -298,6 +322,8 @@ mod imp {
                 st.preset_is_custom,
                 st.active_theme,
                 st.active_wind_mode,
+                st.auto_update_check_enabled,
+                st.available_update.clone(),
             )
         };
         let _guard = MenuOpenGuard(cell);
@@ -305,6 +331,19 @@ mod imp {
         let anchor = resolve_menu_anchor(hwnd);
         // SAFETY: `CreatePopupMenu` allocates an `HMENU` owned by the current thread.
         if let Ok(menu) = unsafe { CreatePopupMenu() } {
+            if let Some(tag) = available_update.as_deref() {
+                let dl_w = to_wide_null(&format!("Download Update ({tag})..."));
+                // SAFETY: `menu` is valid and `dl_w` is null-terminated UTF-16.
+                unsafe {
+                    let _ = AppendMenuW(
+                        menu,
+                        MF_STRING,
+                        MENU_OPEN_RELEASE_PAGE as usize,
+                        PCWSTR(dl_w.as_ptr()),
+                    );
+                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                }
+            }
             // SAFETY: `CreatePopupMenu` creates the Weather Preset submenu.
             if let Ok(preset_menu) = unsafe { CreatePopupMenu() } {
                 for preset in WeatherPreset::ALL {
@@ -433,11 +472,34 @@ mod imp {
                 );
                 let _ = AppendMenuW(menu, MF_STRING, MENU_CLEAR_SNOW as usize, w!("Clear Snow"));
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                let auto_update_flags = MF_STRING
+                    | if auto_update_check_enabled {
+                        MF_CHECKED
+                    } else {
+                        MF_UNCHECKED
+                    };
+                let auto_update_id = if auto_update_check_enabled {
+                    MENU_AUTO_UPDATE_OFF
+                } else {
+                    MENU_AUTO_UPDATE_ON
+                };
                 let _ = AppendMenuW(
                     menu,
                     MF_STRING,
                     MENU_OPEN_SETTINGS as usize,
                     w!("Settings..."),
+                );
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    MENU_CHECK_UPDATES as usize,
+                    w!("Check for Updates..."),
+                );
+                let _ = AppendMenuW(
+                    menu,
+                    auto_update_flags,
+                    auto_update_id as usize,
+                    w!("Auto-Check for Updates"),
                 );
                 let _ = AppendMenuW(
                     menu,
@@ -490,6 +552,9 @@ mod imp {
                     }
                     Command::SetTheme(theme) => st.active_theme = theme,
                     Command::SetWindMode(mode) => st.active_wind_mode = mode,
+                    Command::SetAutoUpdateCheckEnabled(enabled) => {
+                        st.auto_update_check_enabled = enabled;
+                    }
                     _ => {}
                 }
                 st.commands.push(TrayCommand::App(cmd));
@@ -536,6 +601,12 @@ mod imp {
                 let event = decode_tray_event(lparam.0);
                 if is_menu_trigger_event(event) {
                     show_menu(hwnd, cell);
+                } else if is_balloon_click_event(event) {
+                    let mut st = cell.borrow_mut();
+                    if st.balloon_opens_releases {
+                        st.balloon_opens_releases = false;
+                        st.commands.push(TrayCommand::App(Command::OpenReleasePage));
+                    }
                 }
                 LRESULT(0)
             }
@@ -777,6 +848,9 @@ mod imp {
                     preset_is_custom: false,
                     active_theme: WinterTheme::default(),
                     active_wind_mode: WindMode::default(),
+                    auto_update_check_enabled: true,
+                    available_update: None,
+                    balloon_opens_releases: false,
                     menu_open: false,
                     menu_completed: false,
                     needs_reregister: false,
@@ -889,12 +963,55 @@ mod imp {
             if self.state.is_null() {
                 return;
             }
+            let available = {
+                // SAFETY: `self.state` remains valid until `TrayHost::drop`.
+                let cell = unsafe { &*self.state };
+                let mut st = cell.borrow_mut();
+                st.paused = paused;
+                st.available_update.clone()
+            };
+            update_tray_tip(self.hwnd, paused, available.as_deref());
+        }
+
+        /// Stores the latest available release tag and updates the tray tooltip.
+        pub fn set_available_update(&mut self, tag: Option<&str>) {
+            if self.state.is_null() {
+                return;
+            }
+            let paused = {
+                // SAFETY: `self.state` remains valid until `TrayHost::drop`.
+                let cell = unsafe { &*self.state };
+                let mut st = cell.borrow_mut();
+                st.available_update = tag.map(ToOwned::to_owned);
+                st.paused
+            };
+            update_tray_tip(self.hwnd, paused, tag);
+        }
+
+        /// Displays a Windows tray balloon/toast notification from the tray icon.
+        pub fn show_notification(&mut self, title: &str, body: &str, open_releases_on_click: bool) {
+            if self.state.is_null() {
+                return;
+            }
             {
                 // SAFETY: `self.state` remains valid until `TrayHost::drop`.
                 let cell = unsafe { &*self.state };
-                cell.borrow_mut().paused = paused;
+                cell.borrow_mut().balloon_opens_releases = open_releases_on_click;
             }
-            update_tray_tip(self.hwnd, paused);
+            let mut nid = NOTIFYICONDATAW {
+                cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: self.hwnd,
+                uID: TRAY_ICON_ID,
+                uFlags: NIF_INFO,
+                dwInfoFlags: NIIF_INFO | NIIF_RESPECT_QUIET_TIME,
+                ..Default::default()
+            };
+            copy_wide_into(&mut nid.szInfoTitle, title);
+            copy_wide_into(&mut nid.szInfo, body);
+            // SAFETY: `nid` has valid `cbSize`, live `self.hwnd`, and null-terminated UTF-16 `szInfo`/`szInfoTitle`.
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+            }
         }
 
         /// Synchronizes tray menu state with the active application configuration.
@@ -909,6 +1026,7 @@ mod imp {
             st.preset_is_custom = !cfg.matches_active_preset();
             st.active_theme = cfg.theme;
             st.active_wind_mode = cfg.wind_mode;
+            st.auto_update_check_enabled = cfg.auto_update_check_enabled;
         }
     }
 
@@ -987,6 +1105,10 @@ impl TrayHost {
 
     pub fn set_paused(&mut self, _paused: bool) {}
 
+    pub fn set_available_update(&mut self, _tag: Option<&str>) {}
+
+    pub fn show_notification(&mut self, _title: &str, _body: &str, _open_releases_on_click: bool) {}
+
     pub fn sync_config(&mut self, _cfg: wf_core::AppConfig) {}
 }
 
@@ -995,7 +1117,8 @@ mod tests {
     use wf_core::{Command, Rect, WeatherPreset, WindMode, WinterTheme};
 
     use super::{
-        choose_menu_anchor, decode_menu_command, decode_tray_event, is_menu_trigger_event,
+        choose_menu_anchor, decode_menu_command, decode_tray_event, is_balloon_click_event,
+        is_menu_trigger_event,
     };
 
     #[test]
@@ -1028,6 +1151,8 @@ mod tests {
         assert!(is_menu_trigger_event(0x0401)); // NIN_KEYSELECT
         assert!(!is_menu_trigger_event(0x0205)); // WM_RBUTTONUP
         assert!(!is_menu_trigger_event(0x0202)); // WM_LBUTTONUP
+        assert!(is_balloon_click_event(0x0405)); // NIN_BALLOONUSERCLICK
+        assert!(!is_balloon_click_event(0x0400));
     }
 
     #[test]
@@ -1040,6 +1165,15 @@ mod tests {
         assert_eq!(decode_menu_command(1006), Some(Command::TriggerSnowman));
         assert_eq!(decode_menu_command(1007), Some(Command::ShakeAllSnow));
         assert_eq!(decode_menu_command(1008), Some(Command::OpenReleasePage));
+        assert_eq!(decode_menu_command(1009), Some(Command::CheckForUpdates));
+        assert_eq!(
+            decode_menu_command(1010),
+            Some(Command::SetAutoUpdateCheckEnabled(true))
+        );
+        assert_eq!(
+            decode_menu_command(1011),
+            Some(Command::SetAutoUpdateCheckEnabled(false))
+        );
         assert_eq!(
             decode_menu_command(1101),
             Some(Command::SetPreset(WeatherPreset::LightFlurry))
@@ -1095,7 +1229,7 @@ mod tests {
 
         assert_eq!(decode_menu_command(0), None);
         assert_eq!(decode_menu_command(1000), None);
-        assert_eq!(decode_menu_command(1009), None);
+        assert_eq!(decode_menu_command(1012), None);
         assert_eq!(decode_menu_command(1100), None);
         assert_eq!(decode_menu_command(1105), None);
         assert_eq!(decode_menu_command(1200), None);

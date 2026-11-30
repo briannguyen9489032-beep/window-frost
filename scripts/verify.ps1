@@ -121,8 +121,8 @@ function Test-PortablePe {
         if ($dllName -match '^(?i)(vcruntime|msvcp|msvcr|ucrtbase|api-ms-win-crt)') {
             throw "Dynamic CRT dependency ($kind) forbidden for portable binary: $dllName"
         }
-        if ($dllName -match '^(?i)(winhttp|wininet|ws2_32|wsock32|dnsapi|mswsock|urlmon|webio|iphlpapi|cryptnet)(\.dll)?$') {
-            throw "Network DLL dependency ($kind) forbidden for offline binary: $dllName"
+        if ($dllName -match '^(?i)(wininet|ws2_32|wsock32|dnsapi|mswsock|urlmon|webio|iphlpapi|cryptnet)(\.dll)?$') {
+            throw "Unsanctioned network DLL dependency ($kind) forbidden for portable binary: $dllName (only winhttp.dll is permitted for HTTPS release update checks)"
         }
     }
 

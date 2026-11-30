@@ -14,6 +14,7 @@ pub mod settings;
 pub mod startup;
 pub mod tracker;
 pub mod tray;
+pub mod update;
 
 use std::time::Instant;
 
@@ -29,6 +30,7 @@ pub use settings::SettingsWindow;
 pub use startup::{StartupEntry, format_startup_command};
 pub use tracker::DesktopTracker;
 pub use tray::{TrayCommand, TrayHost};
+pub use update::{UpdateCheckEvent, UpdateCheckKind, UpdateCheckOutcome, UpdateChecker};
 
 /// Drains queued Win32 messages (routing modeless dialog keyboard navigation to
 /// `dialog_hwnd` when provided) and sleeps until `deadline` or new input arrives.

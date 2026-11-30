@@ -27,7 +27,7 @@ The demo and gallery were rendered by Window Frost’s own renderer from the [v0
 2. Open two overlapping windows and keep working as the snow builds up. The overlay lets you click and type in the apps underneath. Try dragging a window gently, shaking it, or closing it.
 3. Right-click the Window Frost icon in the notification area. Use **Settings…** to change the weather preset or winter theme, **Pause Snowfall** for a clear desktop, and **Quit Window Frost** to exit. If the icon is hidden, open the tray overflow.
 
-Window Frost runs offline. To update, download the new executable and its `window-frost.exe.sha256` from [GitHub Releases](https://github.com/briannguyen9489032-beep/window-frost/releases/latest). Run `Get-FileHash .\window-frost.exe` on the new file and compare the result with the published checksum. Then quit Window Frost and replace the executable at the same path. Your settings are saved in `%APPDATA%\WindowFrost\config.json`.
+Window Frost automatically checks [GitHub Releases](https://github.com/briannguyen9489032-beep/window-frost/releases/latest) in the background using a lightweight WinHTTP `HEAD` request (no telemetry, and you can toggle **Auto-Check for Updates** or trigger **Check for Updates...** from the tray menu). When a newer release is found, a Windows tray notification lets you click straight through to download `window-frost.exe` and verify its `window-frost.exe.sha256` with `Get-FileHash .\window-frost.exe`, then quit and replace the executable at the same path. Your settings are saved in `%APPDATA%\WindowFrost\config.json`.
 
 ## Preview gallery
 
