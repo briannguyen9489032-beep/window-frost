@@ -4164,6 +4164,54 @@ fn ambient_flake_reaches_tapered_open_end_shoulder_before_settling() {
 }
 
 #[test]
+fn diagonal_flakes_land_when_entering_a_rising_shoulder() {
+    for (start_x, vx) in [(120.2, 390.0), (179.8, -390.0)] {
+        let mut sim = Simulation::with_config(
+            0x540B_1E75,
+            SimConfig {
+                flakes_per_megapixel: 0.0,
+                min_flakes: 0,
+                max_flakes: 0,
+                enable_monitor_bottom_fallback: false,
+                ..SimConfig::default()
+            },
+        );
+        let win = WindowId(90);
+        sim.apply_scene(Scene {
+            monitors: vec![Rect::new(0, 0, 1920, 1080)],
+            surfaces: vec![WindowSurface::app(win, Rect::new(100, 300, 400, 600), true)],
+            cursor: None,
+        });
+        sim.owners.get_mut(&win).expect("window pile").cells[20..80].fill(12);
+        let mass_before = sim.owner_drift_mass(win);
+        sim.ambient.push(AmbientFlake {
+            x: start_x,
+            y: 290.0,
+            vx,
+            vy: 150.0,
+            sway_phase: 0.0,
+            sway_amp: 0.0,
+            radius: 2.0,
+            base_radius: Some(2.0),
+            sprite: 0,
+            alpha: 230,
+            pass_through: false,
+            depth: DepthLayer::Mid,
+            rotation_rad: 0.0,
+            rot_speed: 0.0,
+            flutter_phase: 0.0,
+        });
+
+        sim.step_ambient(1.0 / 30.0);
+
+        assert!(
+            sim.owner_drift_mass(win) > mass_before,
+            "diagonal flake from x={start_x} tunneled into the rising crest"
+        );
+    }
+}
+
+#[test]
 fn interior_jagged_crest_contact_matches_smoothed_contour_within_one_pixel() {
     let screen = Rect::new(0, 0, 1920, 1080);
     let mut sim = Simulation::with_config(

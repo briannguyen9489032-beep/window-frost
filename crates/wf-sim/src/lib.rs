@@ -1771,47 +1771,47 @@ impl Simulation {
             flake.flutter_phase =
                 (flake.flutter_phase + dt * 2.2).rem_euclid(std::f32::consts::TAU);
 
-            let mut best_hit: Option<(f32, usize, usize, f32)> = None;
+            let mut best_hit: Option<(f32, usize, usize, i32)> = None;
             if !flake.pass_through && next_y > prev_y {
                 let dy = next_y - prev_y;
+                let min_x = prev_x.min(next_x);
+                let max_x = prev_x.max(next_x);
                 for (ledge_idx, ledge) in self.exposed_ledges.iter().enumerate() {
+                    let base_y = ledge.y as f32;
+                    let max_crest = if auto_spawn { ledge.max_height } else { 0 };
+                    if next_y < ledge.y.saturating_sub(i32::from(max_crest)) as f32
+                        || prev_y > base_y
+                        || max_x < ledge.x0 as f32
+                        || min_x >= ledge.x1 as f32
+                    {
+                        continue;
+                    }
                     let owner_ref = self.owners.get(&ledge.owner);
                     if owner_ref.is_some_and(|owner| owner.moving) {
                         continue;
                     }
-                    let crest_h = if auto_spawn {
-                        owner_ref.map_or(0, |owner| {
-                            let approx_x = (prev_x.floor() as i32).clamp(ledge.x0, ledge.x1 - 1);
-                            let idx = (i64::from(approx_x) - i64::from(owner.rect.left))
-                                .clamp(0, owner.cells.len().saturating_sub(1) as i64)
-                                as usize;
-                            visible_crest_height_at(&owner.cells, idx, ledge.max_height)
-                        })
+                    let base_t = (base_y - prev_y) / dy;
+                    let hit = if let Some(owner) = owner_ref.filter(|_| max_crest > 0) {
+                        swept_drift_hit(ledge, owner, (prev_x, prev_y), (next_x, next_y), base_t)
+                    } else if (0.0..=1.0).contains(&base_t) {
+                        let cross_x = prev_x + base_t * (next_x - prev_x);
+                        (cross_x >= ledge.x0 as f32 && cross_x < ledge.x1 as f32)
+                            .then_some((base_t, cross_x.floor() as i32))
                     } else {
-                        0
+                        None
                     };
-                    let ledge_y = (ledge.y - i32::from(crest_h)) as f32;
-                    if prev_y <= ledge_y && next_y >= ledge_y {
-                        let t = ((ledge_y - prev_y) / dy).clamp(0.0, 1.0);
-                        let cross_x = prev_x + t * (next_x - prev_x);
-                        if cross_x >= ledge.x0 as f32 && cross_x < ledge.x1 as f32 {
-                            let replace = match best_hit {
-                                None => true,
-                                Some((best_t, best_z, _, _)) => {
-                                    t < best_t || (t == best_t && ledge.z_index < best_z)
-                                }
-                            };
-                            if replace {
-                                best_hit = Some((t, ledge.z_index, ledge_idx, cross_x));
-                            }
-                        }
+                    if let Some((t, column)) = hit
+                        && best_hit.is_none_or(|(best_t, best_z, _, _)| {
+                            t < best_t || (t == best_t && ledge.z_index < best_z)
+                        })
+                    {
+                        best_hit = Some((t, ledge.z_index, ledge_idx, column));
                     }
                 }
             }
 
-            if let Some((_, _, ledge_idx, cross_x)) = best_hit {
+            if let Some((_, _, ledge_idx, raw_hit_x)) = best_hit {
                 let ledge = self.exposed_ledges[ledge_idx];
-                let raw_hit_x = (cross_x.floor() as i32).clamp(ledge.x0, ledge.x1 - 1);
                 let wind_bias = if auto_spawn && self.wind_field.effective_wind().abs() >= 0.35 {
                     (self.wind_field.effective_wind() * 1.8).round() as i32
                 } else {
@@ -2722,6 +2722,61 @@ const PILLOW_PUFF: [(isize, u8); 23] = [
 
 fn deposit_and_relax(owner: &mut OwnerPile, hit_x: i32) {
     deposit_profile_and_relax(owner, hit_x, &STATIC_PUFF, 10, 3, false);
+}
+
+fn swept_drift_hit(
+    ledge: &ExposedLedge,
+    owner: &OwnerPile,
+    prev: (f32, f32),
+    next: (f32, f32),
+    base_t: f32,
+) -> Option<(f32, i32)> {
+    let dx = next.0 - prev.0;
+    let dy = next.1 - prev.1;
+    let left = (prev.0.min(next.0).floor() as i32).max(ledge.x0);
+    let right = (prev.0.max(next.0).floor() as i32).min(ledge.x1 - 1);
+    let limit = base_t.min(1.0);
+
+    // Visit only the swept columns in travel order. A collision can occur either on
+    // a column's top or when the flake enters a taller column below its top.
+    for offset in 0..=i64::from(right) - i64::from(left) {
+        let column = if dx < 0.0 {
+            (i64::from(right) - offset) as i32
+        } else {
+            (i64::from(left) + offset) as i32
+        };
+        let (enter, exit) = if dx == 0.0 {
+            (f32::NEG_INFINITY, f32::INFINITY)
+        } else {
+            let left_t = (column as f32 - prev.0) / dx;
+            let right_t = ((i64::from(column) + 1) as f32 - prev.0) / dx;
+            (left_t.min(right_t), left_t.max(right_t))
+        };
+        if enter > limit {
+            break;
+        }
+        let Ok(idx) = usize::try_from(i64::from(column) - i64::from(owner.rect.left)) else {
+            continue;
+        };
+        let height = visible_crest_height_at(&owner.cells, idx, ledge.max_height);
+        let crest_t = (ledge.y.saturating_sub(i32::from(height)) as f32 - prev.1) / dy;
+        if crest_t < 0.0 && enter <= 0.0 {
+            continue;
+        }
+
+        let hit = crest_t.max(enter);
+        // Cells own [column, column + 1). Leftward travel enters at the excluded
+        // edge, so arriving exactly at that edge on the final sample is a miss.
+        let within_column = if dx < 0.0 {
+            hit <= exit && (hit < 1.0 || hit > enter)
+        } else {
+            hit < exit
+        };
+        if hit <= limit && within_column {
+            return Some((hit, column));
+        }
+    }
+    None
 }
 
 fn visible_crest_height_at(cells: &[u8], idx: usize, max_height: u8) -> u8 {
