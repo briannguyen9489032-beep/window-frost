@@ -359,3 +359,6 @@ finally {
         Remove-Item -LiteralPath $tempDir -Recurse -Force
     }
 }
+
+# The last negative fixture leaves its child exit code in $LASTEXITCODE.
+exit 0
