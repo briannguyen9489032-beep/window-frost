@@ -7,11 +7,21 @@ use wf_core::{DepthLayer, WinterTheme};
 pub const SPRITE_SIZE: usize = 32;
 pub const SPRITE_COUNT: usize = 8;
 pub(crate) const HERO_SIZE: usize = 128;
+pub(crate) const HERO_MID_SIZE: usize = 64;
 
 pub type SpriteMask = [u8; SPRITE_SIZE * SPRITE_SIZE];
+pub(crate) type HeroSpriteMask = [u8; HERO_SIZE * HERO_SIZE];
+pub(crate) type HeroMidMask = [u8; HERO_MID_SIZE * HERO_MID_SIZE];
+
+struct HeroAtlas {
+    hi: Box<[HeroSpriteMask; 4]>,
+    mid: Box<[HeroMidMask; 4]>,
+    hi_max_uv_r_sq: [f32; 4],
+    mid_max_uv_r_sq: [f32; 4],
+}
 
 static SHARED_SPRITES: OnceLock<[SpriteMask; SPRITE_COUNT]> = OnceLock::new();
-static SHARED_HERO_CRYSTALS: OnceLock<[Vec<u8>; 4]> = OnceLock::new();
+static SHARED_HERO_ATLAS: OnceLock<HeroAtlas> = OnceLock::new();
 
 /// Builds 8 procedural 32x32 snowflake alpha masks.
 pub fn build_sprites() -> [SpriteMask; SPRITE_COUNT] {
@@ -74,6 +84,29 @@ pub(crate) fn build_sprite_halos(
     halos
 }
 
+/// Computes a square mask's rotation-invariant squared UV radius bound (including bilinear filter
+/// margin) so pixels outside the circle are guaranteed to sample zero alpha.
+pub(crate) fn compute_mask_max_uv_radius_sq(mask: &[u8], size: usize) -> f32 {
+    let center = (size as f32) * 0.5 - 0.5;
+    let mut max_r_sq = 0.0_f32;
+    for y in 0..size {
+        let dy = y as f32 - center;
+        let row = y * size;
+        for x in 0..size {
+            if mask[row + x] != 0 {
+                let dx = x as f32 - center;
+                let r_sq = dx * dx + dy * dy;
+                if r_sq > max_r_sq {
+                    max_r_sq = r_sq;
+                }
+            }
+        }
+    }
+    let r_with_margin = max_r_sq.sqrt() + 1.5;
+    let uv_r = r_with_margin / (size as f32);
+    (uv_r * uv_r).min(0.5)
+}
+
 /// Computes each sprite's rotation-invariant squared UV radius bound (including bilinear filter
 /// margin) so pixels outside the circle are guaranteed to sample zero alpha.
 pub(crate) fn compute_sprite_max_uv_radius_sq(
@@ -81,22 +114,7 @@ pub(crate) fn compute_sprite_max_uv_radius_sq(
 ) -> [f32; SPRITE_COUNT] {
     let mut bounds = [0.5_f32; SPRITE_COUNT];
     for (idx, sprite) in sprites.iter().enumerate() {
-        let mut max_r_sq = 0.0_f32;
-        for y in 0..SPRITE_SIZE {
-            let dy = y as f32 - 15.5;
-            for x in 0..SPRITE_SIZE {
-                if sprite[y * SPRITE_SIZE + x] != 0 {
-                    let dx = x as f32 - 15.5;
-                    let r_sq = dx * dx + dy * dy;
-                    if r_sq > max_r_sq {
-                        max_r_sq = r_sq;
-                    }
-                }
-            }
-        }
-        let r_with_margin = max_r_sq.sqrt() + 1.5;
-        let uv_r = r_with_margin / (SPRITE_SIZE as f32);
-        bounds[idx] = (uv_r * uv_r).min(0.5);
+        bounds[idx] = compute_mask_max_uv_radius_sq(sprite, SPRITE_SIZE);
     }
     bounds
 }
@@ -138,16 +156,78 @@ pub(crate) fn shared_sprites() -> &'static [SpriteMask; SPRITE_COUNT] {
     SHARED_SPRITES.get_or_init(build_sprites)
 }
 
-/// Returns a `128x128` high-resolution crystal mask for large crystal sprites (`1, 4, 5, 7`).
-pub(crate) fn hero_sprite_for_index(sprite_idx: usize) -> Option<&'static [u8]> {
-    let atlas = SHARED_HERO_CRYSTALS.get_or_init(build_hero_crystals);
+fn build_hero_atlas() -> HeroAtlas {
+    let heroes = build_hero_crystals();
+    let mut hi = Box::new([[0u8; HERO_SIZE * HERO_SIZE]; 4]);
+    let mut mid = Box::new([[0u8; HERO_MID_SIZE * HERO_MID_SIZE]; 4]);
+    let mut hi_max_uv_r_sq = [0.5_f32; 4];
+    let mut mid_max_uv_r_sq = [0.5_f32; 4];
+
+    for (i, src) in heroes.iter().enumerate() {
+        let len = hi[i].len().min(src.len());
+        hi[i][..len].copy_from_slice(&src[..len]);
+        hi_max_uv_r_sq[i] = compute_mask_max_uv_radius_sq(&hi[i], HERO_SIZE);
+
+        let dst = &mut mid[i];
+        for y in 0..HERO_MID_SIZE {
+            let sy0 = (y * 2) * HERO_SIZE;
+            let sy1 = sy0 + HERO_SIZE;
+            let dy = y * HERO_MID_SIZE;
+            for x in 0..HERO_MID_SIZE {
+                let sx = x * 2;
+                let sum = u16::from(hi[i][sy0 + sx])
+                    + u16::from(hi[i][sy0 + sx + 1])
+                    + u16::from(hi[i][sy1 + sx])
+                    + u16::from(hi[i][sy1 + sx + 1]);
+                dst[dy + x] = ((sum + 2) >> 2) as u8;
+            }
+        }
+        dst[0] = 0;
+        dst[HERO_MID_SIZE - 1] = 0;
+        dst[(HERO_MID_SIZE - 1) * HERO_MID_SIZE] = 0;
+        dst[HERO_MID_SIZE * HERO_MID_SIZE - 1] = 0;
+        mid_max_uv_r_sq[i] = compute_mask_max_uv_radius_sq(dst, HERO_MID_SIZE);
+    }
+
+    HeroAtlas {
+        hi,
+        mid,
+        hi_max_uv_r_sq,
+        mid_max_uv_r_sq,
+    }
+}
+
+#[inline]
+const fn hero_slot_for_index(sprite_idx: usize) -> Option<usize> {
     match sprite_idx {
-        1 => Some(&atlas[0]),
-        4 => Some(&atlas[1]),
-        5 => Some(&atlas[2]),
-        7 => Some(&atlas[3]),
+        1 => Some(0),
+        4 => Some(1),
+        5 => Some(2),
+        7 => Some(3),
         _ => None,
     }
+}
+
+/// Returns a `128x128` high-resolution crystal mask for large crystal sprites (`1, 4, 5, 7`).
+#[cfg(test)]
+pub(crate) fn hero_sprite_for_index(sprite_idx: usize) -> Option<&'static [u8]> {
+    let slot = hero_slot_for_index(sprite_idx)?;
+    let atlas = SHARED_HERO_ATLAS.get_or_init(build_hero_atlas);
+    Some(&atlas.hi[slot][..])
+}
+
+/// Returns a `128x128` high-resolution crystal mask and its tight squared UV bound.
+pub(crate) fn hero_hi_for_index(sprite_idx: usize) -> Option<(&'static HeroSpriteMask, f32)> {
+    let slot = hero_slot_for_index(sprite_idx)?;
+    let atlas = SHARED_HERO_ATLAS.get_or_init(build_hero_atlas);
+    Some((&atlas.hi[slot], atlas.hi_max_uv_r_sq[slot]))
+}
+
+/// Returns a `64x64` mip-mapped crystal mask and its tight squared UV bound.
+pub(crate) fn hero_mid_for_index(sprite_idx: usize) -> Option<(&'static HeroMidMask, f32)> {
+    let slot = hero_slot_for_index(sprite_idx)?;
+    let atlas = SHARED_HERO_ATLAS.get_or_init(build_hero_atlas);
+    Some((&atlas.mid[slot], atlas.mid_max_uv_r_sq[slot]))
 }
 
 /// Returns a theme- and depth-tinted `(B, G, R)` color for a snowflake sprite.
@@ -223,6 +303,7 @@ pub(crate) fn sample_sprite_bilinear_texel(sprite: &SpriteMask, sx: f32, sy: f32
 }
 
 /// Samples a square `size x size` alpha mask with 16.16 fixed-point texel coordinates.
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn sample_mask_bilinear_fp16(sprite: &[u8], size: usize, sx_fp: i32, sy_fp: i32) -> u8 {
     let x0 = (sx_fp >> 16) as isize;
@@ -261,41 +342,107 @@ pub(crate) fn sample_mask_bilinear_fp16(sprite: &[u8], size: usize, sx_fp: i32, 
     }
 }
 
+/// Samples a compile-time power-of-two square alpha mask (`SIZE = 1 << SHIFT`, `LEN = SIZE * SIZE`)
+/// with 16.16 fixed-point texel coordinates, zero bounds checks on the interior path, and a
+/// sparse-texel early out.
+#[inline(always)]
+pub(crate) fn sample_pow2_bilinear_fp16<const SHIFT: u32, const SIZE: usize, const LEN: usize>(
+    sprite: &[u8; LEN],
+    sx_fp: i32,
+    sy_fp: i32,
+) -> u8 {
+    const {
+        assert!(SIZE == (1usize << SHIFT) && LEN == SIZE * SIZE);
+    }
+    let x0_u = (sx_fp >> 16) as u32;
+    let y0_u = (sy_fp >> 16) as u32;
+    if x0_u < (SIZE as u32 - 1) && y0_u < (SIZE as u32 - 1) {
+        let row0 = ((y0_u as usize) << SHIFT) | (x0_u as usize);
+        let row1 = row0 + SIZE;
+        let c00 = sprite[row0];
+        let c10 = sprite[row0 + 1];
+        let c01 = sprite[row1];
+        let c11 = sprite[row1 + 1];
+        if (c00 | c10 | c01 | c11) == 0 {
+            return 0;
+        }
+        let fx = ((sx_fp >> 8) & 0xFF) as u32;
+        let fy = ((sy_fp >> 8) & 0xFF) as u32;
+        let inv_fx = 256 - fx;
+        let inv_fy = 256 - fy;
+        let top = u32::from(c00) * inv_fx + u32::from(c10) * fx;
+        let bot = u32::from(c01) * inv_fx + u32::from(c11) * fx;
+        ((top * inv_fy + bot * fy + 32_768) >> 16) as u8
+    } else {
+        let x0 = (sx_fp >> 16) as isize;
+        let y0 = (sy_fp >> 16) as isize;
+        if x0 >= -1 && y0 >= -1 && x0 < SIZE as isize && y0 < SIZE as isize {
+            let fx = ((sx_fp >> 8) & 0xFF) as u32;
+            let fy = ((sy_fp >> 8) & 0xFF) as u32;
+            let inv_fx = 256 - fx;
+            let inv_fy = 256 - fy;
+            let sample = |x: isize, y: isize| -> u32 {
+                if x < 0 || y < 0 || x >= SIZE as isize || y >= SIZE as isize {
+                    0
+                } else {
+                    u32::from(sprite[((y as usize) << SHIFT) | (x as usize)])
+                }
+            };
+            let top = sample(x0, y0) * inv_fx + sample(x0 + 1, y0) * fx;
+            let bot = sample(x0, y0 + 1) * inv_fx + sample(x0 + 1, y0 + 1) * fx;
+            ((top * inv_fy + bot * fy + 32_768) >> 16) as u8
+        } else {
+            0
+        }
+    }
+}
+
 /// Samples a `32x32` alpha mask with 16.16 fixed-point texel coordinates.
 #[inline(always)]
 pub(crate) fn sample_sprite_bilinear_fp16(sprite: &SpriteMask, sx_fp: i32, sy_fp: i32) -> u8 {
-    sample_mask_bilinear_fp16(sprite, SPRITE_SIZE, sx_fp, sy_fp)
+    sample_pow2_bilinear_fp16::<5, SPRITE_SIZE, { SPRITE_SIZE * SPRITE_SIZE }>(sprite, sx_fp, sy_fp)
 }
 
 /// Precomputes bit-identical vertical bilinear sums across row `y0 = sy_fp >> 16` for unrotated
-/// (`sin_a == 0`) horizontal scans (`out[x + 1]` stores `top[x]*inv_fy + bot[x]*fy` for `x = -1..=32`).
+/// (`sin_a == 0`) horizontal scans on a power-of-two fixed-size mask (`out.len() >= SIZE + 2`).
 #[inline]
-pub(crate) fn precompute_unrotated_row_v(
-    sprite: &SpriteMask,
+pub(crate) fn precompute_unrotated_row_v_pow2<
+    const SHIFT: u32,
+    const SIZE: usize,
+    const LEN: usize,
+>(
+    sprite: &[u8; LEN],
     sy_fp: i32,
-    out: &mut [u32; SPRITE_SIZE + 2],
+    out: &mut [u32],
 ) -> bool {
+    const {
+        assert!(SIZE == (1usize << SHIFT) && LEN == SIZE * SIZE);
+    }
+    if out.len() < SIZE + 2 {
+        return false;
+    }
     let y0 = (sy_fp >> 16) as isize;
-    if y0 < -1 || y0 >= SPRITE_SIZE as isize {
+    if y0 < -1 || y0 >= SIZE as isize {
         return false;
     }
     let fy = ((sy_fp >> 8) & 0xFF) as u32;
     let inv_fy = 256 - fy;
+    let out = &mut out[..SIZE + 2];
     out[0] = 0;
-    out[SPRITE_SIZE + 1] = 0;
-    if y0 >= 0 && (y0 + 1) < SPRITE_SIZE as isize {
-        let row0 = (y0 as usize) * SPRITE_SIZE;
-        let row1 = row0 + SPRITE_SIZE;
-        for x in 0..SPRITE_SIZE {
+    out[SIZE + 1] = 0;
+    if y0 >= 0 && (y0 + 1) < SIZE as isize {
+        let row0 = (y0 as usize) << SHIFT;
+        let row1 = row0 + SIZE;
+        for x in 0..SIZE {
             out[x + 1] = u32::from(sprite[row0 + x]) * inv_fy + u32::from(sprite[row1 + x]) * fy;
         }
     } else if y0 == -1 {
-        for x in 0..SPRITE_SIZE {
+        for x in 0..SIZE {
             out[x + 1] = u32::from(sprite[x]) * fy;
         }
     } else {
-        let row0 = (SPRITE_SIZE - 1) * SPRITE_SIZE;
-        for x in 0..SPRITE_SIZE {
+        let row0 = (SIZE - 1) << SHIFT;
+        for x in 0..SIZE {
             out[x + 1] = u32::from(sprite[row0 + x]) * inv_fy;
         }
     }
@@ -303,17 +450,42 @@ pub(crate) fn precompute_unrotated_row_v(
 }
 
 /// Completes the horizontal bilinear pass from a scanline table filled by
-/// [`precompute_unrotated_row_v`], matching [`sample_sprite_bilinear_fp16`] bit-for-bit.
+/// [`precompute_unrotated_row_v_pow2`], matching [`sample_pow2_bilinear_fp16`] bit-for-bit.
 #[inline(always)]
-pub(crate) fn sample_unrotated_col_v(row_v: &[u32; SPRITE_SIZE + 2], sx_fp: i32) -> u8 {
+pub(crate) fn sample_unrotated_col_v_pow2<const SIZE: usize>(row_v: &[u32], sx_fp: i32) -> u8 {
     let x0 = (sx_fp >> 16) as isize;
-    if x0 < -1 || x0 >= SPRITE_SIZE as isize {
+    if x0 < -1 || x0 >= SIZE as isize {
+        return 0;
+    }
+    let idx = (x0 + 1) as usize;
+    if idx + 1 >= row_v.len() {
         return 0;
     }
     let fx = ((sx_fp >> 8) & 0xFF) as u32;
     let inv_fx = 256 - fx;
-    let idx = (x0 + 1) as usize;
     ((row_v[idx] * inv_fx + row_v[idx + 1] * fx + 32_768) >> 16) as u8
+}
+
+/// Precomputes bit-identical vertical bilinear sums across row `y0 = sy_fp >> 16` for unrotated
+/// (`sin_a == 0`) horizontal scans (`out[x + 1]` stores `top[x]*inv_fy + bot[x]*fy` for `x = -1..=32`).
+#[cfg(test)]
+#[inline]
+pub(crate) fn precompute_unrotated_row_v(
+    sprite: &SpriteMask,
+    sy_fp: i32,
+    out: &mut [u32; SPRITE_SIZE + 2],
+) -> bool {
+    precompute_unrotated_row_v_pow2::<5, SPRITE_SIZE, { SPRITE_SIZE * SPRITE_SIZE }>(
+        sprite, sy_fp, out,
+    )
+}
+
+/// Completes the horizontal bilinear pass from a scanline table filled by
+/// [`precompute_unrotated_row_v`], matching [`sample_sprite_bilinear_fp16`] bit-for-bit.
+#[cfg(test)]
+#[inline(always)]
+pub(crate) fn sample_unrotated_col_v(row_v: &[u32; SPRITE_SIZE + 2], sx_fp: i32) -> u8 {
+    sample_unrotated_col_v_pow2::<SPRITE_SIZE>(row_v, sx_fp)
 }
 
 /// Samples a `32x32` alpha mask with bilinear interpolation in normalized `[0, 1)` UV space.
@@ -1042,5 +1214,72 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn sample_pow2_bilinear_fp16_matches_generic_across_32_64_and_128() {
+        use super::{
+            HERO_MID_SIZE, HERO_SIZE, SPRITE_SIZE, hero_hi_for_index, hero_mid_for_index,
+            sample_mask_bilinear_fp16, sample_pow2_bilinear_fp16, shared_sprites,
+        };
+
+        let sprite32 = &shared_sprites()[4];
+        let (hero64, _) = hero_mid_for_index(4).expect("hero mid mask for sprite 4");
+        let (hero128, _) = hero_hi_for_index(4).expect("hero hi mask for sprite 4");
+
+        let coords = [
+            -120_000, -65_536, -32_768, -1, 0, 1, 32_768, 65_536, 98_304, 1_015_808, 2_031_616,
+            2_097_152, 4_128_768, 4_194_304, 8_323_072, 8_388_608, 9_000_000,
+        ];
+        for &sy in &coords {
+            for &sx in &coords {
+                assert_eq!(
+                    sample_pow2_bilinear_fp16::<5, SPRITE_SIZE, { SPRITE_SIZE * SPRITE_SIZE }>(
+                        sprite32, sx, sy
+                    ),
+                    sample_mask_bilinear_fp16(sprite32, SPRITE_SIZE, sx, sy),
+                    "32x32 mismatch at ({sx}, {sy})"
+                );
+                assert_eq!(
+                    sample_pow2_bilinear_fp16::<6, HERO_MID_SIZE, { HERO_MID_SIZE * HERO_MID_SIZE }>(
+                        hero64, sx, sy
+                    ),
+                    sample_mask_bilinear_fp16(hero64, HERO_MID_SIZE, sx, sy),
+                    "64x64 mismatch at ({sx}, {sy})"
+                );
+                assert_eq!(
+                    sample_pow2_bilinear_fp16::<7, HERO_SIZE, { HERO_SIZE * HERO_SIZE }>(
+                        hero128, sx, sy
+                    ),
+                    sample_mask_bilinear_fp16(hero128, HERO_SIZE, sx, sy),
+                    "128x128 mismatch at ({sx}, {sy})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hero_mid_64_mips_and_bounds_are_valid() {
+        use super::{HERO_MID_SIZE, hero_hi_for_index, hero_mid_for_index};
+
+        for idx in [1usize, 4, 5, 7] {
+            let (hi, hi_r_sq) = hero_hi_for_index(idx).expect("hero hi");
+            let (mid, mid_r_sq) = hero_mid_for_index(idx).expect("hero mid");
+            assert!(hi_r_sq > 0.0 && hi_r_sq <= 0.5);
+            assert!(mid_r_sq > 0.0 && mid_r_sq <= 0.5);
+            assert_eq!(mid[0], 0);
+            assert_eq!(mid[HERO_MID_SIZE - 1], 0);
+            assert_eq!(mid[(HERO_MID_SIZE - 1) * HERO_MID_SIZE], 0);
+            assert_eq!(mid[HERO_MID_SIZE * HERO_MID_SIZE - 1], 0);
+            let center_sum: u32 = ((HERO_MID_SIZE / 2 - 4)..(HERO_MID_SIZE / 2 + 4))
+                .flat_map(|y| {
+                    ((HERO_MID_SIZE / 2 - 4)..(HERO_MID_SIZE / 2 + 4))
+                        .map(move |x| u32::from(mid[y * HERO_MID_SIZE + x]))
+                })
+                .sum();
+            assert!(center_sum > 2_000 && !hi.is_empty());
+        }
+        assert!(hero_mid_for_index(0).is_none());
+        assert!(hero_hi_for_index(2).is_none());
     }
 }

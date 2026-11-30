@@ -1088,22 +1088,22 @@ struct SnowballGeom {
 }
 
 #[inline]
-fn snowball_grid_hash(seed: u64, gx: i64, gy: i64) -> f64 {
+fn snowball_grid_hash(seed: u64, gx: i64, gy: i64) -> f32 {
     let mut z = seed
         ^ (gx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ (gy as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^= z >> 31;
-    ((z & 0xFFFF) as f64 / 65_535.0) * 2.0 - 1.0
+    ((z & 0xFFFF) as f32 / 65_535.0) * 2.0 - 1.0
 }
 
 #[inline]
-fn snowball_value_noise(seed: u64, x: f64, y: f64) -> f64 {
+fn snowball_value_noise(seed: u64, x: f32, y: f32) -> f32 {
     let gx = x.floor() as i64;
     let gy = y.floor() as i64;
-    let fx = x - (gx as f64);
-    let fy = y - (gy as f64);
+    let fx = x - (gx as f32);
+    let fy = y - (gy as f32);
     let sx = fx * fx * (3.0 - 2.0 * fx);
     let sy = fy * fy * (3.0 - 2.0 * fy);
 
@@ -1212,12 +1212,24 @@ fn draw_shaded_snowball(canvas: &mut Canvas<'_, '_>, spec: &SnowballDrawSpec) {
     let ly_dir = -0.62;
     let lz_dir = 0.587;
     let min_r = rx.min(ry).max(0.5);
+    let inv_rx = 1.0 / rx;
+    let inv_ry = 1.0 / ry;
+    let outer_r = 1.038 + 0.55 / min_r;
+    let outer_r2 = outer_r * outer_r;
+    let inner_r = (0.955 - 0.55 / min_r).max(0.0);
+    let inner_r2 = inner_r * inner_r;
     let (p1, p2, p3) = snowball_phase_params(seed);
     let (spin_sin, spin_cos) = if spin_rad.abs() > 1e-6 {
         spin_rad.sin_cos()
     } else {
         (0.0, 1.0)
     };
+    let inv_rx_f32 = inv_rx as f32;
+    let spin_cos_f32 = spin_cos as f32;
+    let spin_sin_f32 = spin_sin as f32;
+    let dsnx_dx = inv_rx_f32 * spin_cos_f32;
+    let dsny_dx = -inv_rx_f32 * spin_sin_f32;
+    let alpha_f32 = alpha_scale as f32;
 
     for ly in y0..y1 {
         let py = f64::from(ly) + 0.5;
@@ -1225,55 +1237,82 @@ fn draw_shaded_snowball(canvas: &mut Canvas<'_, '_>, spec: &SnowballDrawSpec) {
             continue;
         }
         let dy = py - cy;
-        for lx in x0..x1 {
-            let dx = (f64::from(lx) + 0.5) - cx;
-            let nx = dx / rx;
-            let ny = dy / ry;
-            let r2 = nx * nx + ny * ny;
-            let radial = r2.sqrt();
-            let theta = ny.atan2(nx) - spin_rad;
-            let edge_bump = 0.022 * (theta * 5.0 + p1).sin()
-                + 0.015 * (theta * 9.0 - p2).cos()
-                + 0.009 * (theta * 13.0 + p3).sin();
-            let eff_r = (1.0 + edge_bump).clamp(0.955, 1.038);
-            let cov = ((eff_r - radial) * min_r + 0.5).clamp(0.0, 1.0);
-            if cov <= 0.0 {
-                continue;
+        let ny = dy * inv_ry;
+        let ny2 = ny * ny;
+        let max_nx_sq = outer_r2 - ny2;
+        if max_nx_sq <= 0.0 {
+            continue;
+        }
+        let half_dx = max_nx_sq.sqrt() * rx + 1.0;
+        let row_x0 = (cx - half_dx).floor().max(f64::from(x0)) as i32;
+        let row_x1 = (cx + half_dx).ceil().min(f64::from(x1)) as i32;
+        if row_x0 >= row_x1 {
+            continue;
+        }
+
+        let ny_f32 = ny as f32;
+        let nx_start_f32 = (((f64::from(row_x0) + 0.5) - cx) * inv_rx) as f32;
+        let mut snx = nx_start_f32 * spin_cos_f32 + ny_f32 * spin_sin_f32;
+        let mut sny = -nx_start_f32 * spin_sin_f32 + ny_f32 * spin_cos_f32;
+
+        for lx in row_x0..row_x1 {
+            let nx = ((f64::from(lx) + 0.5) - cx) * inv_rx;
+            let r2 = nx * nx + ny2;
+            if r2 < outer_r2 {
+                let (cov, nz) = if r2 < inner_r2 {
+                    (1.0, (1.0 - r2).max(0.0).sqrt())
+                } else {
+                    let radial = r2.sqrt();
+                    let theta = ny.atan2(nx) - spin_rad;
+                    let edge_bump = 0.022 * (theta * 5.0 + p1).sin()
+                        + 0.015 * (theta * 9.0 - p2).cos()
+                        + 0.009 * (theta * 13.0 + p3).sin();
+                    let eff_r = (1.0 + edge_bump).clamp(0.955, 1.038);
+                    let cov = ((eff_r - radial) * min_r + 0.5).clamp(0.0, 1.0);
+                    let nz = (eff_r * eff_r - r2).max(0.0).sqrt();
+                    (cov, nz)
+                };
+
+                if cov > 0.0 {
+                    let base_ndotl =
+                        (nx * lx_dir + ny * ly_dir + nz * lz_dir).clamp(0.0, 1.0) as f32;
+                    let broad_bump = snowball_value_noise(seed, snx * 4.2 + 8.0, sny * 4.2 + 8.0);
+                    let fine_grain = snowball_value_noise(
+                        seed ^ 0x517C_C1B7_2722_0A95,
+                        snx * 10.5 + 16.0,
+                        sny * 10.5 + 16.0,
+                    );
+                    let grain = (broad_bump * 0.64 + fine_grain * 0.36).clamp(-1.0, 1.0);
+                    let ndotl = (base_ndotl + grain * 0.16).clamp(0.0, 1.0);
+                    let shade = (0.28 + 0.72 * ndotl).clamp(0.0, 1.0);
+                    let nz_f32 = nz as f32;
+                    let rim = if nz_f32 < 0.36 {
+                        (0.36 - nz_f32) / 0.36
+                    } else {
+                        0.0
+                    };
+                    let sparkle = if ndotl > 0.60 && fine_grain > 0.70 {
+                        14.0_f32
+                    } else {
+                        0.0_f32
+                    };
+
+                    let r = (206.0 + 49.0 * shade - 24.0 * rim + grain * 11.0 + sparkle)
+                        .clamp(0.0, 255.0)
+                        .round() as u8;
+                    let g = (221.0 + 34.0 * shade - 17.0 * rim + grain * 8.5 + sparkle)
+                        .clamp(0.0, 255.0)
+                        .round() as u8;
+                    let b = (241.0 + 14.0 * shade - 6.0 * rim + grain * 4.0 + sparkle * 0.5)
+                        .clamp(0.0, 255.0)
+                        .round() as u8;
+                    let src_a = ((cov as f32) * alpha_f32 * 255.0).clamp(0.0, 255.0).round() as u8;
+                    canvas.blend(lx, ly, b, g, r, src_a);
+                }
             }
 
-            let nz = (eff_r * eff_r - r2).max(0.0).sqrt();
-            let base_ndotl = (nx * lx_dir + ny * ly_dir + nz * lz_dir).clamp(0.0, 1.0);
-
-            // Rotate normalized coords by spin and sample non-repeating 2-octave value noise.
-            let snx = nx * spin_cos + ny * spin_sin;
-            let sny = -nx * spin_sin + ny * spin_cos;
-            let broad_bump = snowball_value_noise(seed, snx * 4.2 + 8.0, sny * 4.2 + 8.0);
-            let fine_grain = snowball_value_noise(
-                seed ^ 0x517C_C1B7_2722_0A95,
-                snx * 10.5 + 16.0,
-                sny * 10.5 + 16.0,
-            );
-            let grain = (broad_bump * 0.64 + fine_grain * 0.36).clamp(-1.0, 1.0);
-            let ndotl = (base_ndotl + grain * 0.16).clamp(0.0, 1.0);
-            let shade = (0.28 + 0.72 * ndotl).clamp(0.0, 1.0);
-            let rim = if nz < 0.36 { (0.36 - nz) / 0.36 } else { 0.0 };
-            let sparkle = if ndotl > 0.60 && fine_grain > 0.70 {
-                14.0
-            } else {
-                0.0
-            };
-
-            let r = (206.0 + 49.0 * shade - 24.0 * rim + grain * 11.0 + sparkle)
-                .clamp(0.0, 255.0)
-                .round() as u8;
-            let g = (221.0 + 34.0 * shade - 17.0 * rim + grain * 8.5 + sparkle)
-                .clamp(0.0, 255.0)
-                .round() as u8;
-            let b = (241.0 + 14.0 * shade - 6.0 * rim + grain * 4.0 + sparkle * 0.5)
-                .clamp(0.0, 255.0)
-                .round() as u8;
-            let src_a = (cov * alpha_scale * 255.0).clamp(0.0, 255.0).round() as u8;
-            canvas.blend(lx, ly, b, g, r, src_a);
+            snx += dsnx_dx;
+            sny += dsny_dx;
         }
     }
 }

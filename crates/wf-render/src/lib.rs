@@ -8,10 +8,10 @@ mod sprites;
 pub mod toy;
 
 use sprites::{
-    HERO_SIZE, SPRITE_COUNT, SPRITE_SIZE, SpriteMask, build_sprite_halos, build_sprites,
-    compute_sprite_max_uv_radius_sq, flake_halo_bgr, flake_shade_bgr, flake_tint_bgr,
-    hero_sprite_for_index, precompute_unrotated_row_v, sample_mask_bilinear_fp16,
-    sample_sprite_bilinear_fp16, sample_unrotated_col_v,
+    HERO_MID_SIZE, HERO_SIZE, SPRITE_COUNT, SPRITE_SIZE, SpriteMask, build_sprite_halos,
+    build_sprites, compute_sprite_max_uv_radius_sq, flake_halo_bgr, flake_shade_bgr,
+    flake_tint_bgr, hero_hi_for_index, hero_mid_for_index, precompute_unrotated_row_v_pow2,
+    sample_pow2_bilinear_fp16, sample_sprite_bilinear_fp16, sample_unrotated_col_v_pow2,
 };
 use wf_core::{
     BgraTarget, DepthLayer, DirtyRegionState, Flake, Frame, Rasterizer, Rect, WinterTheme,
@@ -192,20 +192,7 @@ impl SoftwareRasterizer {
         }
 
         let sprite_idx = (flake.sprite as usize) % SPRITE_COUNT;
-        let hero_mask = if r >= 6.5 {
-            hero_sprite_for_index(sprite_idx)
-        } else {
-            None
-        };
         let sprite = &self.sprites[sprite_idx];
-        let (fill_mask_slice, fill_dim) =
-            hero_mask.map_or((&sprite[..], SPRITE_SIZE), |m| (m, HERO_SIZE));
-        let fill_center = (fill_dim as f32) * 0.5 - 0.5;
-        let fill_r_sq = if hero_mask.is_some() {
-            0.49 * 0.49
-        } else {
-            self.sprite_max_uv_r_sq[sprite_idx]
-        };
         let halo_r_sq = self.halo_max_uv_r_sq[sprite_idx];
         let diam = (2.0 * r) as f32;
         let outer_diam = (2.0 * r_outer) as f32;
@@ -213,7 +200,7 @@ impl SoftwareRasterizer {
         let (tint_b, tint_g, tint_r) = flake_tint_bgr(theme, flake.depth, flake.sprite);
         let is_ethereal_hero = r >= 8.5 && flake.alpha <= 170;
         let (shade_b, shade_g, shade_r) = if is_ethereal_hero && theme != WinterTheme::CozyHearth {
-            (252, 244, 236)
+            (236, 212, 184)
         } else {
             flake_shade_bgr(theme, flake.depth)
         };
@@ -229,7 +216,7 @@ impl SoftwareRasterizer {
             flake.alpha
         };
         let shadow_weight: u32 = if is_ethereal_hero {
-            40
+            92
         } else {
             match flake.depth {
                 DepthLayer::Near => 124,
@@ -243,7 +230,6 @@ impl SoftwareRasterizer {
         let cx_f32 = local_cx as f32;
         let cy_f32 = local_cy as f32;
         let inv_diam = (1.0 / (2.0 * r)) as f32;
-        let tex_scale = (fill_dim as f32) * inv_diam;
         let outer_inv_diam = (1.0 / (2.0 * r_outer)) as f32;
         let outer_tex_scale = (SPRITE_SIZE as f32) * outer_inv_diam;
 
@@ -252,24 +238,18 @@ impl SoftwareRasterizer {
         } else {
             (0.0f32, 1.0f32)
         };
-        let dtx_dx_fp = (cos_a * tex_scale * 65536.0) as i32;
-        let dty_dx_fp = (sin_a * tex_scale * 65536.0) as i32;
-        let odtx_dx_fp = (cos_a * outer_tex_scale * 65536.0) as i32;
-        let odty_dx_fp = (sin_a * outer_tex_scale * 65536.0) as i32;
 
         let sdx_f32 = shadow_dx as f32;
         let sdy_f32 = shadow_dy as f32;
-        let sdx_inv = sdx_f32 * inv_diam;
         let sdy_inv = sdy_f32 * inv_diam;
         let sdy_outer_inv = sdy_f32 * outer_inv_diam;
-
-        let sh_dtx_fp = (((-sdx_f32 * cos_a + sdy_f32 * sin_a) * tex_scale) * 65536.0) as i32;
-        let sh_dty_fp = (((-sdx_f32 * sin_a - sdy_f32 * cos_a) * tex_scale) * 65536.0) as i32;
 
         let start_x = cx0 as f32 + 0.5;
         let start_du = (start_x - cx_f32) * inv_diam;
         let start_du_outer = (start_x - sdx_f32 - cx_f32) * outer_inv_diam;
         let dir_dt_dx_fp = (0.65 * inv_diam * 65536.0) as i32;
+
+        let (fill_x0, fill_x1) = horizontal_domain_bounds(cx_f32, r as f32, inv_diam, cx0, cx1);
 
         let tb_u32 = u32::from(tint_b);
         let tg_u32 = u32::from(tint_g);
@@ -278,242 +258,179 @@ impl SoftwareRasterizer {
         let sg_u32 = u32::from(shade_g);
         let sr_u32 = u32::from(shade_r);
 
+        if !use_halo_shadow {
+            let (sh_x0, sh_x1) =
+                horizontal_domain_bounds(cx_f32 + sdx_f32, r as f32, inv_diam, cx0, cx1);
+            let params = FlakeDirectParams {
+                cx0,
+                cy0,
+                cx1,
+                cy1,
+                cx_f32,
+                cy_f32,
+                inv_diam,
+                diam,
+                sin_a,
+                cos_a,
+                sdx_f32,
+                sdy_f32,
+                sdy_inv,
+                fill_x0,
+                fill_x1,
+                sh_x0,
+                sh_x1,
+                start_du,
+                dir_dt_dx_fp,
+                eff_alpha_u32,
+                eff_alpha_u16,
+                shadow_weight,
+                halo_bgr: [hb, hg, hr],
+                tint_bgr: [tb_u32, tg_u32, tr_u32],
+                shade_bgr: [sb_u32, sg_u32, sr_u32],
+            };
+            if r >= 12.0
+                && let Some((hero_hi, hero_r_sq)) = hero_hi_for_index(sprite_idx)
+            {
+                if sin_a == 0.0 {
+                    draw_flake_unrotated_rows::<
+                        7,
+                        HERO_SIZE,
+                        { HERO_SIZE * HERO_SIZE },
+                        { HERO_SIZE + 2 },
+                    >(hero_hi, hero_r_sq, &params, target);
+                } else {
+                    draw_flake_rotated_rows::<7, HERO_SIZE, { HERO_SIZE * HERO_SIZE }>(
+                        hero_hi, hero_r_sq, &params, target,
+                    );
+                }
+            } else if r >= 6.5
+                && let Some((hero_mid, hero_r_sq)) = hero_mid_for_index(sprite_idx)
+            {
+                if sin_a == 0.0 {
+                    draw_flake_unrotated_rows::<
+                        6,
+                        HERO_MID_SIZE,
+                        { HERO_MID_SIZE * HERO_MID_SIZE },
+                        { HERO_MID_SIZE + 2 },
+                    >(hero_mid, hero_r_sq, &params, target);
+                } else {
+                    draw_flake_rotated_rows::<6, HERO_MID_SIZE, { HERO_MID_SIZE * HERO_MID_SIZE }>(
+                        hero_mid, hero_r_sq, &params, target,
+                    );
+                }
+            } else if sin_a == 0.0 {
+                draw_flake_unrotated_rows::<
+                    5,
+                    SPRITE_SIZE,
+                    { SPRITE_SIZE * SPRITE_SIZE },
+                    { SPRITE_SIZE + 2 },
+                >(sprite, self.sprite_max_uv_r_sq[sprite_idx], &params, target);
+            } else {
+                draw_flake_rotated_rows::<5, SPRITE_SIZE, { SPRITE_SIZE * SPRITE_SIZE }>(
+                    sprite,
+                    self.sprite_max_uv_r_sq[sprite_idx],
+                    &params,
+                    target,
+                );
+            }
+            return;
+        }
+
+        let fill_r_sq = self.sprite_max_uv_r_sq[sprite_idx];
+        let tex_scale = (SPRITE_SIZE as f32) * inv_diam;
+        let dtx_dx_fp = (cos_a * tex_scale * 65536.0) as i32;
+        let dty_dx_fp = (sin_a * tex_scale * 65536.0) as i32;
+        let odtx_dx_fp = (cos_a * outer_tex_scale * 65536.0) as i32;
+        let odty_dx_fp = (sin_a * outer_tex_scale * 65536.0) as i32;
+        let (sh_x0, sh_x1) =
+            horizontal_domain_bounds(cx_f32 + sdx_f32, r_outer as f32, outer_inv_diam, cx0, cx1);
+
         for ly in cy0..cy1 {
             let py = ly as f32 + 0.5;
             let dv_fill = (py - cy_f32) * inv_diam;
             let fill_row_in = (-0.5..0.5).contains(&dv_fill);
-
             let row_offset = (ly as usize) * target.stride;
 
-            if !use_halo_shadow {
-                let dv_sh = dv_fill - sdy_inv;
-                let sh_row_in = (-0.5..0.5).contains(&dv_sh);
-                if !fill_row_in && !sh_row_in {
-                    continue;
-                }
-                let mut fx0 = f32::INFINITY;
-                let mut fx1 = f32::NEG_INFINITY;
-                if fill_row_in && dv_fill * dv_fill < fill_r_sq {
-                    let half_x = (fill_r_sq - dv_fill * dv_fill).sqrt() * diam + 1.0;
-                    fx0 = fx0.min(cx_f32 - half_x);
-                    fx1 = fx1.max(cx_f32 + half_x);
-                }
-                if sh_row_in && dv_sh * dv_sh < fill_r_sq {
-                    let half_x = (fill_r_sq - dv_sh * dv_sh).sqrt() * diam + 1.0;
-                    let sh_cx = cx_f32 + sdx_f32;
-                    fx0 = fx0.min(sh_cx - half_x);
-                    fx1 = fx1.max(sh_cx + half_x);
-                }
-                if fx1 <= fx0 {
-                    continue;
-                }
-                let row_x0 = (fx0.floor() as i32).clamp(cx0, cx1);
-                let row_x1 = (fx1.ceil() as i32).clamp(cx0, cx1);
-                if row_x0 >= row_x1 {
-                    continue;
-                }
-                let skip = row_x0 - cx0;
-                let mut du_fill = start_du + (skip as f32) * inv_diam;
-                let mut tx_fp = (((start_du * cos_a - dv_fill * sin_a) * (fill_dim as f32)
-                    + fill_center)
+            let dv_sh_outer = (py - cy_f32) * outer_inv_diam - sdy_outer_inv;
+            let sh_row_in = (-0.5..0.5).contains(&dv_sh_outer);
+            let mut fx0 = f32::INFINITY;
+            let mut fx1 = f32::NEG_INFINITY;
+            if fill_row_in && dv_fill * dv_fill < fill_r_sq {
+                let half_x = (fill_r_sq - dv_fill * dv_fill).sqrt() * diam + 1.0;
+                fx0 = fx0.min(cx_f32 - half_x);
+                fx1 = fx1.max(cx_f32 + half_x);
+            }
+            if sh_row_in && dv_sh_outer * dv_sh_outer < halo_r_sq {
+                let half_x = (halo_r_sq - dv_sh_outer * dv_sh_outer).sqrt() * outer_diam + 1.0;
+                let sh_cx = cx_f32 + sdx_f32;
+                fx0 = fx0.min(sh_cx - half_x);
+                fx1 = fx1.max(sh_cx + half_x);
+            }
+            if fx1 <= fx0 {
+                continue;
+            }
+            let row_x0 = (fx0.floor() as i32).clamp(cx0, cx1);
+            let row_x1 = (fx1.ceil() as i32).clamp(cx0, cx1);
+            if row_x0 >= row_x1 {
+                continue;
+            }
+            let skip = row_x0 - cx0;
+            let mut tx_fp = (((start_du * cos_a - dv_fill * sin_a) * (SPRITE_SIZE as f32) + 15.5)
+                * 65536.0) as i32;
+            let mut ty_fp = (((start_du * sin_a + dv_fill * cos_a) * (SPRITE_SIZE as f32) + 15.5)
+                * 65536.0) as i32;
+            let mut dir_t_fp = ((start_du * 0.65 + dv_fill * 0.95 + 0.5) * 65536.0) as i32;
+            let mut otx_fp =
+                (((start_du_outer * cos_a - dv_sh_outer * sin_a) * (SPRITE_SIZE as f32) + 15.5)
                     * 65536.0) as i32;
-                let mut ty_fp = (((start_du * sin_a + dv_fill * cos_a) * (fill_dim as f32)
-                    + fill_center)
+            let mut oty_fp =
+                (((start_du_outer * sin_a + dv_sh_outer * cos_a) * (SPRITE_SIZE as f32) + 15.5)
                     * 65536.0) as i32;
-                let mut dir_t_fp = ((start_du * 0.65 + dv_fill * 0.95 + 0.5) * 65536.0) as i32;
-                if skip > 0 {
-                    tx_fp = tx_fp.wrapping_add(dtx_dx_fp.wrapping_mul(skip));
-                    ty_fp = ty_fp.wrapping_add(dty_dx_fp.wrapping_mul(skip));
-                    dir_t_fp = dir_t_fp.wrapping_add(dir_dt_dx_fp.wrapping_mul(skip));
-                }
+            if skip > 0 {
+                tx_fp = tx_fp.wrapping_add(dtx_dx_fp.wrapping_mul(skip));
+                ty_fp = ty_fp.wrapping_add(dty_dx_fp.wrapping_mul(skip));
+                dir_t_fp = dir_t_fp.wrapping_add(dir_dt_dx_fp.wrapping_mul(skip));
+                otx_fp = otx_fp.wrapping_add(odtx_dx_fp.wrapping_mul(skip));
+                oty_fp = oty_fp.wrapping_add(odty_dx_fp.wrapping_mul(skip));
+            }
 
-                let row = &mut target.bytes[row_offset..row_offset + (row_x1 as usize) * 4];
-                if sin_a == 0.0 && hero_mask.is_none() {
-                    let mut fill_row_v = [0u32; SPRITE_SIZE + 2];
-                    let fill_valid =
-                        fill_row_in && precompute_unrotated_row_v(sprite, ty_fp, &mut fill_row_v);
-                    let mut sh_row_v = [0u32; SPRITE_SIZE + 2];
-                    let sh_valid = sh_row_in
-                        && precompute_unrotated_row_v(
-                            sprite,
-                            ty_fp.wrapping_add(sh_dty_fp),
-                            &mut sh_row_v,
-                        );
-                    let mut sh_tx_fp = tx_fp.wrapping_add(sh_dtx_fp);
-                    for lx in row_x0..row_x1 {
-                        let fill_mask = if fill_valid && (-0.5..0.5).contains(&du_fill) {
-                            sample_unrotated_col_v(&fill_row_v, tx_fp)
-                        } else {
-                            0
-                        };
-                        let du_sh = du_fill - sdx_inv;
-                        let shadow_mask = if sh_valid && (-0.5..0.5).contains(&du_sh) {
-                            sample_unrotated_col_v(&sh_row_v, sh_tx_fp)
-                        } else {
-                            0
-                        };
-
-                        if shadow_mask != 0 || fill_mask != 0 {
-                            let fill_att = 256 - ((u32::from(fill_mask) * 218) >> 8);
-                            let shadow_a = ((u32::from(shadow_mask)
-                                * fill_att
-                                * eff_alpha_u32
-                                * shadow_weight
-                                + 8_355_840)
-                                >> 24)
-                                .min(255) as u8;
-                            let fill_a = div255_round(u16::from(fill_mask) * eff_alpha_u16);
-                            blend_flake_pixel_fused(
-                                &mut row[(lx as usize) * 4..][..4],
-                                [hb, hg, hr],
-                                shadow_a,
-                                fill_a,
-                                dir_t_fp,
-                                [tb_u32, tg_u32, tr_u32],
-                                [sb_u32, sg_u32, sr_u32],
-                            );
-                        }
-
-                        du_fill += inv_diam;
-                        tx_fp = tx_fp.wrapping_add(dtx_dx_fp);
-                        sh_tx_fp = sh_tx_fp.wrapping_add(dtx_dx_fp);
-                        dir_t_fp = dir_t_fp.wrapping_add(dir_dt_dx_fp);
-                    }
+            let row = &mut target.bytes[row_offset..row_offset + (row_x1 as usize) * 4];
+            for lx in row_x0..row_x1 {
+                let fill_mask = if fill_row_in && lx >= fill_x0 && lx < fill_x1 {
+                    sample_sprite_bilinear_fp16(sprite, tx_fp, ty_fp)
                 } else {
-                    for lx in row_x0..row_x1 {
-                        let fill_mask = if fill_row_in && (-0.5..0.5).contains(&du_fill) {
-                            sample_mask_bilinear_fp16(fill_mask_slice, fill_dim, tx_fp, ty_fp)
-                        } else {
-                            0
-                        };
-                        let du_sh = du_fill - sdx_inv;
-                        let shadow_mask = if sh_row_in && (-0.5..0.5).contains(&du_sh) {
-                            sample_mask_bilinear_fp16(
-                                fill_mask_slice,
-                                fill_dim,
-                                tx_fp.wrapping_add(sh_dtx_fp),
-                                ty_fp.wrapping_add(sh_dty_fp),
-                            )
-                        } else {
-                            0
-                        };
+                    0
+                };
+                let shadow_mask = if sh_row_in && lx >= sh_x0 && lx < sh_x1 {
+                    sample_sprite_bilinear_fp16(halo_sprite, otx_fp, oty_fp)
+                } else {
+                    0
+                };
 
-                        if shadow_mask != 0 || fill_mask != 0 {
-                            let fill_att = 256 - ((u32::from(fill_mask) * 218) >> 8);
-                            let shadow_a = ((u32::from(shadow_mask)
-                                * fill_att
-                                * eff_alpha_u32
-                                * shadow_weight
-                                + 8_355_840)
-                                >> 24)
-                                .min(255) as u8;
-                            let fill_a = div255_round(u16::from(fill_mask) * eff_alpha_u16);
-                            blend_flake_pixel_fused(
-                                &mut row[(lx as usize) * 4..][..4],
-                                [hb, hg, hr],
-                                shadow_a,
-                                fill_a,
-                                dir_t_fp,
-                                [tb_u32, tg_u32, tr_u32],
-                                [sb_u32, sg_u32, sr_u32],
-                            );
-                        }
-
-                        du_fill += inv_diam;
-                        tx_fp = tx_fp.wrapping_add(dtx_dx_fp);
-                        ty_fp = ty_fp.wrapping_add(dty_dx_fp);
-                        dir_t_fp = dir_t_fp.wrapping_add(dir_dt_dx_fp);
-                    }
-                }
-            } else {
-                let dv_sh_outer = (py - cy_f32) * outer_inv_diam - sdy_outer_inv;
-                let sh_row_in = (-0.5..0.5).contains(&dv_sh_outer);
-                let mut fx0 = f32::INFINITY;
-                let mut fx1 = f32::NEG_INFINITY;
-                if fill_row_in && dv_fill * dv_fill < fill_r_sq {
-                    let half_x = (fill_r_sq - dv_fill * dv_fill).sqrt() * diam + 1.0;
-                    fx0 = fx0.min(cx_f32 - half_x);
-                    fx1 = fx1.max(cx_f32 + half_x);
-                }
-                if sh_row_in && dv_sh_outer * dv_sh_outer < halo_r_sq {
-                    let half_x = (halo_r_sq - dv_sh_outer * dv_sh_outer).sqrt() * outer_diam + 1.0;
-                    let sh_cx = cx_f32 + sdx_f32;
-                    fx0 = fx0.min(sh_cx - half_x);
-                    fx1 = fx1.max(sh_cx + half_x);
-                }
-                if fx1 <= fx0 {
-                    continue;
-                }
-                let row_x0 = (fx0.floor() as i32).clamp(cx0, cx1);
-                let row_x1 = (fx1.ceil() as i32).clamp(cx0, cx1);
-                if row_x0 >= row_x1 {
-                    continue;
-                }
-                let skip = row_x0 - cx0;
-                let skip_f = skip as f32;
-                let mut du_fill = start_du + skip_f * inv_diam;
-                let mut tx_fp = (((start_du * cos_a - dv_fill * sin_a) * (SPRITE_SIZE as f32)
-                    + 15.5)
-                    * 65536.0) as i32;
-                let mut ty_fp = (((start_du * sin_a + dv_fill * cos_a) * (SPRITE_SIZE as f32)
-                    + 15.5)
-                    * 65536.0) as i32;
-                let mut dir_t_fp = ((start_du * 0.65 + dv_fill * 0.95 + 0.5) * 65536.0) as i32;
-                let mut du_sh_outer = start_du_outer + skip_f * outer_inv_diam;
-                let mut otx_fp =
-                    (((start_du_outer * cos_a - dv_sh_outer * sin_a) * (SPRITE_SIZE as f32) + 15.5)
-                        * 65536.0) as i32;
-                let mut oty_fp =
-                    (((start_du_outer * sin_a + dv_sh_outer * cos_a) * (SPRITE_SIZE as f32) + 15.5)
-                        * 65536.0) as i32;
-                if skip > 0 {
-                    tx_fp = tx_fp.wrapping_add(dtx_dx_fp.wrapping_mul(skip));
-                    ty_fp = ty_fp.wrapping_add(dty_dx_fp.wrapping_mul(skip));
-                    dir_t_fp = dir_t_fp.wrapping_add(dir_dt_dx_fp.wrapping_mul(skip));
-                    otx_fp = otx_fp.wrapping_add(odtx_dx_fp.wrapping_mul(skip));
-                    oty_fp = oty_fp.wrapping_add(odty_dx_fp.wrapping_mul(skip));
+                if shadow_mask != 0 || fill_mask != 0 {
+                    let fill_att = 256 - ((u32::from(fill_mask) * 218) >> 8);
+                    let shadow_a =
+                        ((u32::from(shadow_mask) * fill_att * eff_alpha_u32 * shadow_weight
+                            + 8_355_840)
+                            >> 24)
+                            .min(255) as u8;
+                    let fill_a = div255_round(u16::from(fill_mask) * eff_alpha_u16);
+                    blend_flake_pixel_fused(
+                        &mut row[(lx as usize) * 4..][..4],
+                        [hb, hg, hr],
+                        shadow_a,
+                        fill_a,
+                        dir_t_fp,
+                        [tb_u32, tg_u32, tr_u32],
+                        [sb_u32, sg_u32, sr_u32],
+                    );
                 }
 
-                let row = &mut target.bytes[row_offset..row_offset + (row_x1 as usize) * 4];
-                for lx in row_x0..row_x1 {
-                    let fill_mask = if fill_row_in && (-0.5..0.5).contains(&du_fill) {
-                        sample_sprite_bilinear_fp16(sprite, tx_fp, ty_fp)
-                    } else {
-                        0
-                    };
-                    let shadow_mask = if sh_row_in && (-0.5..0.5).contains(&du_sh_outer) {
-                        sample_sprite_bilinear_fp16(halo_sprite, otx_fp, oty_fp)
-                    } else {
-                        0
-                    };
-
-                    if shadow_mask != 0 || fill_mask != 0 {
-                        let fill_att = 256 - ((u32::from(fill_mask) * 218) >> 8);
-                        let shadow_a =
-                            ((u32::from(shadow_mask) * fill_att * eff_alpha_u32 * shadow_weight
-                                + 8_355_840)
-                                >> 24)
-                                .min(255) as u8;
-                        let fill_a = div255_round(u16::from(fill_mask) * eff_alpha_u16);
-                        blend_flake_pixel_fused(
-                            &mut row[(lx as usize) * 4..][..4],
-                            [hb, hg, hr],
-                            shadow_a,
-                            fill_a,
-                            dir_t_fp,
-                            [tb_u32, tg_u32, tr_u32],
-                            [sb_u32, sg_u32, sr_u32],
-                        );
-                    }
-
-                    du_fill += inv_diam;
-                    tx_fp = tx_fp.wrapping_add(dtx_dx_fp);
-                    ty_fp = ty_fp.wrapping_add(dty_dx_fp);
-                    dir_t_fp = dir_t_fp.wrapping_add(dir_dt_dx_fp);
-                    du_sh_outer += outer_inv_diam;
-                    otx_fp = otx_fp.wrapping_add(odtx_dx_fp);
-                    oty_fp = oty_fp.wrapping_add(odty_dx_fp);
-                }
+                tx_fp = tx_fp.wrapping_add(dtx_dx_fp);
+                ty_fp = ty_fp.wrapping_add(dty_dx_fp);
+                dir_t_fp = dir_t_fp.wrapping_add(dir_dt_dx_fp);
+                otx_fp = otx_fp.wrapping_add(odtx_dx_fp);
+                oty_fp = oty_fp.wrapping_add(odty_dx_fp);
             }
         }
     }
@@ -1005,15 +922,18 @@ fn blit_chunk_masked(
             let dst_row_off = (dst_y0 + row) * target.stride + dst_x0 * 4;
             let src_row = &chunk_bytes[src_row_off..src_row_off + copy_w * 4];
             let dst_row = &mut target.bytes[dst_row_off..dst_row_off + copy_w * 4];
-            for col in 0..copy_w {
-                let spx = &src_row[col * 4..col * 4 + 4];
+            for (spx, dpx) in src_row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+            {
                 let sa = spx[3];
                 if sa == 0 {
                     continue;
                 }
-                let dpx = &mut dst_row[col * 4..col * 4 + 4];
                 if sa == 255 || dpx[3] == 0 {
-                    dpx.copy_from_slice(spx);
+                    *dpx = *spx;
                 } else {
                     blend_premul_src_over_bgra(dpx, spx[0], spx[1], spx[2], sa);
                 }
@@ -1058,15 +978,18 @@ fn blit_chunk_masked(
                 let dst_row_off = (ly as usize) * target.stride + dst_x0 * 4;
                 let src_row = &chunk_bytes[src_row_off..src_row_off + copy_w * 4];
                 let dst_row = &mut target.bytes[dst_row_off..dst_row_off + copy_w * 4];
-                for col in 0..copy_w {
-                    let spx = &src_row[col * 4..col * 4 + 4];
+                for (spx, dpx) in src_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+                {
                     let sa = spx[3];
                     if sa == 0 {
                         continue;
                     }
-                    let dpx = &mut dst_row[col * 4..col * 4 + 4];
                     if sa == 255 || dpx[3] == 0 {
-                        dpx.copy_from_slice(spx);
+                        *dpx = *spx;
                     } else {
                         blend_premul_src_over_bgra(dpx, spx[0], spx[1], spx[2], sa);
                     }
@@ -1590,9 +1513,15 @@ fn collect_ephemeral_tiles_and_bounds(
             .max(0.0);
         let local_x = f64::from(snowman.x) - screen_left;
         let local_y = f64::from(snowman.baseline_y) - screen_top;
-        let top_h = ((r0 + r1 + r2) * 3.0 + 18.0 + f64::from(max_off) + 6.0) * scale + 2.0;
-        let extra_x = top_h * 0.68;
-        let half_w = (max_r * 3.6 + 10.0) * scale + extra_x + 4.0;
+        let squash_y_max = (1.0 - f64::from(snowman.squash).clamp(-0.25, 0.35)).max(1.0);
+        let top_h = ((r0 + r1 + r2) * 2.05 * squash_y_max
+            + r2 * 1.45 * squash_y_max
+            + f64::from(max_off)
+            + 14.0)
+            * scale
+            + 4.0;
+        let lean_x = top_h * f64::from(snowman.lean_rad).clamp(-0.65, 0.65).abs().sin() * 0.72;
+        let half_w = (max_r * 3.1 + 14.0) * scale + lean_x + 4.0;
         expand_bounds(
             &mut bounds,
             mark_local_f64_rect(
@@ -1768,6 +1697,352 @@ pub(crate) fn blend_premul_src_over_bgra(dst: &mut [u8], sb: u8, sg: u8, sr: u8,
     dst[1] = out_g.min(out_a);
     dst[2] = out_r.min(out_a);
     dst[3] = out_a;
+}
+
+struct FlakeDirectParams {
+    cx0: i32,
+    cy0: i32,
+    cx1: i32,
+    cy1: i32,
+    cx_f32: f32,
+    cy_f32: f32,
+    inv_diam: f32,
+    diam: f32,
+    sin_a: f32,
+    cos_a: f32,
+    sdx_f32: f32,
+    sdy_f32: f32,
+    sdy_inv: f32,
+    fill_x0: i32,
+    fill_x1: i32,
+    sh_x0: i32,
+    sh_x1: i32,
+    start_du: f32,
+    dir_dt_dx_fp: i32,
+    eff_alpha_u32: u32,
+    eff_alpha_u16: u16,
+    shadow_weight: u32,
+    halo_bgr: [u8; 3],
+    tint_bgr: [u32; 3],
+    shade_bgr: [u32; 3],
+}
+
+#[inline]
+fn horizontal_domain_bounds(
+    center_x: f32,
+    half_extent: f32,
+    inv_diam: f32,
+    cx0: i32,
+    cx1: i32,
+) -> (i32, i32) {
+    let mut x0 = ((center_x - half_extent - 0.5).floor() as i32).clamp(cx0, cx1);
+    while x0 < cx1 && ((x0 as f32 + 0.5) - center_x) * inv_diam < -0.5 {
+        x0 += 1;
+    }
+    while x0 > cx0 && ((x0 as f32 - 0.5) - center_x) * inv_diam >= -0.5 {
+        x0 -= 1;
+    }
+    let mut x1 = ((center_x + half_extent - 0.5).ceil() as i32 + 1).clamp(x0, cx1);
+    while x1 > x0 && ((x1 as f32 - 0.5) - center_x) * inv_diam >= 0.5 {
+        x1 -= 1;
+    }
+    while x1 < cx1 && ((x1 as f32 + 0.5) - center_x) * inv_diam < 0.5 {
+        x1 += 1;
+    }
+    (x0, x1)
+}
+
+#[inline(always)]
+fn blend_flake_mask_pixel(
+    dst: &mut [u8],
+    fill_mask: u8,
+    shadow_mask: u8,
+    dir_t_fp: i32,
+    p: &FlakeDirectParams,
+) {
+    if shadow_mask != 0 || fill_mask != 0 {
+        let fill_att = 256 - ((u32::from(fill_mask) * 218) >> 8);
+        let shadow_a = ((u32::from(shadow_mask) * fill_att * p.eff_alpha_u32 * p.shadow_weight
+            + 8_355_840)
+            >> 24)
+            .min(255) as u8;
+        let fill_a = div255_round(u16::from(fill_mask) * p.eff_alpha_u16);
+        blend_flake_pixel_fused(
+            dst,
+            p.halo_bgr,
+            shadow_a,
+            fill_a,
+            dir_t_fp,
+            p.tint_bgr,
+            p.shade_bgr,
+        );
+    }
+}
+
+#[inline(always)]
+fn flake_direct_row_span(
+    ly: i32,
+    fill_r_sq: f32,
+    p: &FlakeDirectParams,
+) -> Option<(i32, i32, f32, bool, bool)> {
+    let py = ly as f32 + 0.5;
+    let dv_fill = (py - p.cy_f32) * p.inv_diam;
+    let fill_row_in = (-0.5..0.5).contains(&dv_fill);
+    let dv_sh = dv_fill - p.sdy_inv;
+    let sh_row_in = (-0.5..0.5).contains(&dv_sh);
+    if !fill_row_in && !sh_row_in {
+        return None;
+    }
+
+    let mut fx0 = f32::INFINITY;
+    let mut fx1 = f32::NEG_INFINITY;
+    if fill_row_in && dv_fill * dv_fill < fill_r_sq {
+        let half_x = (fill_r_sq - dv_fill * dv_fill).sqrt() * p.diam + 1.0;
+        fx0 = fx0.min(p.cx_f32 - half_x);
+        fx1 = fx1.max(p.cx_f32 + half_x);
+    }
+    if sh_row_in && dv_sh * dv_sh < fill_r_sq {
+        let half_x = (fill_r_sq - dv_sh * dv_sh).sqrt() * p.diam + 1.0;
+        let sh_cx = p.cx_f32 + p.sdx_f32;
+        fx0 = fx0.min(sh_cx - half_x);
+        fx1 = fx1.max(sh_cx + half_x);
+    }
+    if fx1 <= fx0 {
+        return None;
+    }
+    let row_x0 = (fx0.floor() as i32).clamp(p.cx0, p.cx1);
+    let row_x1 = (fx1.ceil() as i32).clamp(p.cx0, p.cx1);
+    if row_x0 >= row_x1 {
+        return None;
+    }
+    Some((row_x0, row_x1, dv_fill, fill_row_in, sh_row_in))
+}
+
+#[inline(never)]
+fn draw_flake_unrotated_rows<
+    const SHIFT: u32,
+    const SIZE: usize,
+    const LEN: usize,
+    const ROW_V_LEN: usize,
+>(
+    sprite: &[u8; LEN],
+    fill_r_sq: f32,
+    p: &FlakeDirectParams,
+    target: &mut BgraTarget<'_>,
+) {
+    const {
+        assert!(
+            SIZE == (1usize << SHIFT)
+                && LEN == SIZE * SIZE
+                && ROW_V_LEN == SIZE + 2
+                && SIZE <= HERO_SIZE
+        );
+    }
+    let fill_center = (SIZE as f32) * 0.5 - 0.5;
+    let tex_scale = (SIZE as f32) * p.inv_diam;
+    let dtx_dx_fp = (tex_scale * 65536.0) as i32;
+    let sh_dtx_fp = ((-p.sdx_f32 * tex_scale) * 65536.0) as i32;
+    let sh_dty_fp = ((-p.sdy_f32 * tex_scale) * 65536.0) as i32;
+
+    let mut fill_row_v = [0u32; ROW_V_LEN];
+    let mut sh_row_v = [0u32; ROW_V_LEN];
+
+    for ly in p.cy0..p.cy1 {
+        let Some((row_x0, row_x1, dv_fill, fill_row_in, sh_row_in)) =
+            flake_direct_row_span(ly, fill_r_sq, p)
+        else {
+            continue;
+        };
+
+        let skip = row_x0 - p.cx0;
+        let mut tx_fp = ((p.start_du * (SIZE as f32) + fill_center) * 65536.0) as i32;
+        let ty_fp = ((dv_fill * (SIZE as f32) + fill_center) * 65536.0) as i32;
+        let mut dir_t_fp = ((p.start_du * 0.65 + dv_fill * 0.95 + 0.5) * 65536.0) as i32;
+        if skip > 0 {
+            tx_fp = tx_fp.wrapping_add(dtx_dx_fp.wrapping_mul(skip));
+            dir_t_fp = dir_t_fp.wrapping_add(p.dir_dt_dx_fp.wrapping_mul(skip));
+        }
+
+        let fill_valid = fill_row_in
+            && precompute_unrotated_row_v_pow2::<SHIFT, SIZE, LEN>(sprite, ty_fp, &mut fill_row_v);
+        let sh_valid = sh_row_in
+            && precompute_unrotated_row_v_pow2::<SHIFT, SIZE, LEN>(
+                sprite,
+                ty_fp.wrapping_add(sh_dty_fp),
+                &mut sh_row_v,
+            );
+        let mut sh_tx_fp = tx_fp.wrapping_add(sh_dtx_fp);
+
+        let row_offset = (ly as usize) * target.stride;
+        let row = &mut target.bytes[row_offset..row_offset + (row_x1 as usize) * 4];
+        for lx in row_x0..row_x1 {
+            let fill_mask = if fill_valid && lx >= p.fill_x0 && lx < p.fill_x1 {
+                sample_unrotated_col_v_pow2::<SIZE>(&fill_row_v, tx_fp)
+            } else {
+                0
+            };
+            let shadow_mask = if sh_valid && lx >= p.sh_x0 && lx < p.sh_x1 {
+                sample_unrotated_col_v_pow2::<SIZE>(&sh_row_v, sh_tx_fp)
+            } else {
+                0
+            };
+
+            blend_flake_mask_pixel(
+                &mut row[(lx as usize) * 4..][..4],
+                fill_mask,
+                shadow_mask,
+                dir_t_fp,
+                p,
+            );
+
+            tx_fp = tx_fp.wrapping_add(dtx_dx_fp);
+            sh_tx_fp = sh_tx_fp.wrapping_add(dtx_dx_fp);
+            dir_t_fp = dir_t_fp.wrapping_add(p.dir_dt_dx_fp);
+        }
+    }
+}
+
+#[inline(never)]
+fn draw_flake_rotated_rows<const SHIFT: u32, const SIZE: usize, const LEN: usize>(
+    sprite: &[u8; LEN],
+    fill_r_sq: f32,
+    p: &FlakeDirectParams,
+    target: &mut BgraTarget<'_>,
+) {
+    const {
+        assert!(SIZE == (1usize << SHIFT) && LEN == SIZE * SIZE);
+    }
+    let fill_center = (SIZE as f32) * 0.5 - 0.5;
+    let tex_scale = (SIZE as f32) * p.inv_diam;
+    let dtx_dx_fp = (p.cos_a * tex_scale * 65536.0) as i32;
+    let dty_dx_fp = (p.sin_a * tex_scale * 65536.0) as i32;
+    let sh_dtx_fp = (((-p.sdx_f32 * p.cos_a + p.sdy_f32 * p.sin_a) * tex_scale) * 65536.0) as i32;
+    let sh_dty_fp = (((-p.sdx_f32 * p.sin_a - p.sdy_f32 * p.cos_a) * tex_scale) * 65536.0) as i32;
+
+    for ly in p.cy0..p.cy1 {
+        let Some((row_x0, row_x1, dv_fill, fill_row_in, sh_row_in)) =
+            flake_direct_row_span(ly, fill_r_sq, p)
+        else {
+            continue;
+        };
+
+        let skip = row_x0 - p.cx0;
+        let mut tx_fp = (((p.start_du * p.cos_a - dv_fill * p.sin_a) * (SIZE as f32) + fill_center)
+            * 65536.0) as i32;
+        let mut ty_fp = (((p.start_du * p.sin_a + dv_fill * p.cos_a) * (SIZE as f32) + fill_center)
+            * 65536.0) as i32;
+        let mut dir_t_fp = ((p.start_du * 0.65 + dv_fill * 0.95 + 0.5) * 65536.0) as i32;
+        if skip > 0 {
+            tx_fp = tx_fp.wrapping_add(dtx_dx_fp.wrapping_mul(skip));
+            ty_fp = ty_fp.wrapping_add(dty_dx_fp.wrapping_mul(skip));
+            dir_t_fp = dir_t_fp.wrapping_add(p.dir_dt_dx_fp.wrapping_mul(skip));
+        }
+
+        let row_offset = (ly as usize) * target.stride;
+        let row = &mut target.bytes[row_offset..row_offset + (row_x1 as usize) * 4];
+
+        let inner_x0 = row_x0.max(p.fill_x0).max(p.sh_x0);
+        let inner_x1 = row_x1.min(p.fill_x1).min(p.sh_x1);
+        if fill_row_in && sh_row_in && inner_x0 < inner_x1 {
+            for lx in row_x0..inner_x0 {
+                let fill_mask = if lx >= p.fill_x0 && lx < p.fill_x1 {
+                    sample_pow2_bilinear_fp16::<SHIFT, SIZE, LEN>(sprite, tx_fp, ty_fp)
+                } else {
+                    0
+                };
+                let shadow_mask = if lx >= p.sh_x0 && lx < p.sh_x1 {
+                    sample_pow2_bilinear_fp16::<SHIFT, SIZE, LEN>(
+                        sprite,
+                        tx_fp.wrapping_add(sh_dtx_fp),
+                        ty_fp.wrapping_add(sh_dty_fp),
+                    )
+                } else {
+                    0
+                };
+                blend_flake_mask_pixel(
+                    &mut row[(lx as usize) * 4..][..4],
+                    fill_mask,
+                    shadow_mask,
+                    dir_t_fp,
+                    p,
+                );
+                tx_fp = tx_fp.wrapping_add(dtx_dx_fp);
+                ty_fp = ty_fp.wrapping_add(dty_dx_fp);
+                dir_t_fp = dir_t_fp.wrapping_add(p.dir_dt_dx_fp);
+            }
+            for lx in inner_x0..inner_x1 {
+                let fill_mask = sample_pow2_bilinear_fp16::<SHIFT, SIZE, LEN>(sprite, tx_fp, ty_fp);
+                let shadow_mask = sample_pow2_bilinear_fp16::<SHIFT, SIZE, LEN>(
+                    sprite,
+                    tx_fp.wrapping_add(sh_dtx_fp),
+                    ty_fp.wrapping_add(sh_dty_fp),
+                );
+                blend_flake_mask_pixel(
+                    &mut row[(lx as usize) * 4..][..4],
+                    fill_mask,
+                    shadow_mask,
+                    dir_t_fp,
+                    p,
+                );
+                tx_fp = tx_fp.wrapping_add(dtx_dx_fp);
+                ty_fp = ty_fp.wrapping_add(dty_dx_fp);
+                dir_t_fp = dir_t_fp.wrapping_add(p.dir_dt_dx_fp);
+            }
+            for lx in inner_x1..row_x1 {
+                let fill_mask = if lx >= p.fill_x0 && lx < p.fill_x1 {
+                    sample_pow2_bilinear_fp16::<SHIFT, SIZE, LEN>(sprite, tx_fp, ty_fp)
+                } else {
+                    0
+                };
+                let shadow_mask = if lx >= p.sh_x0 && lx < p.sh_x1 {
+                    sample_pow2_bilinear_fp16::<SHIFT, SIZE, LEN>(
+                        sprite,
+                        tx_fp.wrapping_add(sh_dtx_fp),
+                        ty_fp.wrapping_add(sh_dty_fp),
+                    )
+                } else {
+                    0
+                };
+                blend_flake_mask_pixel(
+                    &mut row[(lx as usize) * 4..][..4],
+                    fill_mask,
+                    shadow_mask,
+                    dir_t_fp,
+                    p,
+                );
+                tx_fp = tx_fp.wrapping_add(dtx_dx_fp);
+                ty_fp = ty_fp.wrapping_add(dty_dx_fp);
+                dir_t_fp = dir_t_fp.wrapping_add(p.dir_dt_dx_fp);
+            }
+        } else {
+            for lx in row_x0..row_x1 {
+                let fill_mask = if fill_row_in && lx >= p.fill_x0 && lx < p.fill_x1 {
+                    sample_pow2_bilinear_fp16::<SHIFT, SIZE, LEN>(sprite, tx_fp, ty_fp)
+                } else {
+                    0
+                };
+                let shadow_mask = if sh_row_in && lx >= p.sh_x0 && lx < p.sh_x1 {
+                    sample_pow2_bilinear_fp16::<SHIFT, SIZE, LEN>(
+                        sprite,
+                        tx_fp.wrapping_add(sh_dtx_fp),
+                        ty_fp.wrapping_add(sh_dty_fp),
+                    )
+                } else {
+                    0
+                };
+                blend_flake_mask_pixel(
+                    &mut row[(lx as usize) * 4..][..4],
+                    fill_mask,
+                    shadow_mask,
+                    dir_t_fp,
+                    p,
+                );
+                tx_fp = tx_fp.wrapping_add(dtx_dx_fp);
+                ty_fp = ty_fp.wrapping_add(dty_dx_fp);
+                dir_t_fp = dir_t_fp.wrapping_add(p.dir_dt_dx_fp);
+            }
+        }
+    }
 }
 
 #[inline(always)]
@@ -3478,6 +3753,87 @@ mod tests {
         assert!(
             min_r_over_white < 225,
             "expected readable winter-slate shadow edge over pure #FFFFFF, got min_r={min_r_over_white}"
+        );
+    }
+
+    #[test]
+    fn ethereal_hero_dendrite_remains_legible_on_pure_white_and_luminous_on_dark() {
+        use super::DirtyTracker;
+        use wf_core::DepthLayer;
+
+        let screen = Rect::new(0, 0, 64, 64);
+        let stride = 64 * 4;
+        let mut bytes = vec![0u8; 64 * stride];
+        let mut dirty_bytes = vec![0u8; 64 * stride];
+        let mut raster = SoftwareRasterizer::new();
+        let mut dirty = DirtyTracker::default();
+
+        let flake = Flake {
+            x: 32.0,
+            y: 32.0,
+            radius: 22.0,
+            alpha: 135,
+            depth: DepthLayer::Mid,
+            sprite: 4,
+            rotation_rad: 0.35,
+            flutter_phase_rad: 0.0,
+        };
+        let frame = Frame {
+            flakes: &[flake],
+            ..Frame::empty()
+        };
+        raster.draw(
+            frame,
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut bytes,
+            },
+        );
+        let _ = raster.draw_dirty(
+            frame,
+            BgraTarget {
+                screen,
+                stride,
+                bytes: &mut dirty_bytes,
+            },
+            &mut dirty,
+        );
+        assert_premul_invariant(&bytes);
+        assert_eq!(dirty_bytes, bytes);
+
+        let min_r_over_white = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] > 0)
+            .map(|px| {
+                let r_pre = u16::from(px[2]);
+                let bg = (255u16 * u16::from(255u8.saturating_sub(px[3])) + 127) / 255;
+                r_pre.saturating_add(bg).min(255) as u8
+            })
+            .min()
+            .unwrap_or(255);
+        assert!(
+            min_r_over_white <= 232,
+            "expected ethereal hero dendrite contrast over pure #FFFFFF, got min_r={min_r_over_white}"
+        );
+
+        let max_r_over_dark = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] > 0)
+            .map(|px| {
+                let r_pre = u16::from(px[2]);
+                let bg = (24u16 * u16::from(255u8.saturating_sub(px[3])) + 127) / 255;
+                r_pre.saturating_add(bg).min(255) as u8
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_r_over_dark >= 120,
+            "expected ethereal hero dendrite bright arms over dark #181C24, got max_r={max_r_over_dark}"
         );
     }
 

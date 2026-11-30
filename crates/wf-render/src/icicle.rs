@@ -27,9 +27,9 @@ fn icicle_facet_colors(theme: WinterTheme, shadow_t: f64, tip_glint: f64) -> ([f
     match theme {
         WinterTheme::ClassicFrost => (
             [
-                222.0 - 62.0 * shadow_t,
-                242.0 - 36.0 * shadow_t,
-                255.0 - 14.0 * shadow_t,
+                212.0 - 84.0 * shadow_t,
+                236.0 - 54.0 * shadow_t,
+                254.0 - 24.0 * shadow_t,
             ],
             [255.0, 255.0, 255.0],
         ),
@@ -179,6 +179,9 @@ pub fn draw_icicle_with_theme(icicle: &Icicle, theme: WinterTheme, target: &mut 
         let row_x1 = (local_cx + row_half)
             .ceil()
             .clamp(f64::from(x0), f64::from(x1)) as i32;
+        let base_glass_opacity = 0.42 + 0.18 * (1.0 - t);
+        let ring_wave = 0.5 + 0.5 * (t * std::f64::consts::PI * 7.0 + ring_phase).sin();
+        let freeze_ring = ring_wave * ring_wave * ring_wave * 0.18 * (1.0 - t);
 
         for lx in row_x0..row_x1 {
             let px = f64::from(lx) + 0.5;
@@ -206,6 +209,7 @@ pub fn draw_icicle_with_theme(icicle: &Icicle, theme: WinterTheme, target: &mut 
             let left_ridge = (-((u + 0.34) / 0.20).powi(2)).exp();
             let left_rim = (-((u + 0.84) / 0.14).powi(2)).exp() * 0.55;
             let right_refract = (-((u - 0.78) / 0.16).powi(2)).exp() * 0.40;
+            let edge_refract = (-((u - 0.68) / 0.20).powi(2)).exp() * 0.14;
             let shadow_t = ((u + 0.15) / 1.15).clamp(0.0, 1.0);
 
             let ([base_r, base_g, base_b], [spec_r, spec_g, spec_b]) =
@@ -225,14 +229,9 @@ pub fn draw_icicle_with_theme(icicle: &Icicle, theme: WinterTheme, target: &mut 
                 .round() as u8;
 
             // Crystal-clear optical glass interior + bright freeze rings + crisp Fresnel specular edges.
-            let base_glass_opacity = 0.36 + 0.16 * (1.0 - t);
-            let freeze_ring = (0.5 + 0.5 * (t * std::f64::consts::PI * 7.0 + ring_phase).sin())
-                .powf(3.0)
-                * 0.18
-                * (1.0 - t);
             let body_opacity = (base_glass_opacity
                 + left_ridge * 0.56
-                + (left_rim + right_refract) * 0.34
+                + (left_rim + right_refract + edge_refract) * 0.34
                 + root_frost * 0.45
                 + freeze_ring)
                 .clamp(0.0, 0.98);
@@ -779,5 +778,64 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn classic_frost_icicle_remains_legible_when_composited_over_pure_white() {
+        let screen = Rect::new(0, 0, 32, 48);
+        let stride = 32 * 4;
+        let mut bytes = vec![0u8; 48 * stride];
+        let icicle = Icicle {
+            owner: WindowId(77),
+            x: 16.0,
+            root_y: 4,
+            length: 32.0,
+            root_width: 8.0,
+            alpha: 230,
+            glint_phase_rad: 1.2,
+        };
+        draw_icicle(
+            &icicle,
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut bytes,
+            },
+        );
+        assert_premul_invariant(&bytes);
+
+        let min_r_over_white = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] > 0)
+            .map(|px| {
+                let r_pre = u16::from(px[2]);
+                let bg = (255u16 * u16::from(255u8.saturating_sub(px[3])) + 127) / 255;
+                r_pre.saturating_add(bg).min(255) as u8
+            })
+            .min()
+            .unwrap_or(255);
+        assert!(
+            min_r_over_white <= 216,
+            "expected cool-blue icicle edge definition over pure #FFFFFF, got min_r={min_r_over_white}"
+        );
+
+        let max_r_over_dark = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] > 0)
+            .map(|px| {
+                let r_pre = u16::from(px[2]);
+                let bg = (24u16 * u16::from(255u8.saturating_sub(px[3])) + 127) / 255;
+                r_pre.saturating_add(bg).min(255) as u8
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_r_over_dark >= 180,
+            "expected bright specular left ridge over dark #181C24, got max_r={max_r_over_dark}"
+        );
     }
 }

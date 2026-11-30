@@ -1,5 +1,7 @@
 //! Sculpted 3D snow-drift rasterizer with subpixel crest anti-aliasing.
 
+use std::sync::OnceLock;
+
 use crate::blend_premul_bgra;
 use wf_core::{BgraTarget, DriftSegment, WinterTheme};
 
@@ -136,6 +138,105 @@ fn sample_grid_noise(owner_id: u64, x: i64, y: i64, cell: i64) -> f32 {
     let top = v00 + (v10 - v00) * sx;
     let bot = v01 + (v11 - v01) * sx;
     top + (bot - top) * sy
+}
+
+const SMOOTHSTEP_MOD5: [f32; 5] = [0.0, 0.104, 0.352, 0.648, 0.896];
+static BODY_CURVE_LUT: OnceLock<[f32; 257]> = OnceLock::new();
+
+#[inline]
+fn body_curve_lut() -> &'static [f32; 257] {
+    BODY_CURVE_LUT.get_or_init(|| {
+        let mut lut = [0.0_f32; 257];
+        for (i, slot) in lut.iter_mut().enumerate() {
+            let t = (i as f32) / 256.0;
+            *slot = smoothstep_f32(t.powf(1.42));
+        }
+        lut
+    })
+}
+
+#[inline]
+fn body_curve_smoothstep(raw_body_t: f32) -> f32 {
+    let t = raw_body_t.clamp(0.0, 1.0) * 256.0;
+    let idx = (t as usize).min(255);
+    let frac = t - (idx as f32);
+    let lut = body_curve_lut();
+    lut[idx] + (lut[idx + 1] - lut[idx]) * frac
+}
+
+#[derive(Clone, Copy)]
+struct ColumnSnowGrain {
+    owner_broad: u64,
+    owner_fine: u64,
+    gx5: i64,
+    rx5_nonzero: bool,
+    sx5: f32,
+    gx2: i64,
+    x_odd: bool,
+}
+
+impl ColumnSnowGrain {
+    #[inline]
+    fn new(owner_id: u64, col_idx: usize) -> Self {
+        let rx5 = col_idx % 5;
+        Self {
+            owner_broad: owner_id,
+            owner_fine: owner_id ^ 0x9E37_79B9_7F4A_7C15,
+            gx5: (col_idx / 5) as i64,
+            rx5_nonzero: rx5 != 0,
+            sx5: SMOOTHSTEP_MOD5[rx5],
+            gx2: (col_idx >> 1) as i64,
+            x_odd: (col_idx & 1) != 0,
+        }
+    }
+
+    #[inline]
+    fn sample(&self, dist_from_base: u64) -> f32 {
+        let gy5 = (dist_from_base / 5) as i64;
+        let ry5 = (dist_from_base % 5) as usize;
+        let v00 = grain_hash_signed(self.owner_broad, self.gx5, gy5);
+        let top5 = if self.rx5_nonzero {
+            let v10 = grain_hash_signed(self.owner_broad, self.gx5 + 1, gy5);
+            v00 + (v10 - v00) * self.sx5
+        } else {
+            v00
+        };
+        let broad = if ry5 != 0 {
+            let v01 = grain_hash_signed(self.owner_broad, self.gx5, gy5 + 1);
+            let bot5 = if self.rx5_nonzero {
+                let v11 = grain_hash_signed(self.owner_broad, self.gx5 + 1, gy5 + 1);
+                v01 + (v11 - v01) * self.sx5
+            } else {
+                v01
+            };
+            top5 + (bot5 - top5) * SMOOTHSTEP_MOD5[ry5]
+        } else {
+            top5
+        };
+
+        let gy2 = (dist_from_base >> 1) as i64;
+        let f00 = grain_hash_signed(self.owner_fine, self.gx2, gy2);
+        let top2 = if self.x_odd {
+            let f10 = grain_hash_signed(self.owner_fine, self.gx2 + 1, gy2);
+            f00 + (f10 - f00) * 0.5
+        } else {
+            f00
+        };
+        let fine = if (dist_from_base & 1) != 0 {
+            let f01 = grain_hash_signed(self.owner_fine, self.gx2, gy2 + 1);
+            let bot2 = if self.x_odd {
+                let f11 = grain_hash_signed(self.owner_fine, self.gx2 + 1, gy2 + 1);
+                f01 + (f11 - f01) * 0.5
+            } else {
+                f01
+            };
+            top2 + (bot2 - top2) * 0.5
+        } else {
+            top2
+        };
+
+        (0.65 * broad + 0.35 * fine).clamp(-1.0, 1.0)
+    }
 }
 
 #[inline]
@@ -309,6 +410,7 @@ pub(crate) fn draw_sculpted_drift_with_scratch(
         } else {
             0.44 * ((smooth_h - 2.0) / 1.5).clamp(0.0, 1.0)
         };
+        let col_grain = ColumnSnowGrain::new(drift.owner.0, col_idx);
 
         for ly in y_start..y_end {
             let ly_i64 = i64::from(ly);
@@ -322,7 +424,7 @@ pub(crate) fn draw_sculpted_drift_with_scratch(
             let depth_from_crest = (smooth_h - (row_bot_rel + 0.5)).max(0.0);
             if depth_from_crest >= 1.95 && dist_from_base >= 4 && cov >= 0.999 {
                 let raw_body_t = ((depth_from_crest - 1.5) * inv_body_span).clamp(0.0, 1.0);
-                let body_t = smoothstep_f32(raw_body_t.powf(1.42));
+                let body_t = body_curve_smoothstep(raw_body_t);
                 let mut rgb = lerp_rgb_f32(upper, lower, body_t);
                 if slope_lit > 0.0 {
                     rgb = lerp_rgb_f32(rgb, crest, slope_lit * 0.22);
@@ -330,7 +432,7 @@ pub(crate) fn draw_sculpted_drift_with_scratch(
                     rgb = lerp_rgb_f32(rgb, lower, (-slope_lit) * 0.22);
                 }
                 if raw_h >= 6 && depth_from_crest < 8.4 {
-                    let g = snow_grain_value(drift.owner.0, col_idx as i64, dist_from_base);
+                    let g = col_grain.sample(dist_from_base as u64);
                     let grain_fade = 1.0 - smoothstep_f32((depth_from_crest - 1.2) / 7.2);
                     rgb = apply_snow_grain(rgb, g, 9.5 * grain_fade);
                 }
@@ -344,7 +446,7 @@ pub(crate) fn draw_sculpted_drift_with_scratch(
 
             let crest_t = smoothstep_f32((depth_from_crest - 0.5) / 1.4);
             let raw_body_t = ((depth_from_crest - 1.5) * inv_body_span).clamp(0.0, 1.0);
-            let body_t = smoothstep_f32(raw_body_t.powf(1.42));
+            let body_t = body_curve_smoothstep(raw_body_t);
             let body_rgb = lerp_rgb_f32(upper, lower, body_t);
             let mut rgb = lerp_rgb_f32(crest, body_rgb, crest_t);
             if depth_from_crest < 0.72 {
@@ -374,7 +476,7 @@ pub(crate) fn draw_sculpted_drift_with_scratch(
                 rgb = lerp_rgb_f32(rgb, base, contact_weight);
             }
             if raw_h >= 6 && (depth_from_crest < 8.4 || dist_from_base <= 3) {
-                let g = snow_grain_value(drift.owner.0, col_idx as i64, dist_from_base);
+                let g = col_grain.sample(dist_from_base as u64);
                 let crest_amp = if depth_from_crest < 8.4 {
                     8.5 * (1.0 - smoothstep_f32((depth_from_crest - 1.2) / 7.2))
                 } else {
@@ -1324,5 +1426,39 @@ mod tests {
             max_r - min_r >= 4,
             "expected powdery snow-grain luminance variation across sunlit crown, got {min_r}..={max_r}"
         );
+    }
+
+    #[test]
+    fn column_snow_grain_matches_reference_snow_grain_value() {
+        use super::{ColumnSnowGrain, snow_grain_value};
+
+        for owner in [0u64, 1, 123, 0xDEAD_BEEF_CAFE_BABEu64] {
+            for x in 0..32usize {
+                let col_grain = ColumnSnowGrain::new(owner, x);
+                for y in 1..32u64 {
+                    let got = col_grain.sample(y);
+                    let expected = snow_grain_value(owner, x as i64, y as i64);
+                    assert!(
+                        (got - expected).abs() < 1e-5,
+                        "grain mismatch owner={owner:#x} x={x} y={y}: got={got}, expected={expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn body_curve_lut_matches_powf_within_tolerance() {
+        use super::{body_curve_smoothstep, smoothstep_f32};
+
+        for i in 0..=1000 {
+            let t = (i as f32) / 1000.0;
+            let got = body_curve_smoothstep(t);
+            let expected = smoothstep_f32(t.powf(1.42));
+            assert!(
+                (got - expected).abs() < 5e-5,
+                "LUT mismatch at t={t}: got={got}, expected={expected}"
+            );
+        }
     }
 }
