@@ -648,7 +648,7 @@ impl ToysEngine {
         }
         if self.snowman_enabled {
             self.step_snowman(dt, step_spans.snowman_spans, &mut clear_columns, rng);
-            self.step_snowballs(dt);
+            self.step_snowballs(dt, out_spray);
         }
     }
 
@@ -705,6 +705,8 @@ impl ToysEngine {
                 if touched {
                     let nudge = ((cur.x - prev.x) as f32 / (18.0 * scale)).clamp(-1.2, 1.2);
                     snowman.lean_vel = (snowman.lean_vel + nudge).clamp(-8.0, 8.0);
+                    snowman.squash_vel = (snowman.squash_vel + 0.65).clamp(-3.5, 3.5);
+                    snowman.wave_timer = snowman.wave_timer.max(1.1);
                 }
             }
             reacted = true;
@@ -712,8 +714,8 @@ impl ToysEngine {
         reacted
     }
 
-    /// Tests whether a brisk cursor sweep over `dt_secs` hits any active snowman, knocking down the struck tier,
-    /// launching a loose physical snowball, leaning the remaining body, and emitting puff spray.
+    /// Tests whether a brisk cursor sweep over `dt_secs` hits any active snowman or loose snowball,
+    /// knocking down the struck tier or batting loose snowballs across the taskbar with puff spray.
     pub fn apply_cursor_knock_with_dt(
         &mut self,
         cursor: Option<CursorSample>,
@@ -722,7 +724,7 @@ impl ToysEngine {
         rng: &mut SplitMix64,
         out_spray: &mut Vec<ToySprayParticle>,
     ) -> bool {
-        if !self.snowman_enabled || self.snowmen.is_empty() {
+        if !self.snowman_enabled || (self.snowmen.is_empty() && self.snowballs.is_empty()) {
             return false;
         }
         let (Some(cur), Some(prev)) = (cursor, prev_cursor) else {
@@ -743,8 +745,13 @@ impl ToysEngine {
         let ay = prev.y as f32;
         let bx = cur.x as f32;
         let by = cur.y as f32;
+        let dist_safe = dist.max(1.0);
+        let ux = dx / dist_safe;
+        let uy = dy / dist_safe;
+        let raw_speed = dist_safe / dt;
 
-        let mut knocked_any = false;
+        let mut knocked_snowman = false;
+        let mut batted_snowball = false;
         let mut launched_buf: [Option<SnowballAgent>; MAX_SNOWMEN] = [const { None }; MAX_SNOWMEN];
         let mut launched_len = 0usize;
 
@@ -752,7 +759,7 @@ impl ToysEngine {
             let scale = snowman.ui_scale;
             if dist > crate::cursor::MAX_CONTINUOUS_SWEEP_PX * scale
                 || dist < MIN_KNOCK_DIST_FLOOR_PX * scale
-                || (dist / dt) < MIN_KNOCK_SPEED_PX_PER_SEC * scale
+                || raw_speed < MIN_KNOCK_SPEED_PX_PER_SEC * scale
                 || snowman.knock_cooldown > 0.0
                 || snowman.visible_tiers == 0
             {
@@ -783,10 +790,7 @@ impl ToysEngine {
             snowman.knocked = true;
             snowman.knock_cooldown = SNOWMAN_KNOCK_COOLDOWN_SECS;
 
-            let dist_safe = dist.max(1.0);
-            let ux = dx / dist_safe;
-            let uy = dy / dist_safe;
-            let speed = (dist_safe / dt).min(1800.0 * scale);
+            let speed = raw_speed.min(1800.0 * scale);
             spawn_snowman_puff_spray(puff_x, puff_y, puff_radius, ux, uy, rng, out_spray);
 
             if snowman.visible_tiers > 0 {
@@ -797,8 +801,8 @@ impl ToysEngine {
                         *off += drop_y;
                     }
                 }
-                snowman.lean_vel = (snowman.lean_vel + ux * 5.2).clamp(-9.0, 9.0);
-                snowman.squash_vel = (snowman.squash_vel + 1.4).clamp(-4.0, 4.0);
+                snowman.lean_vel = (snowman.lean_vel + ux * 6.2).clamp(-9.0, 9.0);
+                snowman.squash_vel = (snowman.squash_vel + 2.2).clamp(-4.0, 4.0);
             }
 
             if launched_len < MAX_SNOWMEN {
@@ -820,11 +824,36 @@ impl ToysEngine {
                 });
                 launched_len += 1;
             }
-            knocked_any = true;
+            knocked_snowman = true;
+        }
+
+        for ball in &mut self.snowballs {
+            let scale = ball.ui_scale.clamp(0.75, 2.5);
+            if dist > crate::cursor::MAX_CONTINUOUS_SWEEP_PX * scale
+                || dist < MIN_KNOCK_DIST_FLOOR_PX * scale
+                || raw_speed < 220.0 * scale
+            {
+                continue;
+            }
+            let hit_r = (ball.radius + CURSOR_KNOCK_PADDING_PX + 2.0) * scale;
+            if segment_distance_sq_to_point(ax, ay, bx, by, ball.x, ball.y) > hit_r * hit_r {
+                continue;
+            }
+            let speed = raw_speed.min(1800.0 * scale);
+            if (ball.vx * ux + ball.vy * uy) >= speed * 0.45 {
+                continue;
+            }
+            ball.vx = ux * (speed * 0.34).clamp(115.0 * scale, 380.0 * scale);
+            ball.vy = (uy * 95.0 - 165.0 * scale).clamp(-290.0 * scale, -85.0 * scale);
+            ball.spin_vel = ux * 9.5;
+            ball.squash_vel = (ball.squash_vel + 2.2).clamp(-3.5, 3.5);
+            ball.ttl = ball.ttl.max(3.2);
+            spawn_snowball_kick_puffs(ball.x, ball.y, ball.radius * scale, ux, uy, rng, out_spray);
+            batted_snowball = true;
         }
 
         self.snowmen.retain(|m| m.visible_tiers > 0);
-        if self.snowmen.is_empty() && knocked_any {
+        if self.snowmen.is_empty() && knocked_snowman {
             self.snowman_cooldown = SNOWMAN_COOLDOWN_SECS;
         }
         for slot in &mut launched_buf[..launched_len] {
@@ -832,7 +861,7 @@ impl ToysEngine {
                 self.push_snowball(ball);
             }
         }
-        knocked_any
+        knocked_snowman || batted_snowball
     }
 
     /// Writes currently active toys into caller-provided frame buffers.
@@ -875,9 +904,10 @@ impl ToysEngine {
         self.snowballs.push(ball);
     }
 
-    fn step_snowballs(&mut self, dt: f32) {
+    fn step_snowballs(&mut self, dt: f32, out_spray: &mut Vec<ToySprayParticle>) {
         let air_drag = (-1.2 * dt).exp();
         let ground_drag = (-2.6 * dt).exp();
+        let snowmen = &mut self.snowmen;
         self.snowballs.retain_mut(|b| {
             let scale = b.ui_scale.clamp(0.75, 2.5);
             b.vx *= air_drag;
@@ -904,6 +934,60 @@ impl ToysEngine {
                 b.vy = 0.0;
                 b.vx *= ground_drag;
                 b.spin_vel = b.vx / (b.radius * scale).max(2.0);
+            }
+
+            if b.vx.abs() > 28.0 * scale && b.ttl < 3.35 {
+                for m in snowmen.iter_mut() {
+                    if m.visible_tiers == 0
+                        || (b.baseline_y - m.baseline_y).abs() > PLOW_SNOWMAN_Y_TOLERANCE_PX
+                        || (m.x - b.x) * b.vx <= 0.0
+                    {
+                        continue;
+                    }
+                    let m_scale = m.ui_scale;
+                    let tiers = usize::from(m.visible_tiers).min(3);
+                    let mut hit_tier = false;
+                    for idx in 0..tiers {
+                        let (cx, cy) = m.scaled_tier_center(idx);
+                        let sum_r = m.tier_radii[idx] * m_scale + b.radius * scale + 1.0 * scale;
+                        let dx = b.x - cx;
+                        let dy = b.y - cy;
+                        if dx * dx + dy * dy <= sum_r * sum_r {
+                            hit_tier = true;
+                            break;
+                        }
+                    }
+                    if hit_tier {
+                        let hit_dir = b.vx.signum();
+                        b.vx = -b.vx * 0.48;
+                        b.vy = b.vy.min(-95.0 * scale);
+                        b.squash_vel = (b.squash_vel + 2.2).clamp(-3.5, 3.5);
+                        b.spin_vel = -b.spin_vel * 0.7;
+                        m.lean_vel = (m.lean_vel + hit_dir * 4.2).clamp(-9.0, 9.0);
+                        m.squash_vel = (m.squash_vel - 2.4).clamp(-4.0, 4.0);
+                        m.wave_timer = m.wave_timer.max(1.4);
+                        m.target_look_x = -hit_dir;
+                        for &(ang_sin, ang_cos, spd) in &[
+                            (-0.85_f32, -0.52_f32, 65.0_f32),
+                            (-0.95, 0.30, 82.0),
+                            (-0.62, -0.78, 54.0),
+                            (-0.68, 0.73, 72.0),
+                        ] {
+                            out_spray.push(ToySprayParticle {
+                                x: b.x,
+                                y: b.y,
+                                vx: (ang_cos * spd - hit_dir * 18.0) * scale,
+                                vy: ang_sin * spd * scale,
+                                radius: (2.0 * scale).clamp(1.2, 4.0),
+                                sprite: 0,
+                                alpha: 210,
+                                ttl: 0.42,
+                                max_ttl: 0.42,
+                            });
+                        }
+                        break;
+                    }
+                }
             }
 
             let sq_acc = -65.0 * b.squash - 9.0 * b.squash_vel;
@@ -1292,10 +1376,38 @@ impl ToysEngine {
         }
 
         let engine_scale = self.ui_scale;
+        let mut neighbor_aim: [Option<Facing>; MAX_SNOWMEN] = [None; MAX_SNOWMEN];
+        for (i, si) in self.snowmen.iter().enumerate().take(MAX_SNOWMEN) {
+            if si.visible_tiers == 0 {
+                continue;
+            }
+            let max_dist = 360.0 * si.ui_scale.clamp(0.75, 2.5);
+            let mut best_dist = f32::INFINITY;
+            for (j, sj) in self.snowmen.iter().enumerate() {
+                if i == j
+                    || sj.visible_tiers == 0
+                    || (si.baseline_y - sj.baseline_y).abs() > PLOW_SNOWMAN_Y_TOLERANCE_PX
+                {
+                    continue;
+                }
+                let dist = (sj.x - si.x).abs();
+                if dist <= max_dist && dist < best_dist {
+                    best_dist = dist;
+                    neighbor_aim[i] = Some(if sj.x >= si.x {
+                        Facing::Right
+                    } else {
+                        Facing::Left
+                    });
+                }
+            }
+        }
         let mut tossed_buf: [Option<SnowballAgent>; MAX_SNOWMEN] = [const { None }; MAX_SNOWMEN];
         let mut tossed_len = 0usize;
+        let mut sm_idx = 0usize;
 
         self.snowmen.retain_mut(|snowman| {
+            let cur_idx = sm_idx;
+            sm_idx += 1;
             let Some(span) = find_matching_span_by_owner(spans, snowman.owner, snowman.x) else {
                 return false;
             };
@@ -1434,6 +1546,9 @@ impl ToysEngine {
                             snowman.toss_windup += dt;
                             snowman.wave_timer = snowman.wave_timer.max(0.25);
                             if snowman.toss_windup >= SNOWMAN_TOSS_WINDUP_SECS {
+                                if let Some(aim) = neighbor_aim.get(cur_idx).copied().flatten() {
+                                    snowman.facing = aim;
+                                }
                                 let dir = match snowman.facing {
                                     Facing::Right => 1.0,
                                     Facing::Left => -1.0,
@@ -1901,6 +2016,32 @@ fn spawn_plow_turnaround_puffs(
     }
 }
 
+fn spawn_snowball_kick_puffs(
+    cx: f32,
+    cy: f32,
+    ball_radius: f32,
+    sweep_ux: f32,
+    sweep_uy: f32,
+    rng: &mut SplitMix64,
+    out_spray: &mut Vec<ToySprayParticle>,
+) {
+    let spread = ball_radius.max(2.5) * 0.7;
+    for _ in 0..5 {
+        let max_ttl = rng.range_f32(0.32, 0.62);
+        out_spray.push(ToySprayParticle {
+            x: cx + rng.range_f32(-spread, spread),
+            y: cy + rng.range_f32(-spread, spread),
+            vx: sweep_ux * rng.range_f32(28.0, 96.0) + rng.range_f32(-32.0, 32.0),
+            vy: sweep_uy * rng.range_f32(8.0, 36.0) - rng.range_f32(36.0, 92.0),
+            radius: (ball_radius * rng.range_f32(0.24, 0.44)).clamp(1.4, 3.4),
+            sprite: (rng.next_u64() % 4) as u8,
+            alpha: 225,
+            ttl: max_ttl,
+            max_ttl,
+        });
+    }
+}
+
 fn spawn_snowman_puff_spray(
     cx: f32,
     cy: f32,
@@ -1910,16 +2051,16 @@ fn spawn_snowman_puff_spray(
     rng: &mut SplitMix64,
     out_spray: &mut Vec<ToySprayParticle>,
 ) {
-    let count = 10usize;
-    let spread = tier_radius.max(3.0) * 0.65;
+    let count = 14usize;
+    let spread = tier_radius.max(3.0) * 0.70;
     for _ in 0..count {
-        let max_ttl = rng.range_f32(0.40, 0.85);
+        let max_ttl = rng.range_f32(0.42, 0.88);
         out_spray.push(ToySprayParticle {
             x: cx + rng.range_f32(-spread, spread),
             y: cy + rng.range_f32(-spread, spread),
-            vx: sweep_ux * rng.range_f32(35.0, 110.0) + rng.range_f32(-45.0, 45.0),
-            vy: sweep_uy * rng.range_f32(10.0, 45.0) - rng.range_f32(45.0, 115.0),
-            radius: (tier_radius * rng.range_f32(0.24, 0.44)).clamp(1.6, 4.2),
+            vx: sweep_ux * rng.range_f32(35.0, 120.0) + rng.range_f32(-52.0, 52.0),
+            vy: sweep_uy * rng.range_f32(10.0, 48.0) - rng.range_f32(48.0, 122.0),
+            radius: (tier_radius * rng.range_f32(0.18, 0.46)).clamp(1.4, 4.4),
             sprite: (rng.next_u64() % 4) as u8,
             alpha: 235,
             ttl: max_ttl,
@@ -3540,6 +3681,168 @@ mod tests {
         assert!(
             greeted,
             "expected nearest snowman to wave at arriving snowplow"
+        );
+    }
+
+    #[test]
+    fn cursor_sweep_bats_loose_snowball_and_emits_spray() {
+        let mut engine = ToysEngine::new();
+        let mut rng = SplitMix64::new(0xB477_1001);
+        engine.snowman_cooldown = 12.5;
+        engine.push_snowball(SnowballAgent {
+            x: 240.0,
+            y: 1020.0,
+            vx: 0.0,
+            vy: 0.0,
+            radius: 6.0,
+            baseline_y: 1032.0,
+            clip_x0: 0,
+            clip_x1: 800,
+            ui_scale: 1.0,
+            spin_rad: 0.0,
+            spin_vel: 0.0,
+            squash: 0.0,
+            squash_vel: 0.0,
+            ttl: 2.0,
+        });
+
+        let mut spray = Vec::new();
+        let batted = engine.apply_cursor_knock_with_dt(
+            Some(CursorSample {
+                x: 260,
+                y: 1020,
+                active: true,
+            }),
+            Some(CursorSample {
+                x: 220,
+                y: 1022,
+                active: true,
+            }),
+            1.0 / 60.0,
+            &mut rng,
+            &mut spray,
+        );
+        assert!(batted, "expected brisk sweep to bat the loose snowball");
+        assert_eq!(engine.snowballs.len(), 1);
+        let ball = &engine.snowballs[0];
+        assert!(
+            ball.vx > 80.0,
+            "expected batted snowball rightward impulse, got vx={}",
+            ball.vx
+        );
+        assert!(
+            ball.vy < -50.0,
+            "expected batted snowball upward loft, got vy={}",
+            ball.vy
+        );
+        assert!(ball.spin_vel.abs() > 1.0, "expected batted snowball spin");
+        assert!(
+            !spray.is_empty(),
+            "expected batting a snowball to emit snow spray puffs"
+        );
+        assert!(
+            (engine.snowman_cooldown - 12.5).abs() < 1e-4,
+            "batting a loose snowball alone must not reset snowman_cooldown"
+        );
+    }
+
+    #[test]
+    fn loose_snowball_hitting_snowman_triggers_wobble_bounce_and_wave() {
+        let mut engine = ToysEngine::new();
+        let mut rng = SplitMix64::new(0x5B01_2002);
+        let s = span(82, 0, 800, 1032);
+        let mut spray = Vec::new();
+        engine.trigger_snowman_across_spans(&[s], &mut rng);
+        for _ in 0..80 {
+            engine.step_toys(0.05, &[s], &[0], |_, _, _| 0, &mut rng, &mut spray);
+        }
+        spray.clear();
+
+        let sm_x = engine.snowmen[0].x;
+        let sm_y = engine.snowmen[0].baseline_y - 18.0;
+        engine.push_snowball(SnowballAgent {
+            x: sm_x - 32.0,
+            y: sm_y,
+            vx: 280.0,
+            vy: -10.0,
+            radius: 5.5,
+            baseline_y: 1032.0,
+            clip_x0: 0,
+            clip_x1: 800,
+            ui_scale: 1.0,
+            spin_rad: 0.0,
+            spin_vel: 5.0,
+            squash: 0.0,
+            squash_vel: 0.0,
+            ttl: 3.1,
+        });
+
+        for _ in 0..12 {
+            engine.step_toys(0.02, &[s], &[0], |_, _, _| 0, &mut rng, &mut spray);
+        }
+        let ball = &engine.snowballs[0];
+        assert!(
+            ball.vx < 0.0,
+            "expected snowball to rebound off snowman, got vx={}",
+            ball.vx
+        );
+        let sm = &engine.snowmen[0];
+        assert!(
+            sm.lean_rad.abs() > 0.01 || sm.lean_vel.abs() > 0.05,
+            "expected snowman to wobble on snowball impact"
+        );
+        assert!(
+            sm.squash.abs() > 0.005 || sm.squash_vel.abs() > 0.05,
+            "expected snowman to squash-bounce on snowball impact"
+        );
+        assert!(
+            sm.wave_timer > 0.5,
+            "expected snowman to wave after snowball impact, got {}",
+            sm.wave_timer
+        );
+        assert!(
+            !spray.is_empty(),
+            "expected snowball-snowman impact to emit powder puffs"
+        );
+    }
+
+    #[test]
+    fn gentle_cursor_petting_adds_elastic_squash_bounce_and_wave() {
+        let mut engine = ToysEngine::new();
+        let mut rng = SplitMix64::new(0x9E77_3003);
+        let s = span(83, 0, 800, 1032);
+        let mut spray = Vec::new();
+        engine.trigger_snowman_across_spans(&[s], &mut rng);
+        for _ in 0..80 {
+            engine.step_toys(0.05, &[s], &[0], |_, _, _| 0, &mut rng, &mut spray);
+        }
+
+        let sm_x = engine.snowmen[0].x.round() as i32;
+        let head_y = (engine.snowmen[0].baseline_y - 45.0).round() as i32;
+        let before_tiers = engine.snowmen[0].visible_tiers;
+        let reacted = engine.apply_cursor_proximity(
+            Some(CursorSample {
+                x: sm_x + 4,
+                y: head_y,
+                active: true,
+            }),
+            Some(CursorSample {
+                x: sm_x - 4,
+                y: head_y,
+                active: true,
+            }),
+        );
+        assert!(reacted);
+        assert_eq!(engine.snowmen[0].visible_tiers, before_tiers);
+        assert!(
+            engine.snowmen[0].squash_vel > 0.3,
+            "expected gentle petting to trigger elastic squash bounce, got {}",
+            engine.snowmen[0].squash_vel
+        );
+        assert!(
+            engine.snowmen[0].wave_timer >= 1.0,
+            "expected gentle petting to extend wave timer, got {}",
+            engine.snowmen[0].wave_timer
         );
     }
 }
