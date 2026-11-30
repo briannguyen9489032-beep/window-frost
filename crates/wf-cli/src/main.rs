@@ -246,6 +246,7 @@ pub(crate) struct BenchReport {
     pub scale: f32,
     pub sim_p50_ms: f64,
     pub sim_p95_ms: f64,
+    pub cold_full_ms: f64,
     pub full_p50_ms: f64,
     pub full_p95_ms: f64,
     pub full_max_ms: f64,
@@ -312,6 +313,17 @@ fn run_benchmark(
     let mut sim_samples = Vec::with_capacity(frames);
     let mut full_samples = Vec::with_capacity(frames);
 
+    let t_cold = Instant::now();
+    full_raster.draw(
+        sim_full.frame(),
+        BgraTarget {
+            screen,
+            stride,
+            bytes: &mut full_buf,
+        },
+    );
+    let cold_full_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+
     for _ in 0..frames {
         let t_sim = Instant::now();
         sim_full.step(1.0 / 60.0);
@@ -330,8 +342,10 @@ fn run_benchmark(
         full_samples.push(t_full.elapsed().as_secs_f64() * 1000.0);
     }
     drop(full_buf);
+    drop(full_raster);
+    drop(sim_full);
 
-    // Pass 2: independent simulation + dirty-tracker rasterizer (no L3 eviction from full_buf).
+    // Pass 2 starts after the full-frame working set has been released.
     let mut sim_dirty = Simulation::new(0x0057_4631);
     sim_dirty.set_monitor_bottom_fallback(true);
     sim_dirty.set_display_scale(clamped_scale);
@@ -388,6 +402,7 @@ fn run_benchmark(
         scale: clamped_scale,
         sim_p50_ms,
         sim_p95_ms,
+        cold_full_ms,
         full_p50_ms,
         full_p95_ms,
         full_max_ms,
@@ -1253,7 +1268,7 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             let scale = scale_arg.unwrap_or(if width >= 3000 { 2.0 } else { 1.0 });
             let report = run_benchmark(width, height, frames, preset, scale, 180)?;
             println!(
-                "bench {}x{} ({} frames, preset={}, scale={:.2}):\n  sim:   p50={:.3}ms  p95={:.3}ms\n  full:  p50={:.3}ms  p95={:.3}ms  max={:.3}ms\n  dirty: cold={:.3}ms  p50={:.3}ms  p95={:.3}ms  max={:.3}ms",
+                "bench {}x{} ({} frames, preset={}, scale={:.2}):\n  sim:   p50={:.3}ms  p95={:.3}ms\n  full:  cold={:.3}ms  p50={:.3}ms  p95={:.3}ms  max={:.3}ms\n  dirty: cold={:.3}ms  p50={:.3}ms  p95={:.3}ms  max={:.3}ms",
                 report.width,
                 report.height,
                 report.frames,
@@ -1261,6 +1276,7 @@ fn run_cli(args: &[String]) -> Result<(), String> {
                 report.scale,
                 report.sim_p50_ms,
                 report.sim_p95_ms,
+                report.cold_full_ms,
                 report.full_p50_ms,
                 report.full_p95_ms,
                 report.full_max_ms,
@@ -1516,6 +1532,7 @@ mod tests {
         for t in [
             report.sim_p50_ms,
             report.sim_p95_ms,
+            report.cold_full_ms,
             report.full_p50_ms,
             report.full_p95_ms,
             report.full_max_ms,
