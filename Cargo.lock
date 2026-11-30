@@ -39,7 +39,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "wf-app"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "wf-core",
  "wf-render",
@@ -49,7 +49,7 @@ dependencies = [
 
 [[package]]
 name = "wf-cli"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "wf-core",
  "wf-render",
@@ -58,25 +58,25 @@ dependencies = [
 
 [[package]]
 name = "wf-core"
-version = "0.8.0"
+version = "0.9.0"
 
 [[package]]
 name = "wf-render"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "wf-core",
 ]
 
 [[package]]
 name = "wf-sim"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "wf-core",
 ]
 
 [[package]]
 name = "wf-win32"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "wf-core",
  "windows",

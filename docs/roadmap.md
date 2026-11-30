@@ -158,7 +158,7 @@ Tasks are scoped for atomic commits (typically 100–350 LOC) with explicit crat
 - [x] **M7-08** (`wf-cli`): Add 4K benchmark subcommand (`bench`) reporting sim/full/dirty `p50`/`p95`/`max` raster frame times. Verify: `wf-cli` benchmark unit test + CLI execution.
 - [ ] **M7-09** (`wf-cli`): Generate comprehensive visual regression gallery across M2–M6 features and perform final maintainer visual sign-off.
 - [x] **M7-10** (`scripts/verify.ps1`): Update `verify.ps1` to validate all crates (`wf-cli`), embedded `RT_MANIFEST`, zero dynamic CRT imports, and `unsafe_code = "deny"` compliance. Verify: `./scripts/test-verify.ps1` + CI checks.
-- [ ] **M7-11** (`docs`): Update `README.md`, `CHANGELOG.md`, and verification matrix for `v1.0.0` (`v0.8.0` docs updated; `v1.0.0` sign-off pending).
+- [ ] **M7-11** (`docs`): Update `README.md`, `CHANGELOG.md`, and verification matrix for `v1.0.0` (`v0.9.0` docs updated; `v1.0.0` sign-off pending).
 - [ ] **M7-12** (`Cargo.toml`): Bump workspace version cleanly when maintainer approves `v1.0.0`.
 - [ ] **M7-13** (CI): Verify GitHub Actions Windows CI (`x86_64-pc-windows-msvc` static-CRT) green on `main`.
 - [ ] **M7-14** (Release): Tag & publish `v1.0.0` portable Windows release.
