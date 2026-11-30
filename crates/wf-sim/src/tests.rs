@@ -4658,3 +4658,58 @@ fn steady_state_apply_scene_and_step_preserves_scratch_capacities() {
         cap_scene_surf
     );
 }
+
+#[test]
+fn cursor_swipe_through_window_icicles_shatters_them_into_shards() {
+    let mut sim = Simulation::new(0x5A47_1C1C);
+    let monitor = monitor_1080p();
+    let win = WindowSurface::app(WindowId(1), Rect::new(200, 160, 1000, 420), true);
+    sim.apply_scene(Scene {
+        monitors: vec![monitor],
+        surfaces: vec![win],
+        cursor: None,
+    });
+    let _ = sim.apply_command(Command::SetIciclesEnabled(true));
+    let _ = sim.apply_command(Command::SetCursorBrushEnabled(true));
+
+    for _ in 0..240 {
+        sim.step(1.0 / 30.0);
+    }
+    let before = sim.frame().icicles.to_vec();
+    assert!(
+        !before.is_empty(),
+        "expected icicles to grow along bottom edge"
+    );
+    let target = before[0];
+    let tx = target.x.round() as i32;
+    let ty = target.root_y + (target.length * 0.5).round().max(2.0) as i32;
+
+    sim.apply_cursor(
+        Some(CursorSample {
+            x: tx - 22,
+            y: ty,
+            active: true,
+        }),
+        1.0 / 60.0,
+    );
+    sim.apply_cursor(
+        Some(CursorSample {
+            x: tx + 22,
+            y: ty,
+            active: true,
+        }),
+        1.0 / 60.0,
+    );
+
+    let frame = sim.frame();
+    assert!(
+        frame.icicles.len() < before.len(),
+        "expected cursor swipe to shatter at least one icicle (before={}, after={})",
+        before.len(),
+        frame.icicles.len()
+    );
+    assert!(
+        !frame.shards.is_empty(),
+        "expected shattered icicle to produce falling shards"
+    );
+}

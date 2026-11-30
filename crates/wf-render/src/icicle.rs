@@ -27,9 +27,9 @@ fn icicle_facet_colors(theme: WinterTheme, shadow_t: f64, tip_glint: f64) -> ([f
     match theme {
         WinterTheme::ClassicFrost => (
             [
-                196.0 - 78.0 * shadow_t,
-                236.0 - 44.0 * shadow_t,
-                255.0 - 12.0 * shadow_t,
+                222.0 - 62.0 * shadow_t,
+                242.0 - 36.0 * shadow_t,
+                255.0 - 14.0 * shadow_t,
             ],
             [255.0, 255.0, 255.0],
         ),
@@ -226,7 +226,7 @@ pub fn draw_icicle_with_theme(icicle: &Icicle, theme: WinterTheme, target: &mut 
 
             // Slightly denser frosty root, clearer mid-crystal, bright specular ridge & droplet.
             let body_opacity =
-                (0.82 - 0.12 * t + 0.18 * left_ridge + 0.08 * (1.0 - t).powi(2)).clamp(0.0, 0.96);
+                (0.86 - 0.24 * t + 0.20 * left_ridge + 0.08 * (1.0 - t).powi(2)).clamp(0.0, 0.96);
             let combined_cov =
                 (body_cov * body_opacity).max(tip_glint * (0.45 + 0.55 * glint_pulse));
             let src_a = (combined_cov * alpha_scale * 255.0)

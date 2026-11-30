@@ -576,6 +576,16 @@ impl Simulation {
             }
         }
 
+        if self.app_config.icicles_enabled
+            && self.app_config.cursor_brush_enabled
+            && self
+                .icicles
+                .snap_icicles_along_cursor(sample, prev_cursor, dt_secs)
+                > 0
+        {
+            changed = true;
+        }
+
         if self.app_config.toys_enabled {
             if self.toys.apply_cursor_proximity(sample, prev_cursor) {
                 changed = true;
@@ -1951,10 +1961,10 @@ impl Simulation {
         let depth = pick_depth_layer(self.rng.next_f32());
         let profile = profile_for_layer(depth);
         let speed_jitter = self.rng.range_f32(0.85, 1.15);
-        let vy = self.config.gravity_px_per_sec * profile.speed_scale * speed_jitter;
-        let base_radius = profile.sample_radius(self.rng.next_f32());
+        let mut vy = self.config.gravity_px_per_sec * profile.speed_scale * speed_jitter;
+        let mut base_radius = profile.sample_radius(self.rng.next_f32());
 
-        let (x, y, radius) = if random_y {
+        let (x, y, mut radius) = if random_y {
             let mut total_logical_area = 0.0f64;
             let mut weighted: Vec<(Rect, f32, f64)> = Vec::with_capacity(self.monitors.len());
             for &m in &self.monitors {
@@ -2066,19 +2076,26 @@ impl Simulation {
         let vx = self.rng.range_f32(-10.0, 10.0);
         let sway_phase = self.rng.range_f32(0.0, std::f32::consts::TAU);
         let sway_amp = self.rng.range_f32(6.0, 18.0) * profile.wind_sensitivity;
-        const NEAR_SPRITES: [u8; 8] = [0, 0, 0, 0, 6, 6, 6, 5];
+        const NEAR_SPRITES: [u8; 8] = [0, 0, 5, 6, 0, 5, 6, 5];
         const MID_SPRITES: [u8; 8] = [1, 2, 3, 4, 5, 7, 1, 6];
         const FAR_SPRITES: [u8; 4] = [0, 3, 0, 6];
+        let sprite_roll = self.rng.next_u64();
         let sprite = match depth {
-            DepthLayer::Near => NEAR_SPRITES[(self.rng.next_u64() & 7) as usize],
-            DepthLayer::Mid => MID_SPRITES[(self.rng.next_u64() & 7) as usize],
-            DepthLayer::Far => FAR_SPRITES[(self.rng.next_u64() & 3) as usize],
+            DepthLayer::Near => NEAR_SPRITES[(sprite_roll & 7) as usize],
+            DepthLayer::Mid => MID_SPRITES[(sprite_roll & 7) as usize],
+            DepthLayer::Far => FAR_SPRITES[(sprite_roll & 3) as usize],
         };
         let raw_alpha = profile.sample_alpha(self.rng.next_f32());
-        let alpha = match depth {
+        let mut alpha = match depth {
             DepthLayer::Near => ((u16::from(raw_alpha) * 82) / 100).clamp(172, 224) as u8,
             DepthLayer::Mid | DepthLayer::Far => raw_alpha,
         };
+        if depth == DepthLayer::Near && sprite == 5 && ((sprite_roll >> 3) & 3) == 0 {
+            base_radius *= 1.45;
+            radius *= 1.45;
+            vy *= 0.85;
+            alpha = alpha.clamp(174, 198);
+        }
         let pass_through = self.rng.next_f32() < profile.pass_through_prob;
         let rotation_rad = self.rng.range_f32(0.0, std::f32::consts::TAU);
         let rot_speed = self.rng.range_f32(-0.9, 0.9);

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use wf_core::{FallingShard, Icicle, Rect, Scene, SurfaceKind, WindowId};
+use wf_core::{CursorSample, FallingShard, Icicle, Rect, Scene, SurfaceKind, WindowId};
 
 use crate::rng::SplitMix64;
 
@@ -460,6 +460,64 @@ impl IcicleEngine {
             let overlaps_y = (slot.root_y as f32 + slot.length) > rect.top as f32
                 && (slot.root_y as f32) < rect.bottom as f32;
             if overlaps_x && overlaps_y {
+                let removed = self.slots.swap_remove(idx);
+                Self::push_shard_with_velocity(&mut self.shards, &removed, vx, vy, false);
+                snapped += 1;
+            } else {
+                idx += 1;
+            }
+        }
+        snapped
+    }
+
+    /// Snaps any attached icicle intersected by a brisk cursor sweep into falling shards.
+    pub fn snap_icicles_along_cursor(
+        &mut self,
+        cursor: Option<CursorSample>,
+        prev_cursor: Option<CursorSample>,
+        dt_secs: f32,
+    ) -> usize {
+        if self.paused {
+            return 0;
+        }
+        let (Some(cur), Some(prev)) = (cursor, prev_cursor) else {
+            return 0;
+        };
+        if !cur.active || !prev.active {
+            return 0;
+        }
+        if !dt_secs.is_finite() || dt_secs <= 0.0 || dt_secs > 0.25 {
+            return 0;
+        }
+        let dt = dt_secs.max(1.0 / 240.0);
+        let dx = (i64::from(cur.x) - i64::from(prev.x)) as f32;
+        let dy = (i64::from(cur.y) - i64::from(prev.y)) as f32;
+        let dist = dx.hypot(dy);
+        let ax = prev.x as f32;
+        let ay = prev.y as f32;
+        let bx = cur.x as f32;
+        let by = cur.y as f32;
+
+        let mut snapped = 0usize;
+        let mut idx = 0usize;
+        while idx < self.slots.len() {
+            let slot = &self.slots[idx];
+            let s = slot.scale.clamp(0.75, 2.5);
+            if dist > crate::cursor::MAX_CONTINUOUS_SWEEP_PX * s
+                || dist < 2.0 * s
+                || (dist / dt) < 360.0 * s
+            {
+                idx += 1;
+                continue;
+            }
+            let half_w = slot.root_width * 0.5 + 5.0 * s;
+            let min_x = slot.x - half_w;
+            let max_x = slot.x + half_w;
+            let min_y = slot.root_y as f32;
+            let max_y = min_y + slot.length;
+            if segment_intersects_aabb((ax, ay, bx, by), (min_x, min_y, max_x, max_y)) {
+                let vx = (dx / dt).clamp(-260.0 * s, 260.0 * s) * 0.35;
+                let vy = (dy / dt).clamp(-120.0 * s, 140.0 * s) * 0.20 - 25.0 * s;
                 let removed = self.slots.swap_remove(idx);
                 Self::push_shard_with_velocity(&mut self.shards, &removed, vx, vy, false);
                 snapped += 1;
@@ -1150,8 +1208,8 @@ impl IcicleEngine {
             let max_target = (44.0 * s).min(max_len).max(min_target);
             let target_length = rng.range_f32(min_target, max_target).max(min_target);
             let length_frac = ((target_length / s - 8.0) / 36.0).clamp(0.0, 1.0);
-            let width_lo = (2.8 + 1.7 * length_frac) * s;
-            let width_hi = (4.4 + 4.1 * length_frac) * s;
+            let width_lo = (2.1 + 1.3 * length_frac) * s;
+            let width_hi = (3.4 + 2.8 * length_frac) * s;
             let root_width = rng
                 .range_f32(width_lo, width_hi)
                 .min((max_len * 0.45).max(3.5 * s));
@@ -1207,9 +1265,45 @@ fn is_shard_within_monitors(x: f32, y: f32, monitors: &[Rect]) -> bool {
     }
 }
 
+fn segment_intersects_aabb(
+    (ax, ay, bx, by): (f32, f32, f32, f32),
+    (min_x, min_y, max_x, max_y): (f32, f32, f32, f32),
+) -> bool {
+    let mut t0 = 0.0_f32;
+    let mut t1 = 1.0_f32;
+    let dx = bx - ax;
+    let dy = by - ay;
+    for (p, q) in [
+        (-dx, ax - min_x),
+        (dx, max_x - ax),
+        (-dy, ay - min_y),
+        (dy, max_y - ay),
+    ] {
+        if p.abs() <= f32::EPSILON {
+            if q < 0.0 {
+                return false;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return false;
+                }
+                t0 = t0.max(r);
+            } else {
+                if r < t0 {
+                    return false;
+                }
+                t1 = t1.min(r);
+            }
+        }
+    }
+    t0 <= t1
+}
+
 #[cfg(test)]
 mod tests {
-    use wf_core::{Edge, FallingShard, Icicle, Rect, Scene, WindowId, WindowSurface};
+    use wf_core::{CursorSample, Edge, FallingShard, Icicle, Rect, Scene, WindowId, WindowSurface};
 
     use super::{
         DEFAULT_MAX_ICICLE_LENGTH, ExposedBottomEdge, IcicleEngine, MAX_ICICLES,
@@ -1718,5 +1812,88 @@ mod tests {
             sec_max_w > pri_max_w * 1.25,
             "expected 2.0x secondary icicles wider than 1.0x (pri={pri_max_w}, sec={sec_max_w})"
         );
+    }
+
+    #[test]
+    fn brisk_cursor_swipe_snaps_intersected_icicles_while_slow_hover_leaves_intact() {
+        let mut engine = IcicleEngine::new();
+        let scene = make_scene(vec![WindowSurface::app(
+            WindowId(55),
+            Rect::new(100, 100, 900, 300),
+            true,
+        )]);
+        engine.apply_scene(&scene, true, false);
+        let mut rng = SplitMix64::new(0x1C1C_54AF);
+        for _ in 0..180 {
+            engine.step(1.0 / 30.0, &scene.monitors, true, true, &mut rng);
+        }
+        let mut icicles = Vec::new();
+        let mut shards = Vec::new();
+        engine.fill_frame(&mut icicles, &mut shards);
+        assert!(icicles.len() >= 4, "expected multiple grown icicles");
+        icicles.sort_by(|a, b| a.x.total_cmp(&b.x));
+        let target = icicles[0];
+        let far = icicles[icicles.len() - 1];
+        assert!(
+            far.x - target.x > 60.0,
+            "expected a distant icicle outside swipe range"
+        );
+        let initial_count = engine.icicle_count();
+        let hit_y = target.root_y + (target.length * 0.5).round() as i32;
+        let tx = target.x.round() as i32;
+
+        // Slow hover (< 360 px/s) leaves all icicles intact.
+        let slow = engine.snap_icicles_along_cursor(
+            Some(CursorSample {
+                x: tx + 2,
+                y: hit_y,
+                active: true,
+            }),
+            Some(CursorSample {
+                x: tx - 2,
+                y: hit_y,
+                active: true,
+            }),
+            1.0 / 30.0,
+        );
+        assert_eq!(slow, 0);
+        assert_eq!(engine.icicle_count(), initial_count);
+
+        // Large jump (> MAX_CONTINUOUS_SWEEP_PX) is a teleport and snaps 0.
+        let teleport = engine.snap_icicles_along_cursor(
+            Some(CursorSample {
+                x: tx + 300,
+                y: hit_y,
+                active: true,
+            }),
+            Some(CursorSample {
+                x: tx - 300,
+                y: hit_y,
+                active: true,
+            }),
+            1.0 / 60.0,
+        );
+        assert_eq!(teleport, 0);
+        assert_eq!(engine.icicle_count(), initial_count);
+
+        // Brisk swipe right through `target` snaps it into falling shards while leaving `far` intact.
+        let snapped = engine.snap_icicles_along_cursor(
+            Some(CursorSample {
+                x: tx + 16,
+                y: hit_y,
+                active: true,
+            }),
+            Some(CursorSample {
+                x: tx - 16,
+                y: hit_y,
+                active: true,
+            }),
+            1.0 / 60.0,
+        );
+        assert!(snapped >= 1);
+        assert_eq!(engine.icicle_count(), initial_count - snapped);
+        engine.fill_frame(&mut icicles, &mut shards);
+        assert!(!shards.is_empty());
+        assert!(icicles.iter().any(|ic| (ic.x - far.x).abs() < 0.5));
     }
 }

@@ -4,9 +4,9 @@ use crate::blend_premul_bgra;
 use wf_core::{BgraTarget, DriftSegment, WinterTheme};
 
 const COLOR_CREST: [f64; 3] = [255.0, 255.0, 255.0]; // #FFFFFF
-const COLOR_UPPER: [f64; 3] = [242.0, 249.0, 255.0]; // #F2F9FF
-const COLOR_LOWER: [f64; 3] = [160.0, 194.0, 232.0]; // #A0C2E8
-const COLOR_BASE: [f64; 3] = [100.0, 140.0, 188.0]; // #648CBC
+const COLOR_UPPER: [f64; 3] = [252.0, 254.0, 255.0]; // #FCFEFF
+const COLOR_LOWER: [f64; 3] = [184.0, 208.0, 236.0]; // #B8D0EC
+const COLOR_BASE: [f64; 3] = [118.0, 152.0, 196.0]; // #7698C4
 const COLOR_RIM: [f64; 3] = [156.0, 186.0, 220.0]; // #9CBADC
 
 /// Minimum drift segment width in columns required to render a bezel overhang lip.
@@ -267,7 +267,8 @@ pub(crate) fn draw_sculpted_drift_with_scratch(
 
             let depth_from_crest = (smooth_h - (row_bot_rel + 0.5)).max(0.0);
             if depth_from_crest >= 1.95 && dist_from_base >= 4 && cov >= 0.999 {
-                let body_t = smoothstep_f32((depth_from_crest - 1.5) * inv_body_span);
+                let raw_body_t = ((depth_from_crest - 1.5) * inv_body_span).clamp(0.0, 1.0);
+                let body_t = smoothstep_f32(raw_body_t.powf(1.35));
                 let mut rgb = lerp_rgb_f32(upper, lower, body_t);
                 if slope_lit > 0.0 {
                     rgb = lerp_rgb_f32(rgb, crest, slope_lit * 0.22);
@@ -283,7 +284,8 @@ pub(crate) fn draw_sculpted_drift_with_scratch(
             }
 
             let crest_t = smoothstep_f32((depth_from_crest - 0.5) / 1.4);
-            let body_t = smoothstep_f32((depth_from_crest - 1.5) * inv_body_span);
+            let raw_body_t = ((depth_from_crest - 1.5) * inv_body_span).clamp(0.0, 1.0);
+            let body_t = smoothstep_f32(raw_body_t.powf(1.35));
             let body_rgb = lerp_rgb_f32(upper, lower, body_t);
             let mut rgb = lerp_rgb_f32(crest, body_rgb, crest_t);
             if depth_from_crest < 0.95 {
