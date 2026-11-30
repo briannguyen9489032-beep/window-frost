@@ -2148,7 +2148,7 @@ impl Simulation {
         let sway_phase = self.rng.range_f32(0.0, std::f32::consts::TAU);
         let sway_amp = self.rng.range_f32(6.0, 18.0) * profile.wind_sensitivity;
         const NEAR_SPRITES: [u8; 8] = [0, 0, 5, 6, 0, 5, 6, 5];
-        const MID_SPRITES: [u8; 8] = [1, 4, 3, 7, 2, 5, 4, 7];
+        const MID_SPRITES: [u8; 8] = [0, 6, 4, 3, 0, 7, 1, 2];
         const FAR_SPRITES: [u8; 4] = [0, 3, 0, 6];
         let sprite_roll = self.rng.next_u64();
         let sprite = match depth {
@@ -2165,7 +2165,7 @@ impl Simulation {
         let rotation_rad = self.rng.range_f32(0.0, std::f32::consts::TAU);
         let mut rot_speed = self.rng.range_f32(-0.9, 0.9);
         let flutter_phase = self.rng.range_f32(0.0, std::f32::consts::TAU);
-        if depth == DepthLayer::Mid && matches!(sprite, 4 | 7) && ((sprite_roll >> 3) & 15) == 0 {
+        if depth == DepthLayer::Mid && matches!(sprite, 4 | 7) && ((sprite_roll >> 3) & 7) == 0 {
             let hero_scale = 2.80 + (((sprite_roll >> 7) & 7) as f32) * 0.22;
             base_radius *= hero_scale;
             radius *= hero_scale;
@@ -3027,23 +3027,23 @@ fn organic_column_cap(
     let wind = wind_bias.clamp(-1.0, 1.0);
     if kind == SurfaceKind::DesktopIcon {
         let dome =
-            0.78 + 0.22 * (std::f32::consts::PI * frac).sin() + 0.03 * wind * (2.0 * frac - 1.0);
-        return (f32::from(hard_cap) * dome.clamp(0.68, 1.0))
+            0.80 + 0.20 * (std::f32::consts::PI * frac).sin() + 0.03 * wind * (2.0 * frac - 1.0);
+        return (f32::from(hard_cap) * dome.clamp(0.70, 1.0))
             .round()
             .clamp(1.0, f32::from(hard_cap)) as u8;
     }
     let phase = ((owner_id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as f32) * 0.001;
     let u = (col_idx as f32) / scale.clamp(0.75, 2.5);
     let wave = 0.50
-        + 0.28 * (u * 0.048 + phase).sin()
-        + 0.14 * (u * 0.102 - phase * 1.7).cos()
-        + 0.08 * (u * 0.205 + phase * 2.3).sin();
+        + 0.28 * (u * 0.032 + phase).sin()
+        + 0.14 * (u * 0.070 - phase * 1.7).cos()
+        + 0.08 * (u * 0.140 + phase * 2.3).sin();
     let wind_tilt = if kind == SurfaceKind::AppWindow {
         0.04 * wind * (2.0 * frac - 1.0)
     } else {
         0.0
     };
-    let env = (0.74 + 0.26 * wave + wind_tilt).clamp(0.72, 1.0);
+    let env = (0.78 + 0.22 * wave + wind_tilt).clamp(0.76, 1.0);
     (f32::from(hard_cap) * env)
         .round()
         .clamp(1.0, f32::from(hard_cap)) as u8
@@ -3068,7 +3068,7 @@ fn deposit_live_snow_pillow_scaled(
     };
     let width = owner.cells.len();
     if (s - 1.0).abs() <= 0.05 {
-        let Some((center, run_start, run_end)) = find_contiguous_exposed_run(owner, hit_x, 34)
+        let Some((center, run_start, run_end)) = find_contiguous_exposed_run(owner, hit_x, 44)
         else {
             return;
         };
@@ -3091,27 +3091,27 @@ fn deposit_live_snow_pillow_scaled(
                 }
             }
         }
-        relax_exposed_window(owner, center, run_start, run_end, 34, 8, true);
+        relax_exposed_window(owner, center, run_start, run_end, 44, 11, true);
         return;
     }
 
-    let relax_radius = (34.0 * s).round().clamp(24.0, 96.0) as usize;
+    let relax_radius = (44.0 * s).round().clamp(28.0, 112.0) as usize;
     let Some((center, run_start, run_end)) =
         find_contiguous_exposed_run(owner, hit_x, relax_radius)
     else {
         return;
     };
 
-    let half_w = (15.0 * s).round().clamp(11.0, 36.0) as isize;
+    let half_w = (18.0 * s).round().clamp(12.0, 44.0) as isize;
     for offset in -half_w..=half_w {
         let pos = center as isize + offset;
         if pos >= run_start as isize && pos < run_end as isize {
             let d = (offset as f32).abs() / s;
-            if d > 15.0 {
+            if d > 18.0 {
                 continue;
             }
-            let bell = 0.5 + 0.5 * (std::f32::consts::PI * d / 15.0).cos();
-            let amount = (2.5 * bell * s).round().clamp(0.0, 12.0) as u8;
+            let bell = 0.5 + 0.5 * (std::f32::consts::PI * d / 18.0).cos();
+            let amount = (2.15 * bell * s).round().clamp(0.0, 12.0) as u8;
             if amount == 0 {
                 continue;
             }
@@ -3132,7 +3132,7 @@ fn deposit_live_snow_pillow_scaled(
         }
     }
 
-    relax_exposed_window(owner, center, run_start, run_end, relax_radius, 8, true);
+    relax_exposed_window(owner, center, run_start, run_end, relax_radius, 11, true);
 }
 
 fn find_contiguous_exposed_run(
@@ -3422,6 +3422,59 @@ fn relax_curvature_and_peaks(cells: &mut [u8], caps: &[u8], start: usize, end: u
                     cells[idx + 1] = next_h - 1;
                     cells[idx + 2] = right_h + 1;
                 }
+            }
+        }
+    }
+    // Bidirectional 4-step gentle-slope leveling melts long staircase slopes into velvety drifts.
+    if end.saturating_sub(start) >= 5 {
+        for idx in start..(end - 4) {
+            let far = idx + 4;
+            let left_h = cells[idx];
+            let mid1_h = cells[idx + 1];
+            let mid2_h = cells[idx + 2];
+            let mid3_h = cells[idx + 3];
+            let right_h = cells[far];
+            if left_h >= right_h.saturating_add(2)
+                && left_h >= mid1_h
+                && mid1_h >= mid2_h
+                && mid2_h >= mid3_h
+                && right_h < caps[far]
+            {
+                cells[idx] = left_h - 1;
+                cells[far] = right_h + 1;
+            } else if right_h >= left_h.saturating_add(2)
+                && right_h >= mid3_h
+                && mid3_h >= mid2_h
+                && mid2_h >= mid1_h
+                && left_h < caps[idx]
+            {
+                cells[far] = right_h - 1;
+                cells[idx] = left_h + 1;
+            }
+        }
+        for idx in (start..(end - 4)).rev() {
+            let far = idx + 4;
+            let left_h = cells[idx];
+            let mid1_h = cells[idx + 1];
+            let mid2_h = cells[idx + 2];
+            let mid3_h = cells[idx + 3];
+            let right_h = cells[far];
+            if left_h >= right_h.saturating_add(2)
+                && left_h >= mid1_h
+                && mid1_h >= mid2_h
+                && mid2_h >= mid3_h
+                && right_h < caps[far]
+            {
+                cells[idx] = left_h - 1;
+                cells[far] = right_h + 1;
+            } else if right_h >= left_h.saturating_add(2)
+                && right_h >= mid3_h
+                && mid3_h >= mid2_h
+                && mid2_h >= mid1_h
+                && left_h < caps[idx]
+            {
+                cells[far] = right_h - 1;
+                cells[idx] = left_h + 1;
             }
         }
     }
