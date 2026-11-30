@@ -1,6 +1,6 @@
 # Window Frost — `v0.8.0` Continuation Handoff Guide
 
-This document summarizes the verified state of Window Frost at `v0.8.0` (`main` after Pass 16A / Pass 16B) so development and final Windows 11 sign-off can resume cleanly on a new workstation.
+This document records the `v0.8.0` baseline and the Pass 17 continuation work so development and final Windows 11 sign-off can resume on another workstation.
 
 ---
 
@@ -38,7 +38,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 # Full deterministic workspace tests
 cargo test --workspace --locked
 
-# PE / manifest self-test (standalone: negative fixtures set child $LASTEXITCODE internally, so check $? rather than $LASTEXITCODE)
+# PE / manifest self-test
 .\scripts\test-verify.ps1
 
 # Optimized release build
@@ -72,17 +72,22 @@ Note on CI vs. local GNU toolchain: local `x86_64-pc-windows-gnullvm` builds lin
 
 ---
 
-## 4. Next Recommended Engineering Pass — Pass 17 (Pre-`v1.0.0` Polish)
+## 4. Pass 17 Progress
 
-1. **P1 — Synchronous Cold 4K `200%` Corner-Frost Cache Bake (`~366–414ms`):**
-   - `ensure_entry_and_premul` / `sample_corner_pixel_base` in `crates/wf-render/src/frost.rs` synthesizes up to four `440×440` 4-octave fBm corner patches inline on the message-pump thread during startup, first uncached `WinterTheme` switches, and layout/DPI changes.
-   - Speed up cold corner-frost tile synthesis (preserving visual quality across all 5 themes) or bound per-tick generation work so cold paint/theme/DPI transitions do not block Settings/Tray input handling.
-2. **P2 — 4K Drift Parity Witness Screen Crop (`crates/wf-render/src/lib.rs`):**
-   - In `cached_drift_body_matches_direct_at_4k_baseline_1800_witness`, set `screen.top = 0` (height covering `0..1820`) so the uncached direct reference path truly exercises `base_y = 1800` instead of cropping to local `y = 60`.
-3. **P2 — Diagonal Crest Strike Collision (`crates/wf-sim/src/lib.rs`):**
-   - Inside flake-to-drift sweep collision, evaluate `visible_crest_height_at` at the interpolated landing column (`x_hit`) in addition to the incoming column so steep diagonal downward strikes into rising open-end shoulders cannot tunnel without registering contact.
-4. **P2 — `wf-cli bench` Pass Symmetry (`crates/wf-cli/src/main.rs`):**
-   - Inside `run_benchmark`, explicitly `drop` `sim_full` and `full_raster` alongside `full_buf` before allocating pass two (`dirty`), and report `cold_full_ms` separately from warm `full p50/p95/max` symmetrically with `dirty`.
+- Large cold corner-frost cache fills bake independent corners concurrently on systems with multiple available CPUs. Both paths use the same sampler. The large-tile parity test compares all five themes against the stateless render at 200% scale.
+- The cached/direct drift comparison uses a local baseline at `y = 1800` and checks that it actually draws a drift before comparing pixels.
+- Flakes trace the visible crest across each crossed column. The deterministic regression covers diagonal contact from both sides of a rising shoulder.
+- The 4K benchmark measures both cold frames separately and releases the first pass’s renderer, simulation, and buffer before starting the dirty pass.
+- The PE fixture suite exits successfully after its expected rejections. GitHub Actions previously marked the passing suite failed because it inherited the final fixture’s exit code. The runner’s exit-code check reproduced the failure locally and now returns zero after all 17 assertions pass. [Failing run on `main`](https://github.com/briannguyen9489032-beep/window-frost/actions/runs/46354522003)
+
+### Cold-frame results at 4K and 200% scale
+
+Median of three alternating runs per build and preset on one Windows 11 machine. Each run uses the headless `wf-cli bench` workload at 3840×2160 with 120 warm frames. The first frame still waits for the tiles to finish. Input responsiveness during live theme changes and display reconfiguration remains a Windows desktop test.
+
+| Preset | Cold full before → after | Cold dirty before → after |
+|---|---:|---:|
+| Gentle Snow | 361 → 128 ms | 356 → 121 ms |
+| Blizzard | 388 → 131 ms | 407 → 132 ms |
 
 ---
 
@@ -95,3 +100,20 @@ Before updating [docs/verification-m1.md](verification-m1.md), [docs/roadmap.md]
 - **Transactional Settings, Tray & Startup (`verification-m1.md` Row 5, `M6-16`):** Test open-preset browsing + `Escape`/click-away cancel (verifying zero changes to custom sliders or `%APPDATA%\WindowFrost\config.json`), same-preset reset, keyboard `Tab` / screen-reader accessibility, `Releases Page...` browser handoff, and `HKCU\...\Run\WindowFrost` startup toggle.
 - **Mixed-DPI / Negative-Origin Hot-Plug & Power (`verification-m1.md` Row 6, `M7-04..M7-07`):** Exercise `100%` + `200%` adjacent monitors, negative-origin portrait monitors, unplugging the secondary monitor while `SettingsWindow` is open, `F11` fullscreen suppression, sleep/lock resume, and battery throttling (`AutoThrottle` / `PauseOnBattery`).
 - **Roadmap Gate Notes (`docs/roadmap.md`):** Keep `M5-16`, `M6-16`, `M7-07`, `M7-09`, `M7-11..M7-14` tied strictly to physical Windows 11 / CI evidence; `M7-03` remains guarded by safe capacity-invariance tests under the workspace `unsafe_code = "deny"` policy (external `GlobalAlloc` counting requires opting out of `deny` or an external harness).
+
+## 6. Ongoing Verification and Product Comparison
+
+At the start of each work batch, check `main` and the latest Windows CI run. Pick a ready roadmap task with a concrete expected result. Run the focused check after each fix, then run the workspace gate, inspect the relevant `wf-cli` PNGs, and have another contributor review the exact candidate commit. While checks are running, keep diagnosing failures and working through ready independent items. Record the tested commit, the portable executable’s SHA-256 when applicable, and any pending desktop checks here so the next batch can resume.
+
+Craft Common Actions verifies each compiled input before packaging and checks that intermediate files stay out of the shipped set. Apply the same pattern to Window Frost by tying each live test and release claim to the specific PE-verified executable and its digest. [Upstream change and fixture checks](https://github.com/storytold/craft-common-actions/pull/432)
+
+### Paid reference product
+
+Use Snowfall for Windows as the working reference based on its public feature description. Compare what the vendor advertises with what Window Frost’s own build can demonstrate. Use the [Window Frost specification](product-spec.md) and public Windows API documentation for design and implementation. [Snowfall for Windows](https://snowfallmac.com/windows)
+
+| Area | Public Snowfall description | Window Frost evidence and follow-up |
+|---|---|---|
+| Everyday use | Snow settles on open windows and the taskbar while clicks pass through. | Window Frost implements these behaviors. Run the overlapping-window click, type, drag, and close sequence using the PE-verified executable. |
+| Effect controls | Separate controls for the snowman, snowplow, icicles, and pointer interaction. | Window Frost already has independent icicle and cursor controls. One setting controls its two toys. Consider separate toy controls after the Settings and accessibility checks. |
+| Desktop icons | Snow can settle on desktop icons. | The Window Frost product spec already lists an optional desktop icon shelf. Treat it as a follow-up and verify Explorer visibility and input behavior if it enters scope. |
+| Performance | The vendor describes GPU rendering and reduced work when idle. | Window Frost uses a CPU renderer with dirty updates and battery-aware throttling. Check live Settings responsiveness, fullscreen suppression, and 100%/200% mixed-DPI behavior as well as headless timing. |
