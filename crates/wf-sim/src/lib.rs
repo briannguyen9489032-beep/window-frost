@@ -51,8 +51,8 @@ impl Default for SimConfig {
     fn default() -> Self {
         Self {
             max_drift_height: DEFAULT_MAX_DRIFT_HEIGHT,
-            flakes_per_megapixel: 340.0,
-            min_flakes: 160,
+            flakes_per_megapixel: 380.0,
+            min_flakes: 200,
             max_flakes: 960,
             gravity_px_per_sec: 72.0,
             detach_gravity_px_per_sec: 260.0,
@@ -378,9 +378,9 @@ impl Simulation {
             (f32::from(DEFAULT_MAX_DRIFT_HEIGHT) * cfg.snow_depth * self.display_scale)
                 .round()
                 .clamp(6.0, 44.0) as u8;
-        self.config.flakes_per_megapixel = 110.0 + cfg.intensity * 560.0;
-        self.config.min_flakes = (80.0 + cfg.intensity * 260.0).round() as usize;
-        self.config.max_flakes = (220.0 + cfg.intensity * 780.0).round() as usize;
+        self.config.flakes_per_megapixel = 140.0 + cfg.intensity * 600.0;
+        self.config.min_flakes = (100.0 + cfg.intensity * 260.0).round() as usize;
+        self.config.max_flakes = (260.0 + cfg.intensity * 740.0).round() as usize;
         if snap_wind {
             self.wind_field.set_wind(cfg.wind);
             self.wind_field.set_mode(cfg.wind_mode);
@@ -2161,22 +2161,24 @@ impl Simulation {
             DepthLayer::Near => ((u16::from(raw_alpha) * 82) / 100).clamp(172, 224) as u8,
             DepthLayer::Mid | DepthLayer::Far => raw_alpha,
         };
-        if depth == DepthLayer::Mid && matches!(sprite, 4 | 7) && ((sprite_roll >> 3) & 7) == 0 {
-            let hero_scale = 2.00 + (((sprite_roll >> 6) & 7) as f32) * 0.14;
+        let mut pass_through = self.rng.next_f32() < profile.pass_through_prob;
+        let rotation_rad = self.rng.range_f32(0.0, std::f32::consts::TAU);
+        let mut rot_speed = self.rng.range_f32(-0.9, 0.9);
+        let flutter_phase = self.rng.range_f32(0.0, std::f32::consts::TAU);
+        if depth == DepthLayer::Mid && matches!(sprite, 4 | 7) && ((sprite_roll >> 3) & 15) == 0 {
+            let hero_scale = 2.80 + (((sprite_roll >> 7) & 7) as f32) * 0.22;
             base_radius *= hero_scale;
             radius *= hero_scale;
-            vy *= 0.78;
-            alpha = alpha.clamp(128, 168);
+            vy *= 0.58;
+            alpha = alpha.clamp(112, 154);
+            pass_through = true;
+            rot_speed *= 0.45;
         } else if depth == DepthLayer::Near && sprite == 5 && ((sprite_roll >> 3) & 3) == 0 {
             base_radius *= 1.45;
             radius *= 1.45;
             vy *= 0.85;
             alpha = alpha.clamp(174, 198);
         }
-        let pass_through = self.rng.next_f32() < profile.pass_through_prob;
-        let rotation_rad = self.rng.range_f32(0.0, std::f32::consts::TAU);
-        let rot_speed = self.rng.range_f32(-0.9, 0.9);
-        let flutter_phase = self.rng.range_f32(0.0, std::f32::consts::TAU);
 
         Some(AmbientFlake {
             x,
@@ -2317,10 +2319,20 @@ impl Simulation {
                 if run_end - run_start < 2 {
                     continue;
                 }
-                for _ in 0..2 {
+                let relax_passes = if matches!(
+                    owner.kind,
+                    SurfaceKind::Taskbar | SurfaceKind::MonitorBottom
+                ) {
+                    3
+                } else {
+                    2
+                };
+                for pass in 0..relax_passes {
                     relax_repose_pass(&mut owner.cells, &owner.caps, run_start, run_end);
                     relax_curvature_and_peaks(&mut owner.cells, &owner.caps, run_start, run_end);
-                    relax_repose_pass(&mut owner.cells, &owner.caps, run_start, run_end);
+                    if pass < 2 {
+                        relax_repose_pass(&mut owner.cells, &owner.caps, run_start, run_end);
+                    }
                 }
 
                 // Soft rounded-corner edge taper at AppWindow (6..12px) and DesktopIcon (4px) corners.
@@ -3015,8 +3027,8 @@ fn organic_column_cap(
     let wind = wind_bias.clamp(-1.0, 1.0);
     if kind == SurfaceKind::DesktopIcon {
         let dome =
-            0.66 + 0.34 * (std::f32::consts::PI * frac).sin() + 0.06 * wind * (2.0 * frac - 1.0);
-        return (f32::from(hard_cap) * dome.clamp(0.55, 1.0))
+            0.78 + 0.22 * (std::f32::consts::PI * frac).sin() + 0.03 * wind * (2.0 * frac - 1.0);
+        return (f32::from(hard_cap) * dome.clamp(0.68, 1.0))
             .round()
             .clamp(1.0, f32::from(hard_cap)) as u8;
     }
@@ -3090,24 +3102,19 @@ fn deposit_live_snow_pillow_scaled(
         return;
     };
 
-    let half_w = (11.0 * s).round().clamp(8.0, 28.0) as isize;
+    let half_w = (15.0 * s).round().clamp(11.0, 36.0) as isize;
     for offset in -half_w..=half_w {
         let pos = center as isize + offset;
         if pos >= run_start as isize && pos < run_end as isize {
             let d = (offset as f32).abs() / s;
-            let base = if d <= 2.2 {
-                3.0
-            } else if d <= 5.2 {
-                2.0
-            } else if d <= 11.2 {
-                1.0
-            } else {
-                0.0
-            };
-            if base <= 0.0 {
+            if d > 15.0 {
                 continue;
             }
-            let amount = (base * s).round().max(1.0).clamp(1.0, 12.0) as u8;
+            let bell = 0.5 + 0.5 * (std::f32::consts::PI * d / 15.0).cos();
+            let amount = (2.5 * bell * s).round().clamp(0.0, 12.0) as u8;
+            if amount == 0 {
+                continue;
+            }
             let idx = pos as usize;
             let cap = organic_column_cap(
                 owner_id,

@@ -1204,10 +1204,12 @@ impl IcicleEngine {
             };
 
             let max_len = f32::from(edge.max_length);
-            let min_target = (8.0 * s).min(max_len);
+            let min_target = (6.0 * s).min(max_len);
             let max_target = (44.0 * s).min(max_len).max(min_target);
-            let target_length = rng.range_f32(min_target, max_target).max(min_target);
-            let length_frac = ((target_length / s - 8.0) / 36.0).clamp(0.0, 1.0);
+            let len_u = rng.next_f32();
+            let len_t = (0.35 * len_u + 0.65 * len_u * len_u).clamp(0.0, 1.0);
+            let target_length = (min_target + (max_target - min_target) * len_t).max(min_target);
+            let length_frac = ((target_length / s - 6.0) / 38.0).clamp(0.0, 1.0);
             let width_lo = (2.1 + 1.3 * length_frac) * s;
             let width_hi = (3.4 + 2.8 * length_frac) * s;
             let root_width = rng

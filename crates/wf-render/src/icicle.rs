@@ -224,9 +224,18 @@ pub fn draw_icicle_with_theme(icicle: &Icicle, theme: WinterTheme, target: &mut 
                 .clamp(0.0, 255.0)
                 .round() as u8;
 
-            // Slightly denser frosty root, clearer mid-crystal, bright specular ridge & droplet.
-            let body_opacity =
-                (0.86 - 0.24 * t + 0.20 * left_ridge + 0.08 * (1.0 - t).powi(2)).clamp(0.0, 0.96);
+            // Crystal-clear optical glass interior + bright freeze rings + crisp Fresnel specular edges.
+            let base_glass_opacity = 0.36 + 0.16 * (1.0 - t);
+            let freeze_ring = (0.5 + 0.5 * (t * std::f64::consts::PI * 7.0 + ring_phase).sin())
+                .powf(3.0)
+                * 0.18
+                * (1.0 - t);
+            let body_opacity = (base_glass_opacity
+                + left_ridge * 0.56
+                + (left_rim + right_refract) * 0.34
+                + root_frost * 0.45
+                + freeze_ring)
+                .clamp(0.0, 0.98);
             let combined_cov =
                 (body_cov * body_opacity).max(tip_glint * (0.45 + 0.55 * glint_pulse));
             let src_a = (combined_cov * alpha_scale * 255.0)
