@@ -29,6 +29,8 @@ pub enum Command {
     ClearSnow,
     TogglePause,
     SetStartupEnabled(bool),
+    SetAutoUpdateCheckEnabled(bool),
+    CheckForUpdates,
     OpenSettings,
     OpenReleasePage,
     Quit,
@@ -39,6 +41,7 @@ pub enum Command {
 pub enum HostAction {
     PersistConfig,
     SetStartup(bool),
+    CheckForUpdates,
     OpenSettings,
     OpenReleasePage,
     Quit,
@@ -182,6 +185,16 @@ pub const COMMAND_CATALOG: &[CommandMeta] = &[
         persistent: true,
     },
     CommandMeta {
+        id: "app.auto_update_check",
+        label: "Automatically Check for Updates",
+        persistent: true,
+    },
+    CommandMeta {
+        id: "app.check_updates",
+        label: "Check for Updates",
+        persistent: false,
+    },
+    CommandMeta {
         id: "app.open_settings",
         label: "Open Settings",
         persistent: false,
@@ -226,9 +239,11 @@ impl Command {
             Self::ClearSnow => 21,
             Self::TogglePause => 22,
             Self::SetStartupEnabled(_) => 23,
-            Self::OpenSettings => 24,
-            Self::OpenReleasePage => 25,
-            Self::Quit => 26,
+            Self::SetAutoUpdateCheckEnabled(_) => 24,
+            Self::CheckForUpdates => 25,
+            Self::OpenSettings => 26,
+            Self::OpenReleasePage => 27,
+            Self::Quit => 28,
         };
         &COMMAND_CATALOG[idx]
     }
@@ -431,6 +446,18 @@ impl AppConfig {
                     host_action: Some(HostAction::SetStartup(enabled)),
                 }
             }
+            Command::SetAutoUpdateCheckEnabled(enabled) => {
+                let changed = self.auto_update_check_enabled != enabled;
+                self.auto_update_check_enabled = enabled;
+                CommandOutcome {
+                    config_changed: changed,
+                    host_action: changed.then_some(HostAction::PersistConfig),
+                }
+            }
+            Command::CheckForUpdates => CommandOutcome {
+                config_changed: false,
+                host_action: Some(HostAction::CheckForUpdates),
+            },
             Command::TriggerSnowplow
             | Command::TriggerSnowman
             | Command::ShakeAllSnow
@@ -484,6 +511,8 @@ mod tests {
             Command::ClearSnow,
             Command::TogglePause,
             Command::SetStartupEnabled(true),
+            Command::SetAutoUpdateCheckEnabled(false),
+            Command::CheckForUpdates,
             Command::OpenSettings,
             Command::OpenReleasePage,
             Command::Quit,
@@ -526,6 +555,15 @@ mod tests {
         let updates = cfg.apply_command(Command::OpenReleasePage);
         assert!(!updates.config_changed);
         assert_eq!(updates.host_action, Some(HostAction::OpenReleasePage));
+
+        let check_updates = cfg.apply_command(Command::CheckForUpdates);
+        assert!(!check_updates.config_changed);
+        assert_eq!(check_updates.host_action, Some(HostAction::CheckForUpdates));
+
+        let auto_off = cfg.apply_command(Command::SetAutoUpdateCheckEnabled(false));
+        assert!(auto_off.config_changed);
+        assert_eq!(auto_off.host_action, Some(HostAction::PersistConfig));
+        assert!(!cfg.auto_update_check_enabled);
 
         let quit = cfg.apply_command(Command::Quit);
         assert!(!quit.config_changed);

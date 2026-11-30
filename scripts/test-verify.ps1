@@ -327,32 +327,40 @@ try {
         throw "Expected UTF-16LE manifest PE fixture to pass, exited $($utf16Res.ExitCode):`n$($utf16Res.Output)"
     }
 
-    # 13. Standard networking DLL import rejected
-    $stdNetExe = Join-Path $tempDir 'std_net.exe'
-    New-PeFixture -Path $stdNetExe -StandardDlls @('KERNEL32.dll', 'WINHTTP.dll')
-    Assert-VerifyFailure $stdNetExe 'Network DLL dependency.*WINHTTP\.dll' 'standard WINHTTP.dll'
+    # 13. Sanctioned WinHTTP DLL import (release update checks) accepted cleanly
+    $stdWinHttpExe = Join-Path $tempDir 'std_winhttp.exe'
+    New-PeFixture -Path $stdWinHttpExe -StandardDlls @('KERNEL32.dll', 'WINHTTP.dll')
+    $winHttpRes = Invoke-VerifyCheck $stdWinHttpExe
+    if ($winHttpRes.ExitCode -ne 0) {
+        throw "Expected sanitized WINHTTP.dll PE fixture to pass, exited $($winHttpRes.ExitCode):`n$($winHttpRes.Output)"
+    }
 
-    # 14. Delay-loaded networking DLL import rejected
+    # 14. Delay-loaded unsanctioned networking DLL import rejected
     $delayNetExe = Join-Path $tempDir 'delay_net.exe'
     New-PeFixture -Path $delayNetExe -StandardDlls @('KERNEL32.dll') -DelayDlls @('ws2_32.dll')
-    Assert-VerifyFailure $delayNetExe 'Network DLL dependency.*ws2_32\.dll' 'delay-loaded ws2_32.dll'
+    Assert-VerifyFailure $delayNetExe 'Unsanctioned network DLL dependency.*ws2_32\.dll' 'delay-loaded ws2_32.dll'
 
     # 15. Lower-level Win11 HTTP transport DLL import rejected
     $webioExe = Join-Path $tempDir 'std_webio.exe'
     New-PeFixture -Path $webioExe -StandardDlls @('KERNEL32.dll', 'webio.dll')
-    Assert-VerifyFailure $webioExe 'Network DLL dependency.*webio\.dll' 'standard webio.dll'
+    Assert-VerifyFailure $webioExe 'Unsanctioned network DLL dependency.*webio\.dll' 'standard webio.dll'
 
     # 16. Delay-loaded IP helper probing DLL import rejected
     $iphlpapiExe = Join-Path $tempDir 'delay_iphlpapi.exe'
     New-PeFixture -Path $iphlpapiExe -StandardDlls @('KERNEL32.dll') -DelayDlls @('iphlpapi.dll')
-    Assert-VerifyFailure $iphlpapiExe 'Network DLL dependency.*iphlpapi\.dll' 'delay-loaded iphlpapi.dll'
+    Assert-VerifyFailure $iphlpapiExe 'Unsanctioned network DLL dependency.*iphlpapi\.dll' 'delay-loaded iphlpapi.dll'
 
     # 17. Standard CryptNet URL retrieval DLL import rejected
     $cryptnetExe = Join-Path $tempDir 'std_cryptnet.exe'
     New-PeFixture -Path $cryptnetExe -StandardDlls @('KERNEL32.dll', 'cryptnet.dll')
-    Assert-VerifyFailure $cryptnetExe 'Network DLL dependency.*cryptnet\.dll' 'standard cryptnet.dll'
+    Assert-VerifyFailure $cryptnetExe 'Unsanctioned network DLL dependency.*cryptnet\.dll' 'standard cryptnet.dll'
 
-    Write-Host "==> test-verify.ps1 passed (17/17 PE fixture assertions)"
+    # 18. Standard WinINet networking DLL import rejected
+    $wininetExe = Join-Path $tempDir 'std_wininet.exe'
+    New-PeFixture -Path $wininetExe -StandardDlls @('KERNEL32.dll', 'WININET.dll')
+    Assert-VerifyFailure $wininetExe 'Unsanctioned network DLL dependency.*WININET\.dll' 'standard WININET.dll'
+
+    Write-Host "==> test-verify.ps1 passed (18/18 PE fixture assertions)"
 }
 finally {
     if (Test-Path -LiteralPath $tempDir) {

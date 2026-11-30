@@ -11,7 +11,8 @@ use wf_render::SoftwareRasterizer;
 use wf_sim::Simulation;
 use wf_win32::{
     ConfigStore, DesktopTracker, OverlayPresenter, PowerState, SettingsWindow, SingleInstanceGuard,
-    StartupEntry, TrayCommand, TrayHost, Win32CursorSource,
+    StartupEntry, TrayCommand, TrayHost, UpdateCheckEvent, UpdateCheckKind, UpdateCheckOutcome,
+    UpdateChecker, Win32CursorSource,
 };
 
 const SIM_DT_SECS: f32 = 1.0 / 60.0;
@@ -22,6 +23,8 @@ const PAUSED_WAIT_INTERVAL: Duration = Duration::from_millis(250);
 const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 const CONFIG_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const POWER_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const AUTO_UPDATE_INITIAL_DELAY: Duration = Duration::from_secs(5);
+const AUTO_UPDATE_POLL_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_CATCHUP: Duration = Duration::from_millis(100);
 const MAX_CONSECUTIVE_PRESENT_ERRORS: u32 = 60;
 
@@ -548,6 +551,9 @@ trait CommandHost {
     fn show_settings(&mut self);
     fn open_release_page(&mut self) -> Result<(), String>;
     fn notify_release_page_error(&mut self, err: &str);
+    fn request_update_check(&mut self, kind: UpdateCheckKind);
+    fn set_tray_available_update(&mut self, tag: Option<&str>);
+    fn show_tray_notification(&mut self, title: &str, body: &str, open_releases_on_click: bool);
     fn set_startup_enabled(&mut self, enabled: bool) -> Result<(), String>;
     fn sample_power(&mut self) -> PowerState;
 }
@@ -555,6 +561,7 @@ trait CommandHost {
 struct Win32CommandHost<'a> {
     tray: &'a mut TrayHost,
     settings: &'a mut SettingsWindow,
+    update_checker: &'a mut UpdateChecker,
     exe_path: Option<&'a Path>,
 }
 
@@ -587,6 +594,19 @@ impl CommandHost for Win32CommandHost<'_> {
         );
     }
 
+    fn request_update_check(&mut self, kind: UpdateCheckKind) {
+        let _ = self.update_checker.start_check(kind);
+    }
+
+    fn set_tray_available_update(&mut self, tag: Option<&str>) {
+        self.tray.set_available_update(tag);
+    }
+
+    fn show_tray_notification(&mut self, title: &str, body: &str, open_releases_on_click: bool) {
+        self.tray
+            .show_notification(title, body, open_releases_on_click);
+    }
+
     fn set_startup_enabled(&mut self, enabled: bool) -> Result<(), String> {
         if let Some(path) = self.exe_path {
             StartupEntry::new()
@@ -599,6 +619,66 @@ impl CommandHost for Win32CommandHost<'_> {
 
     fn sample_power(&mut self) -> PowerState {
         wf_win32::sample_power_state()
+    }
+}
+
+struct UpdatePollState {
+    next_auto_check_at: Instant,
+    notified_tag: Option<String>,
+}
+
+impl UpdatePollState {
+    fn new(now: Instant) -> Self {
+        Self {
+            next_auto_check_at: now + AUTO_UPDATE_INITIAL_DELAY,
+            notified_tag: None,
+        }
+    }
+
+    fn due_auto_check(&self, now: Instant, enabled: bool) -> bool {
+        enabled && now >= self.next_auto_check_at
+    }
+
+    fn mark_auto_check_started(&mut self, now: Instant) {
+        self.next_auto_check_at = now + AUTO_UPDATE_POLL_INTERVAL;
+    }
+}
+
+fn handle_update_check_event<H: CommandHost>(
+    event: UpdateCheckEvent,
+    update_state: &mut UpdatePollState,
+    host: &mut H,
+) {
+    match event.outcome {
+        UpdateCheckOutcome::UpdateAvailable { tag } => {
+            host.set_tray_available_update(Some(&tag));
+            let should_notify = event.kind == UpdateCheckKind::Manual
+                || update_state.notified_tag.as_deref() != Some(tag.as_str());
+            if should_notify {
+                let body = format!(
+                    "Version {tag} is available (installed: v{}). Click to open GitHub Releases.",
+                    wf_core::APP_VERSION
+                );
+                host.show_tray_notification("Window Frost Update Available", &body, true);
+                update_state.notified_tag = Some(tag);
+            }
+        }
+        UpdateCheckOutcome::UpToDate => {
+            host.set_tray_available_update(None);
+            if event.kind == UpdateCheckKind::Manual {
+                let body = format!(
+                    "You are running the latest version (v{}).",
+                    wf_core::APP_VERSION
+                );
+                host.show_tray_notification("Window Frost is Up to Date", &body, false);
+            }
+        }
+        UpdateCheckOutcome::Failed(err) => {
+            if event.kind == UpdateCheckKind::Manual {
+                let body = format!("Could not check GitHub Releases ({err}).");
+                host.show_tray_notification("Update Check Failed", &body, false);
+            }
+        }
     }
 }
 
@@ -668,6 +748,9 @@ fn dispatch_user_command<O: OverlaySurface, H: CommandHost>(
                 eprintln!("window-frost: failed to open release page: {err}");
                 ctx.host.notify_release_page_error(&err);
             }
+        }
+        Command::CheckForUpdates => {
+            ctx.host.request_update_check(UpdateCheckKind::Manual);
         }
         Command::TogglePause => {
             ctx.state.user_paused = !ctx.state.user_paused;
@@ -821,6 +904,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut settings = SettingsWindow::new(active_config)?;
     let mut cursor_source = Win32CursorSource::new();
     let mut cursor_sampler = CursorSamplerState::default();
+    let mut update_checker = UpdateChecker::new();
     let exe_path = std::env::current_exe().ok();
     let mut rasterizer = SoftwareRasterizer::new();
 
@@ -836,6 +920,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let start_now = Instant::now();
     let mut pacer = FramePacer::new(start_now);
     let mut config_saver = ConfigSaver::new();
+    let mut update_state = UpdatePollState::new(start_now);
     let mut state = LoopState {
         mode: RunMode::Running,
         user_paused: false,
@@ -851,6 +936,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let mut host = Win32CommandHost {
             tray: &mut tray,
             settings: &mut settings,
+            update_checker: &mut update_checker,
             exe_path: exe_path.as_deref(),
         };
         let mut ctx = DispatchContext {
@@ -897,6 +983,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let mut host = Win32CommandHost {
                 tray: &mut tray,
                 settings: &mut settings,
+                update_checker: &mut update_checker,
                 exe_path: exe_path.as_deref(),
             };
             let mut ctx = DispatchContext {
@@ -907,6 +994,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 host: &mut host,
                 state: &mut state,
             };
+
+            if let Some(update_event) = ctx.host.update_checker.poll() {
+                handle_update_check_event(update_event, &mut update_state, ctx.host);
+            }
+            if update_state.due_auto_check(loop_start, ctx.sim.config().auto_update_check_enabled)
+                && !ctx.host.update_checker.is_in_flight()
+                && ctx
+                    .host
+                    .update_checker
+                    .start_check(UpdateCheckKind::Automatic)
+            {
+                update_state.mark_auto_check_started(loop_start);
+            }
 
             for cmd in tray_commands {
                 match cmd {
@@ -1575,6 +1675,9 @@ mod tests {
         release_page_opens: u32,
         release_page_error: Option<&'static str>,
         release_page_errors: Vec<String>,
+        requested_update_checks: Vec<UpdateCheckKind>,
+        tray_available_updates: Vec<Option<String>>,
+        tray_notifications: Vec<(String, String, bool)>,
         startup_calls: Vec<bool>,
         startup_error: Option<&'static str>,
         power_state: PowerState,
@@ -1590,6 +1693,9 @@ mod tests {
                 release_page_opens: 0,
                 release_page_error: None,
                 release_page_errors: Vec::new(),
+                requested_update_checks: Vec::new(),
+                tray_available_updates: Vec::new(),
+                tray_notifications: Vec::new(),
                 startup_calls: Vec::new(),
                 startup_error: None,
                 power_state: PowerState::default(),
@@ -1624,6 +1730,27 @@ mod tests {
 
         fn notify_release_page_error(&mut self, err: &str) {
             self.release_page_errors.push(err.to_string());
+        }
+
+        fn request_update_check(&mut self, kind: UpdateCheckKind) {
+            self.requested_update_checks.push(kind);
+        }
+
+        fn set_tray_available_update(&mut self, tag: Option<&str>) {
+            self.tray_available_updates.push(tag.map(ToOwned::to_owned));
+        }
+
+        fn show_tray_notification(
+            &mut self,
+            title: &str,
+            body: &str,
+            open_releases_on_click: bool,
+        ) {
+            self.tray_notifications.push((
+                title.to_string(),
+                body.to_string(),
+                open_releases_on_click,
+            ));
         }
 
         fn set_startup_enabled(&mut self, enabled: bool) -> Result<(), String> {
@@ -2986,5 +3113,167 @@ mod tests {
                 .iter()
                 .all(|f| f.x.is_finite() && f.y.is_finite())
         );
+    }
+
+    #[test]
+    fn check_for_updates_command_triggers_manual_check_without_dirtying_config() {
+        let t0 = Instant::now();
+        let monitor = Rect::new(0, 0, 1920, 1080);
+        let mut sim = Simulation::with_config(
+            29,
+            SimConfig {
+                auto_spawn: false,
+                ..SimConfig::default()
+            },
+        );
+        sim.apply_scene(Scene {
+            monitors: vec![monitor],
+            surfaces: Vec::new(),
+            cursor: None,
+        });
+
+        let mut surface = MockSurface::new();
+        surface.visible = true;
+        let mut pacer = FramePacer::new(t0);
+        let mut saver = ConfigSaver::new();
+        let mut host = MockCommandHost::new();
+        let mut state = LoopState {
+            mode: RunMode::Running,
+            user_paused: false,
+            power_paused: false,
+            last_power_poll: t0,
+        };
+        let mut ctx = DispatchContext {
+            sim: &mut sim,
+            surface: &mut surface,
+            pacer: &mut pacer,
+            config_saver: &mut saver,
+            host: &mut host,
+            state: &mut state,
+        };
+
+        let flow = dispatch_user_command(
+            Command::CheckForUpdates,
+            t0 + Duration::from_millis(10),
+            &mut ctx,
+        );
+        assert!(matches!(flow, ControlFlow::Continue(())));
+        assert_eq!(
+            ctx.host.requested_update_checks,
+            vec![UpdateCheckKind::Manual]
+        );
+        assert!(!ctx.config_saver.is_dirty());
+        assert!(!ctx.state.user_paused);
+
+        let flow_auto = dispatch_user_command(
+            Command::SetAutoUpdateCheckEnabled(false),
+            t0 + Duration::from_millis(20),
+            &mut ctx,
+        );
+        assert!(matches!(flow_auto, ControlFlow::Continue(())));
+        assert!(!ctx.sim.config().auto_update_check_enabled);
+        assert!(ctx.config_saver.is_dirty());
+    }
+
+    #[test]
+    fn auto_update_notification_deduplicates_same_tag_and_stays_silent_when_up_to_date_or_offline()
+    {
+        let t0 = Instant::now();
+        let mut poll_state = UpdatePollState::new(t0);
+        assert!(!poll_state.due_auto_check(t0, true));
+        assert!(poll_state.due_auto_check(t0 + AUTO_UPDATE_INITIAL_DELAY, true));
+        assert!(!poll_state.due_auto_check(t0 + AUTO_UPDATE_INITIAL_DELAY, false));
+
+        poll_state.mark_auto_check_started(t0 + AUTO_UPDATE_INITIAL_DELAY);
+        assert!(!poll_state.due_auto_check(
+            t0 + AUTO_UPDATE_INITIAL_DELAY + Duration::from_secs(60),
+            true
+        ));
+        assert!(poll_state.due_auto_check(
+            t0 + AUTO_UPDATE_INITIAL_DELAY + AUTO_UPDATE_POLL_INTERVAL,
+            true
+        ));
+
+        let mut host = MockCommandHost::new();
+        // Automatic failure and up-to-date remain silent so offline users are never bothered.
+        handle_update_check_event(
+            UpdateCheckEvent {
+                kind: UpdateCheckKind::Automatic,
+                outcome: UpdateCheckOutcome::Failed("offline".to_string()),
+            },
+            &mut poll_state,
+            &mut host,
+        );
+        assert!(host.tray_notifications.is_empty());
+
+        handle_update_check_event(
+            UpdateCheckEvent {
+                kind: UpdateCheckKind::Automatic,
+                outcome: UpdateCheckOutcome::UpToDate,
+            },
+            &mut poll_state,
+            &mut host,
+        );
+        assert!(host.tray_notifications.is_empty());
+        assert_eq!(host.tray_available_updates, vec![None]);
+
+        // First automatic detection of v0.9.0 shows one clickable release toast.
+        handle_update_check_event(
+            UpdateCheckEvent {
+                kind: UpdateCheckKind::Automatic,
+                outcome: UpdateCheckOutcome::UpdateAvailable {
+                    tag: "v0.9.0".to_string(),
+                },
+            },
+            &mut poll_state,
+            &mut host,
+        );
+        assert_eq!(host.tray_notifications.len(), 1);
+        assert!(host.tray_notifications[0].2);
+        assert!(host.tray_notifications[0].1.contains("v0.9.0"));
+
+        // Second automatic detection of the exact same tag suppresses duplicate toast spam.
+        handle_update_check_event(
+            UpdateCheckEvent {
+                kind: UpdateCheckKind::Automatic,
+                outcome: UpdateCheckOutcome::UpdateAvailable {
+                    tag: "v0.9.0".to_string(),
+                },
+            },
+            &mut poll_state,
+            &mut host,
+        );
+        assert_eq!(host.tray_notifications.len(), 1);
+    }
+
+    #[test]
+    fn manual_update_check_notifies_on_up_to_date_and_failure() {
+        let mut poll_state = UpdatePollState::new(Instant::now());
+        let mut host = MockCommandHost::new();
+
+        handle_update_check_event(
+            UpdateCheckEvent {
+                kind: UpdateCheckKind::Manual,
+                outcome: UpdateCheckOutcome::UpToDate,
+            },
+            &mut poll_state,
+            &mut host,
+        );
+        assert_eq!(host.tray_notifications.len(), 1);
+        assert_eq!(host.tray_notifications[0].0, "Window Frost is Up to Date");
+        assert!(!host.tray_notifications[0].2);
+
+        handle_update_check_event(
+            UpdateCheckEvent {
+                kind: UpdateCheckKind::Manual,
+                outcome: UpdateCheckOutcome::Failed("timed out".to_string()),
+            },
+            &mut poll_state,
+            &mut host,
+        );
+        assert_eq!(host.tray_notifications.len(), 2);
+        assert_eq!(host.tray_notifications[1].0, "Update Check Failed");
+        assert!(host.tray_notifications[1].1.contains("timed out"));
+        assert!(!host.tray_notifications[1].2);
     }
 }

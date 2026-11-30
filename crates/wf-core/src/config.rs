@@ -258,6 +258,7 @@ pub struct AppConfig {
     pub snowplow_enabled: bool,
     pub toys_enabled: bool,
     pub startup_enabled: bool,
+    pub auto_update_check_enabled: bool,
     pub battery_mode: BatteryMode,
 }
 
@@ -284,6 +285,7 @@ impl Default for AppConfig {
             snowplow_enabled: true,
             toys_enabled: true,
             startup_enabled: false,
+            auto_update_check_enabled: true,
             battery_mode: BatteryMode::default(),
         }
     }
@@ -358,6 +360,7 @@ impl AppConfig {
                 "  \"snowplow_enabled\": {},\n",
                 "  \"toys_enabled\": {},\n",
                 "  \"startup_enabled\": {},\n",
+                "  \"auto_update_check_enabled\": {},\n",
                 "  \"battery_mode\": \"{}\"\n",
                 "}}\n"
             ),
@@ -380,6 +383,7 @@ impl AppConfig {
             cfg.snowplow_enabled,
             cfg.toys_enabled,
             cfg.startup_enabled,
+            cfg.auto_update_check_enabled,
             cfg.battery_mode.id(),
         )
     }
@@ -480,6 +484,9 @@ impl AppConfig {
                     }
                 }
                 ("startup_enabled", JsonVal::Bool(b)) => cfg.startup_enabled = b,
+                ("auto_update_check_enabled", JsonVal::Bool(b)) => {
+                    cfg.auto_update_check_enabled = b;
+                }
                 ("battery_mode", JsonVal::Str(s)) => {
                     if let Some(m) = BatteryMode::from_id(s.as_ref()) {
                         cfg.battery_mode = m;
@@ -737,6 +744,7 @@ mod tests {
             snowplow_enabled: false,
             toys_enabled: true,
             startup_enabled: true,
+            auto_update_check_enabled: false,
             battery_mode: BatteryMode::PauseOnBattery,
         };
         let encoded = cfg.to_json();
@@ -759,6 +767,10 @@ mod tests {
         assert_eq!(decoded.snowplow_enabled, cfg.snowplow_enabled);
         assert_eq!(decoded.toys_enabled, cfg.toys_enabled);
         assert_eq!(decoded.startup_enabled, cfg.startup_enabled);
+        assert_eq!(
+            decoded.auto_update_check_enabled,
+            cfg.auto_update_check_enabled
+        );
         assert_eq!(decoded.battery_mode, cfg.battery_mode);
 
         // Legacy configs with only `toys_enabled` propagate cleanly to individual toys.
