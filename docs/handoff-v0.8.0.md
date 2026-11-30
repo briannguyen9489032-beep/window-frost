@@ -123,3 +123,17 @@ Use Snowfall for Windows as the working reference based on its public feature de
 | Effect controls | Separate controls for the snowman, snowplow, icicles, and pointer interaction. | Window Frost already has independent icicle and cursor controls. One setting controls its two toys. Consider separate toy controls after the Settings and accessibility checks. |
 | Desktop icons | Snow can settle on desktop icons. | The Window Frost product spec already lists an optional desktop icon shelf. Treat it as a follow-up and verify Explorer visibility and input behavior if it enters scope. |
 | Performance | The vendor describes GPU rendering and reduced work when idle. | Window Frost uses a CPU renderer with dirty updates and battery-aware throttling. Check live Settings responsiveness, fullscreen suppression, and 100%/200% mixed-DPI behavior as well as headless timing. |
+
+### Toy interaction review
+
+This review used Snowfall’s public browser demo and the vendor’s macOS recordings of knockdowns and snowball throws. The Windows product page describes waving and throwing. The licensed Windows build still needs a hands-on review. [Browser demo](https://snowfallmac.com/#try) · [Knockdown recording](https://snowfallmac.com/media/smash.mp4) · [Snowball recording](https://snowfallmac.com/media/throw.mp4) · [Windows features](https://snowfallmac.com/windows)
+
+Window Frost’s seeded 60 FPS `capture-motion --toys-demo` at 200% scale produced a 10-second sequence. The capture uses `7473b8d`, whose toy simulation, toy renderer, and capture path match Pass 17. At approximately 6.5 and 7.7 seconds, the scripted cursor sweeps reduce the snowman from three tiers to two and then one.
+
+| Interaction | Window Frost observation | Quality gap to investigate |
+|---|---|---|
+| Assembly and idle | The base rolls into place. The other tiers grow in place. Once assembled, the snowman sways and its scarf flutters. | The completed character has little activity after it settles. Snowfall shows a visible wind-up before a snowball throw. Prototype one original idle action with a clear start and end. |
+| Knocking it down | A fast swipe hitting any tier removes the highest tier immediately and emits a puff. The remaining tiers stay in place. | In Snowfall’s Mac recording, the remaining body drops after a lower hit and individual parts keep moving. Start with a directional lean and recovery for Window Frost’s swipe, with a readable burst at contact. Keep the gesture click-through. |
+| Snowplow and snow | The plow clears a visible path, sends spray up from the blade, and reverses before touching the snowman. | In the capture, it turns away before the two toys visually react to each other. Give Window Frost’s turnaround a readable brake, pause, and restart. Compare the snow at the blade and in the cleared trail frame by frame. |
+
+For the next playtest, use the same two overlapping windows and 100% and 200% scaling. Record spawn, idle, a slow pointer pass, a fast swipe, a plow approach, and reset. Compare the time to the first visible response, whether the response direction and recovery read at native scale, and whether the underlying app receives ordinary clicks and typing. Repeat with a licensed Windows reference build or an uncut capture before making Windows-specific comparisons about feel or timing. The public browser and macOS footage support the interaction hypotheses. The playtest should use Window Frost’s own geometry, artwork, and controls.
