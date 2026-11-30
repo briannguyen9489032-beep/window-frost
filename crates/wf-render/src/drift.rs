@@ -5,8 +5,8 @@ use wf_core::{BgraTarget, DriftSegment, WinterTheme};
 
 const COLOR_CREST: [f64; 3] = [255.0, 255.0, 255.0]; // #FFFFFF
 const COLOR_UPPER: [f64; 3] = [254.0, 255.0, 255.0]; // #FEFFFF
-const COLOR_LOWER: [f64; 3] = [188.0, 214.0, 240.0]; // #BCD6F0
-const COLOR_BASE: [f64; 3] = [120.0, 154.0, 198.0]; // #789AC6
+const COLOR_LOWER: [f64; 3] = [192.0, 218.0, 242.0]; // #C0DAF2
+const COLOR_BASE: [f64; 3] = [130.0, 162.0, 204.0]; // #82A2CC
 const COLOR_RIM: [f64; 3] = [166.0, 194.0, 226.0]; // #A6C2E2
 
 /// Minimum drift segment width in columns required to render a bezel overhang lip.
@@ -305,9 +305,9 @@ pub(crate) fn draw_sculpted_drift_with_scratch(
             ((smooth_h - 1.0) * 0.5).clamp(0.15, 1.0)
         };
         let contact2_base = if smooth_h >= 3.5 {
-            0.55
+            0.44
         } else {
-            0.55 * ((smooth_h - 2.0) / 1.5).clamp(0.0, 1.0)
+            0.44 * ((smooth_h - 2.0) / 1.5).clamp(0.0, 1.0)
         };
 
         for ly in y_start..y_end {
@@ -325,14 +325,14 @@ pub(crate) fn draw_sculpted_drift_with_scratch(
                 let body_t = smoothstep_f32(raw_body_t.powf(1.42));
                 let mut rgb = lerp_rgb_f32(upper, lower, body_t);
                 if slope_lit > 0.0 {
-                    rgb = lerp_rgb_f32(rgb, crest, slope_lit * 0.28);
+                    rgb = lerp_rgb_f32(rgb, crest, slope_lit * 0.22);
                 } else if slope_lit < 0.0 {
-                    rgb = lerp_rgb_f32(rgb, lower, (-slope_lit) * 0.30);
+                    rgb = lerp_rgb_f32(rgb, lower, (-slope_lit) * 0.22);
                 }
-                if raw_h >= 6 && depth_from_crest <= 6.2 {
+                if raw_h >= 6 && depth_from_crest < 8.4 {
                     let g = snow_grain_value(drift.owner.0, col_idx as i64, dist_from_base);
-                    let fade = (1.0 - (depth_from_crest - 1.95) / 4.25).clamp(0.0, 1.0);
-                    rgb = apply_snow_grain(rgb, g, 15.5 * fade);
+                    let grain_fade = 1.0 - smoothstep_f32((depth_from_crest - 1.2) / 7.2);
+                    rgb = apply_snow_grain(rgb, g, 9.5 * grain_fade);
                 }
                 let r = rgb[0].round().clamp(0.0, 255.0) as u8;
                 let g = rgb[1].round().clamp(0.0, 255.0) as u8;
@@ -357,30 +357,31 @@ pub(crate) fn draw_sculpted_drift_with_scratch(
             } else if dist_from_base == 2 {
                 contact2_base
             } else if dist_from_base == 3 && smooth_h >= 6.0 {
-                0.22
+                0.14
             } else {
                 0.0
             };
             if slope_lit > 0.0 {
-                rgb = lerp_rgb_f32(rgb, crest, slope_lit * 0.28 * (1.0 - contact_weight * 0.7));
+                rgb = lerp_rgb_f32(rgb, crest, slope_lit * 0.22 * (1.0 - contact_weight * 0.7));
             } else if slope_lit < 0.0 {
                 rgb = lerp_rgb_f32(
                     rgb,
                     lower,
-                    (-slope_lit) * 0.30 * (1.0 - contact_weight * 0.5),
+                    (-slope_lit) * 0.22 * (1.0 - contact_weight * 0.5),
                 );
             }
             if contact_weight > 0.0 {
                 rgb = lerp_rgb_f32(rgb, base, contact_weight);
             }
-            if raw_h >= 6 {
+            if raw_h >= 6 && (depth_from_crest < 8.4 || dist_from_base <= 3) {
                 let g = snow_grain_value(drift.owner.0, col_idx as i64, dist_from_base);
-                if depth_from_crest <= 6.2 {
-                    let fade = (1.0 - depth_from_crest / 6.2).clamp(0.25, 1.0);
-                    rgb = apply_snow_grain(rgb, g, 11.5 * fade);
-                } else if dist_from_base <= 4 {
-                    rgb = apply_snow_grain(rgb, g, 7.0);
-                }
+                let crest_amp = if depth_from_crest < 8.4 {
+                    8.5 * (1.0 - smoothstep_f32((depth_from_crest - 1.2) / 7.2))
+                } else {
+                    0.0
+                };
+                let base_amp = if dist_from_base <= 3 { 4.5 } else { 0.0 };
+                rgb = apply_snow_grain(rgb, g, crest_amp.max(base_amp));
             }
 
             let mut base_alpha = if depth_from_crest < 1.0 {
@@ -502,8 +503,8 @@ pub fn draw_drift_bezel_overhang_clamped(
 
         let x_f = col_idx as f64;
         let scallop = 0.58
-            + 0.25 * (x_f * 0.075 + owner_phase).sin()
-            + 0.17 * (x_f * 0.14 - owner_phase * 1.7).cos();
+            + 0.25 * (x_f * 0.055 + owner_phase).sin()
+            + 0.17 * (x_f * 0.105 - owner_phase * 1.7).cos();
         let height_factor = ((f64::from(raw_h) - 7.0) / 8.0).clamp(0.0, 1.0);
         let drop_f = ((1.0 + 2.4 * scallop) * height_factor * edge_fade).clamp(0.0, max_drop_f);
         if drop_f <= 0.0 {

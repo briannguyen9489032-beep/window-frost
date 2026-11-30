@@ -797,7 +797,8 @@ pub fn draw_snowman_scaled_with_wind(
     canvas.set_max_y(anchor_y);
     let dir = facing_sign(snowman.facing);
     let sway = f64::from(snowman.sway_phase).sin();
-    let lean_sin = f64::from(snowman.lean_rad).clamp(-0.65, 0.65).sin();
+    let lean_rad = f64::from(snowman.lean_rad).clamp(-0.65, 0.65);
+    let lean_sin = lean_rad.sin();
     let squash = f64::from(snowman.squash).clamp(-0.25, 0.35);
     let wave_phase = f64::from(snowman.wave_phase);
     let wave_strength = f64::from(snowman.wave_strength).clamp(0.0, 1.0);
@@ -901,7 +902,14 @@ pub fn draw_snowman_scaled_with_wind(
     // Twig arms behind/flanking torso once grown, then torso snowball and coal buttons.
     let torso_dressed = snowman.pose != SnowmanPose::Stacking || snowman.tier_radii[1] >= 6.4;
     if torso_dressed {
-        draw_twig_arms(&mut canvas, &torso, wave_phase, wave_strength);
+        draw_twig_arms(
+            &mut canvas,
+            &torso,
+            wave_phase,
+            wave_strength,
+            lean_rad,
+            squash,
+        );
     }
     draw_shaded_snowball(
         &mut canvas,
@@ -963,6 +971,7 @@ pub fn draw_snowman_scaled_with_wind(
             snowman.scarf_color,
             snowman.sway_phase,
             wind,
+            lean_rad,
         );
     }
     draw_shaded_snowball(
@@ -980,7 +989,13 @@ pub fn draw_snowman_scaled_with_wind(
     );
     if head_dressed {
         draw_snowman_face(&mut canvas, &head, look_x);
-        draw_snowman_hat(&mut canvas, &head, snowman.hat_style, snowman.scarf_color);
+        draw_snowman_hat(
+            &mut canvas,
+            &head,
+            snowman.hat_style,
+            snowman.scarf_color,
+            lean_rad,
+        );
     }
 }
 
@@ -1268,6 +1283,8 @@ fn draw_twig_arms(
     torso: &SnowballGeom,
     wave_phase: f64,
     wave_strength: f64,
+    lean_rad: f64,
+    squash: f64,
 ) {
     let arm_a = (255.0 * torso.alpha_scale).clamp(0.0, 255.0).round() as u8;
     let arm_r = (0.11 * torso.rx).clamp(0.55 * torso.scale, 1.4 * torso.scale);
@@ -1283,17 +1300,24 @@ fn draw_twig_arms(
     for side in [-1.0_f64, 1.0_f64] {
         let sx = torso.cx + side * torso.rx * 0.85;
         let sy = torso.cy - torso.ry * 0.12;
+        let tilt = side * lean_rad * 0.35 - squash * 0.45;
         let (ex, ey) = if side * torso.dir > 0.0 && wave_strength > 0.001 {
-            let wave_angle = base_angle - wave_strength * (0.48 + 0.42 * wave_phase.sin());
+            let wave_angle = base_angle - wave_strength * (0.48 + 0.42 * wave_phase.sin()) + tilt;
             (
                 sx + side * arm_len * wave_angle.cos(),
                 sy + arm_len * wave_angle.sin(),
             )
         } else {
-            (
-                torso.cx + side * torso.rx * 1.95,
-                torso.cy - torso.ry * 0.82,
-            )
+            let rest_ex = torso.cx + side * torso.rx * 1.95;
+            let rest_ey = torso.cy - torso.ry * 0.82;
+            if tilt.abs() > 1e-6 {
+                let rdx = rest_ex - sx;
+                let rdy = rest_ey - sy;
+                let (s, c) = (tilt * side).sin_cos();
+                (sx + rdx * c - rdy * s, sy + rdx * s + rdy * c)
+            } else {
+                (rest_ex, rest_ey)
+            }
         };
         canvas.fill_capsule_aa([sx, sy], [ex, ey], arm_r, bark, arm_a);
         canvas.fill_capsule_aa(
@@ -1397,6 +1421,7 @@ fn draw_snowman_scarf(
     scarf_color: u8,
     sway_phase: f32,
     wind: f32,
+    lean_rad: f64,
 ) {
     let (main_rgb, stripe_rgb) = scarf_palette(scarf_color);
     let a = (255.0 * head.alpha_scale).clamp(0.0, 255.0).round() as u8;
@@ -1422,8 +1447,10 @@ fn draw_snowman_scarf(
         (calm_y * (1.0 - wind_mag) + gust_y * wind_mag) * (0.8 + wind_mag * 0.5) * head.scale;
     let tail_ax = head.cx + tail_dir * head.rx * 0.68;
     let tail_ay = neck_y + band_r * 0.4;
-    let tail_bx = head.cx + tail_dir * head.rx * (1.15 + wind_mag * 0.85) + flutter_x;
-    let tail_by = neck_y + head.ry * (1.35 - 0.55 * wind_mag) + flutter_y;
+    let tail_bx = head.cx + tail_dir * head.rx * (1.15 + wind_mag * 0.85) + flutter_x
+        - lean_rad * head.rx * 0.95;
+    let tail_by =
+        neck_y + head.ry * (1.35 - 0.55 * wind_mag) + flutter_y - lean_rad.abs() * head.ry * 0.18;
     let shadow_a = (78.0 * head.alpha_scale).clamp(0.0, 255.0).round() as u8;
 
     // Soft cast shadow beneath the neck collar and trailing scarf tail.
@@ -1633,7 +1660,14 @@ fn draw_snowman_hat(
     head: &SnowballGeom,
     hat_style: u8,
     scarf_color: u8,
+    lean_rad: f64,
 ) {
+    let hat_head = SnowballGeom {
+        cx: head.cx + lean_rad * head.rx * 0.30,
+        cy: head.cy + lean_rad.abs() * head.ry * 0.06,
+        ..*head
+    };
+    let head = &hat_head;
     let hat_base_y = head.cy - head.ry * 0.74;
     let a = (255.0 * head.alpha_scale).clamp(0.0, 255.0).round() as u8;
     let (accent_rgb, _) = scarf_palette(scarf_color);
