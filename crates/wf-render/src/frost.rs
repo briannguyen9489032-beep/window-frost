@@ -438,38 +438,7 @@ fn ensure_entry_and_premul(
         let local_screen = Rect::new(0, 0, target_w, target_h);
         let rects = corner_frost_rects(local_screen, 1.0, ui_scale);
         let scale = f64::from(ui_scale).clamp(0.75, 2.5);
-        let mut tiles: [Vec<u8>; 4] = Default::default();
-
-        for (corner_idx, rect) in rects.iter().enumerate() {
-            if rect.is_empty() {
-                continue;
-            }
-            let tile_w = rect.width();
-            let tile_h = rect.height();
-            if tile_w <= 0 || tile_h <= 0 {
-                continue;
-            }
-
-            let params = CornerBaseParams {
-                corner_idx,
-                ex: f64::from(tile_w),
-                ey: f64::from(tile_h),
-                scale,
-                theme,
-            };
-            let tile = &mut tiles[corner_idx];
-            tile.resize((tile_w as usize) * (tile_h as usize) * 4, 0);
-
-            for ty in 0..tile_h {
-                let tile_row = (ty as usize) * (tile_w as usize) * 4;
-                for tx in 0..tile_w {
-                    let (dx, dy) = corner_dx_dy(corner_idx, tx, ty, tile_w, tile_h);
-                    let px = sample_corner_pixel_base(&params, dx, dy);
-                    let off = tile_row + (tx as usize) * 4;
-                    tile[off..off + 4].copy_from_slice(&px);
-                }
-            }
-        }
+        let tiles = bake_corner_tiles(rects, scale, theme);
 
         if cache.entries.len() >= MAX_FROST_CACHE_ENTRIES {
             cache.entries.remove(0);
@@ -517,6 +486,67 @@ fn ensure_entry_and_premul(
     }
 
     &cache.entries[entry_idx]
+}
+
+fn bake_corner_tile(rect: Rect, corner_idx: usize, scale: f64, theme: WinterTheme) -> Vec<u8> {
+    if rect.is_empty() {
+        return Vec::new();
+    }
+    let tile_w = rect.width();
+    let tile_h = rect.height();
+    let params = CornerBaseParams {
+        corner_idx,
+        ex: f64::from(tile_w),
+        ey: f64::from(tile_h),
+        scale,
+        theme,
+    };
+    let row_size = tile_w as usize * 4;
+    let mut tile = vec![0; row_size * tile_h as usize];
+    for (ty, row) in tile.chunks_exact_mut(row_size).enumerate() {
+        for (tx, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (dx, dy) = corner_dx_dy(corner_idx, tx as i32, ty as i32, tile_w, tile_h);
+            *pixel = sample_corner_pixel_base(&params, dx, dy);
+        }
+    }
+    tile
+}
+
+fn bake_corner_tiles(rects: [Rect; 4], scale: f64, theme: WinterTheme) -> [Vec<u8>; 4] {
+    use std::thread;
+
+    let bake = |idx: usize| bake_corner_tile(rects[idx], idx, scale, theme);
+    // All four tiles have the same size. Small tiles and cache hits avoid worker creation.
+    let tile_area = rects[0].width() * rects[0].height();
+    let parallelism = thread::available_parallelism().map_or(1, |count| count.get());
+    if tile_area < 256 * 256 || parallelism == 1 {
+        return std::array::from_fn(bake);
+    }
+
+    thread::scope(|scope| {
+        let mut tiles: [Vec<u8>; 4] = Default::default();
+        let mut workers = [const { None }; 4];
+        for (idx, worker) in workers
+            .iter_mut()
+            .take((parallelism - 1).min(3))
+            .enumerate()
+        {
+            *worker = thread::Builder::new()
+                .spawn_scoped(scope, move || bake(idx))
+                .ok();
+        }
+        for (idx, (tile, worker)) in tiles.iter_mut().zip(&workers).enumerate() {
+            if worker.is_none() {
+                *tile = bake(idx);
+            }
+        }
+        for (idx, (tile, worker)) in tiles.iter_mut().zip(workers).enumerate() {
+            if let Some(worker) = worker {
+                *tile = worker.join().unwrap_or_else(|_| bake(idx));
+            }
+        }
+        tiles
+    })
 }
 
 /// Renders organic corner frost using [`CornerFrostCache`] so repeated frames with unchanged
@@ -1147,6 +1177,42 @@ mod tests {
             assert_premul_invariant(&cached);
             assert_eq!(cache.cache_len(), 1);
             assert!(cache.cache_contains_key(640, 360, 1.0, WinterTheme::ClassicFrost));
+        }
+    }
+
+    #[test]
+    fn large_cached_corner_tiles_match_stateless_render_for_all_themes() {
+        let screen = Rect::new(-1360, 0, 0, 1360);
+        let stride = 1360 * 4;
+        let mut cached = vec![0; 1360 * stride];
+        let mut stateless = vec![0; 1360 * stride];
+        let mut cache = CornerFrostCache::default();
+
+        for theme in WinterTheme::ALL {
+            cached.fill(0);
+            stateless.fill(0);
+            draw_corner_frost_cached(
+                &mut BgraTarget {
+                    screen,
+                    stride,
+                    bytes: &mut cached,
+                },
+                0.45,
+                2.0,
+                theme,
+                &mut cache,
+            );
+            draw_corner_frost(
+                &mut BgraTarget {
+                    screen,
+                    stride,
+                    bytes: &mut stateless,
+                },
+                0.45,
+                2.0,
+                theme,
+            );
+            assert_eq!(cached, stateless, "{theme:?}");
         }
     }
 
