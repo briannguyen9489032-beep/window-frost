@@ -89,6 +89,12 @@ Median of three alternating runs per build and preset on one Windows 11 machine.
 | Gentle Snow | 361 → 128 ms | 356 → 121 ms |
 | Blizzard | 388 → 131 ms | 407 → 132 ms |
 
+### Verification checkpoint
+
+Windows CI at `ed6cdca398c67e7d118dfb9421476084f3f1b674` passed formatting, Clippy, 17 PE fixtures, and 310 tests in each of the debug and release profiles. It published a PE-verified portable executable with SHA-256 `251b6b65797b04c63c295e061d2980d3ab8be50b0ba5355c9c8876f9c1a8ec6b`. [Windows CI run and artifact](https://github.com/briannguyen9489032-beep/window-frost/actions/runs/46357724188)
+
+The dark and light showcase renders and the drag, close, and toy storyboards were inspected during Pass 17. A local live input smoke attempt could not acquire foreground focus for its test window. The physical Windows 11 observations in the verification matrix remain pending. Resume with the two-window click, type, drag, and close sequence on an interactive desktop.
+
 ---
 
 ## 5. Live Windows 11 Desktop QA & `v1.0.0` Sign-Off Gate
