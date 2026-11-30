@@ -384,6 +384,8 @@ impl SnowmanAgent {
 #[derive(Debug, Clone)]
 pub struct ToysEngine {
     enabled: bool,
+    snowman_enabled: bool,
+    snowplow_enabled: bool,
     ui_scale: f32,
     snowplow: Option<SnowplowAgent>,
     snowman: Option<SnowmanAgent>,
@@ -405,6 +407,8 @@ impl ToysEngine {
     pub fn new() -> Self {
         Self {
             enabled: true,
+            snowman_enabled: true,
+            snowplow_enabled: true,
             ui_scale: 1.0,
             snowplow: None,
             snowman: None,
@@ -431,8 +435,31 @@ impl ToysEngine {
     /// Enables or disables winter toys; disabling retires all active toys immediately.
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
+        self.snowman_enabled = enabled;
+        self.snowplow_enabled = enabled;
         if !enabled {
             self.clear();
+        }
+    }
+
+    /// Enables or disables the interactive taskbar snowman independently.
+    pub fn set_snowman_enabled(&mut self, enabled: bool) {
+        self.snowman_enabled = enabled;
+        self.enabled = self.snowman_enabled || self.snowplow_enabled;
+        if !enabled {
+            self.snowman = None;
+            self.snowballs.clear();
+        }
+    }
+
+    /// Enables or disables the taskbar snowplow independently.
+    pub fn set_snowplow_enabled(&mut self, enabled: bool) {
+        self.snowplow_enabled = enabled;
+        self.enabled = self.snowman_enabled || self.snowplow_enabled;
+        if !enabled {
+            self.snowplow = None;
+            self.followup_target = None;
+            self.last_clear_span = None;
         }
     }
 
@@ -447,7 +474,7 @@ impl ToysEngine {
 
     /// Immediately dispatches a snowplow along `span` with the given `facing`.
     pub fn trigger_snowplow_now(&mut self, span: TaskbarSurfaceSpan, facing: Facing) {
-        if !self.enabled || span.width() < MIN_TOY_SPAN_WIDTH {
+        if !self.snowplow_enabled || span.width() < MIN_TOY_SPAN_WIDTH {
             return;
         }
         self.snowplow = Some(SnowplowAgent::new(span, facing, self.ui_scale));
@@ -464,7 +491,7 @@ impl ToysEngine {
 
     /// Immediately spawns a miniature snowman along `span`.
     pub fn trigger_snowman_now(&mut self, span: TaskbarSurfaceSpan, rng: &mut SplitMix64) {
-        if !self.enabled || span.width() < MIN_TOY_SPAN_WIDTH {
+        if !self.snowman_enabled || span.width() < MIN_TOY_SPAN_WIDTH {
             return;
         }
         self.snowman = Some(SnowmanAgent::spawn(span, self.ui_scale, rng));
@@ -484,7 +511,7 @@ impl ToysEngine {
     /// Returns the physical bounding rectangle `(rect, facing, ui_scale)` of the active snowplow
     /// while overlapping its taskbar span, used to snap low-hanging icicles in its path.
     pub fn active_plow_hit_rect(&self) -> Option<(Rect, Facing, f32)> {
-        if !self.enabled {
+        if !self.snowplow_enabled {
             return None;
         }
         let plow = self.snowplow.as_ref()?;
@@ -548,21 +575,28 @@ impl ToysEngine {
         C: FnMut(WindowId, i32, i32) -> u32,
     {
         self.last_clear_span = None;
-        if !self.enabled || !dt_secs.is_finite() || dt_secs <= 0.0 {
+        if !(self.snowman_enabled || self.snowplow_enabled)
+            || !dt_secs.is_finite()
+            || dt_secs <= 0.0
+        {
             return;
         }
         let dt = dt_secs.min(0.1);
 
-        self.step_snowplow(
-            dt,
-            step_spans.plow_spans,
-            step_spans.span_drift_masses,
-            &mut clear_columns,
-            rng,
-            out_spray,
-        );
-        self.step_snowman(dt, step_spans.snowman_spans, &mut clear_columns, rng);
-        self.step_snowballs(dt);
+        if self.snowplow_enabled {
+            self.step_snowplow(
+                dt,
+                step_spans.plow_spans,
+                step_spans.span_drift_masses,
+                &mut clear_columns,
+                rng,
+                out_spray,
+            );
+        }
+        if self.snowman_enabled {
+            self.step_snowman(dt, step_spans.snowman_spans, &mut clear_columns, rng);
+            self.step_snowballs(dt);
+        }
     }
 
     /// Tests whether a brisk cursor sweep hits the active snowman at 60Hz, knocking down one tier and emitting puff spray.
@@ -582,7 +616,7 @@ impl ToysEngine {
         cursor: Option<CursorSample>,
         prev_cursor: Option<CursorSample>,
     ) -> bool {
-        if !self.enabled {
+        if !self.snowman_enabled {
             return false;
         }
         let Some(snowman) = self.snowman.as_mut() else {
@@ -634,7 +668,7 @@ impl ToysEngine {
         rng: &mut SplitMix64,
         out_spray: &mut Vec<ToySprayParticle>,
     ) -> bool {
-        if !self.enabled {
+        if !self.snowman_enabled {
             return false;
         }
         let (Some(cur), Some(prev)) = (cursor, prev_cursor) else {
@@ -751,13 +785,13 @@ impl ToysEngine {
     ) {
         out_plows.clear();
         out_snowmen.clear();
-        if !self.enabled {
-            return;
-        }
-        if let Some(plow) = &self.snowplow {
+        if self.snowplow_enabled
+            && let Some(plow) = &self.snowplow
+        {
             out_plows.push(plow.to_state());
         }
-        if let Some(snowman) = &self.snowman
+        if self.snowman_enabled
+            && let Some(snowman) = &self.snowman
             && snowman.visible_tiers > 0
         {
             out_snowmen.push(snowman.to_state());
@@ -767,7 +801,7 @@ impl ToysEngine {
     /// Writes currently active loose physical snowballs into `out_snowballs`.
     pub fn fill_snowballs(&self, out_snowballs: &mut Vec<SnowballState>) {
         out_snowballs.clear();
-        if !self.enabled {
+        if !self.snowman_enabled {
             return;
         }
         for ball in &self.snowballs {

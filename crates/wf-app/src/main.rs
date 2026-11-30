@@ -759,7 +759,7 @@ fn sample_and_apply_cursor_with_clock<C: CursorSource, F: FnOnce() -> Instant>(
 ) {
     let cfg = sim.config();
     let needs_cursor =
-        cfg.cursor_brush_enabled || (cfg.toys_enabled && !sim.frame().snowmen.is_empty());
+        cfg.cursor_brush_enabled || (cfg.snowman_enabled && !sim.frame().snowmen.is_empty());
     if needs_cursor && let Ok(sample) = source.sample_cursor() {
         let now = now_fn();
         match sampler.sample_dt_or_rebaseline(now) {

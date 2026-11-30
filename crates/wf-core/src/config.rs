@@ -253,6 +253,9 @@ pub struct AppConfig {
     pub icicles_enabled: bool,
     pub cursor_brush_enabled: bool,
     pub taskbar_snow_enabled: bool,
+    pub desktop_icons_enabled: bool,
+    pub snowman_enabled: bool,
+    pub snowplow_enabled: bool,
     pub toys_enabled: bool,
     pub startup_enabled: bool,
     pub battery_mode: BatteryMode,
@@ -276,6 +279,9 @@ impl Default for AppConfig {
             icicles_enabled: true,
             cursor_brush_enabled: true,
             taskbar_snow_enabled: true,
+            desktop_icons_enabled: true,
+            snowman_enabled: true,
+            snowplow_enabled: true,
             toys_enabled: true,
             startup_enabled: false,
             battery_mode: BatteryMode::default(),
@@ -347,6 +353,9 @@ impl AppConfig {
                 "  \"icicles_enabled\": {},\n",
                 "  \"cursor_brush_enabled\": {},\n",
                 "  \"taskbar_snow_enabled\": {},\n",
+                "  \"desktop_icons_enabled\": {},\n",
+                "  \"snowman_enabled\": {},\n",
+                "  \"snowplow_enabled\": {},\n",
                 "  \"toys_enabled\": {},\n",
                 "  \"startup_enabled\": {},\n",
                 "  \"battery_mode\": \"{}\"\n",
@@ -366,6 +375,9 @@ impl AppConfig {
             cfg.icicles_enabled,
             cfg.cursor_brush_enabled,
             cfg.taskbar_snow_enabled,
+            cfg.desktop_icons_enabled,
+            cfg.snowman_enabled,
+            cfg.snowplow_enabled,
             cfg.toys_enabled,
             cfg.startup_enabled,
             cfg.battery_mode.id(),
@@ -381,6 +393,8 @@ impl AppConfig {
         let mut cfg = Self::default();
         let mut saw_version = false;
         let mut saw_wind_mode = false;
+        let mut saw_snowman = false;
+        let mut saw_snowplow = false;
 
         for (key, val) in entries {
             match (key.as_ref(), val) {
@@ -447,7 +461,24 @@ impl AppConfig {
                 ("icicles_enabled", JsonVal::Bool(b)) => cfg.icicles_enabled = b,
                 ("cursor_brush_enabled", JsonVal::Bool(b)) => cfg.cursor_brush_enabled = b,
                 ("taskbar_snow_enabled", JsonVal::Bool(b)) => cfg.taskbar_snow_enabled = b,
-                ("toys_enabled", JsonVal::Bool(b)) => cfg.toys_enabled = b,
+                ("desktop_icons_enabled", JsonVal::Bool(b)) => cfg.desktop_icons_enabled = b,
+                ("snowman_enabled", JsonVal::Bool(b)) => {
+                    cfg.snowman_enabled = b;
+                    saw_snowman = true;
+                }
+                ("snowplow_enabled", JsonVal::Bool(b)) => {
+                    cfg.snowplow_enabled = b;
+                    saw_snowplow = true;
+                }
+                ("toys_enabled", JsonVal::Bool(b)) => {
+                    cfg.toys_enabled = b;
+                    if !saw_snowman {
+                        cfg.snowman_enabled = b;
+                    }
+                    if !saw_snowplow {
+                        cfg.snowplow_enabled = b;
+                    }
+                }
                 ("startup_enabled", JsonVal::Bool(b)) => cfg.startup_enabled = b,
                 ("battery_mode", JsonVal::Str(s)) => {
                     if let Some(m) = BatteryMode::from_id(s.as_ref()) {
@@ -460,6 +491,9 @@ impl AppConfig {
 
         if !saw_version {
             return Self::default();
+        }
+        if saw_snowman || saw_snowplow {
+            cfg.toys_enabled = cfg.snowman_enabled || cfg.snowplow_enabled;
         }
         cfg.sanitized()
     }
@@ -698,7 +732,10 @@ mod tests {
             icicles_enabled: true,
             cursor_brush_enabled: false,
             taskbar_snow_enabled: true,
-            toys_enabled: false,
+            desktop_icons_enabled: false,
+            snowman_enabled: true,
+            snowplow_enabled: false,
+            toys_enabled: true,
             startup_enabled: true,
             battery_mode: BatteryMode::PauseOnBattery,
         };
@@ -717,9 +754,19 @@ mod tests {
         assert_eq!(decoded.icicles_enabled, cfg.icicles_enabled);
         assert_eq!(decoded.cursor_brush_enabled, cfg.cursor_brush_enabled);
         assert_eq!(decoded.taskbar_snow_enabled, cfg.taskbar_snow_enabled);
+        assert_eq!(decoded.desktop_icons_enabled, cfg.desktop_icons_enabled);
+        assert_eq!(decoded.snowman_enabled, cfg.snowman_enabled);
+        assert_eq!(decoded.snowplow_enabled, cfg.snowplow_enabled);
         assert_eq!(decoded.toys_enabled, cfg.toys_enabled);
         assert_eq!(decoded.startup_enabled, cfg.startup_enabled);
         assert_eq!(decoded.battery_mode, cfg.battery_mode);
+
+        // Legacy configs with only `toys_enabled` propagate cleanly to individual toys.
+        let legacy_toys = AppConfig::from_json(r#"{"schema_version": 1, "toys_enabled": false}"#);
+        assert!(!legacy_toys.toys_enabled);
+        assert!(!legacy_toys.snowman_enabled);
+        assert!(!legacy_toys.snowplow_enabled);
+        assert!(legacy_toys.desktop_icons_enabled);
 
         // Existing v0.2.0 config files without visual tuning fields load cleanly with defaults.
         let v02_json = r#"{"schema_version": 1, "preset": "winter_storm", "intensity": 0.78}"#;

@@ -107,33 +107,27 @@ Before updating [docs/verification-m1.md](verification-m1.md), [docs/roadmap.md]
 - **Mixed-DPI / Negative-Origin Hot-Plug & Power (`verification-m1.md` Row 6, `M7-04..M7-07`):** Exercise `100%` + `200%` adjacent monitors, negative-origin portrait monitors, unplugging the secondary monitor while `SettingsWindow` is open, `F11` fullscreen suppression, sleep/lock resume, and battery throttling (`AutoThrottle` / `PauseOnBattery`).
 - **Roadmap Gate Notes (`docs/roadmap.md`):** Keep `M5-16`, `M6-16`, `M7-07`, `M7-09`, `M7-11..M7-14` tied strictly to physical Windows 11 / CI evidence; `M7-03` remains guarded by safe capacity-invariance tests under the workspace `unsafe_code = "deny"` policy (external `GlobalAlloc` counting requires opting out of `deny` or an external harness).
 
-## 6. Ongoing Verification and Product Comparison
+## 6. Ongoing Verification and Quality Bar (Pass 17)
 
-At the start of each work batch, check `main` and the latest Windows CI run. Pick a ready roadmap task with a concrete expected result. Run the focused check after each fix, then run the workspace gate, inspect the relevant `wf-cli` PNGs, and have another contributor review the exact candidate commit. While checks are running, keep diagnosing failures and working through ready independent items. Record the tested commit, the portable executable’s SHA-256 when applicable, and any pending desktop checks here so the next batch can resume.
+At the start of each work batch, check `main` and the latest Windows CI run. Pick a ready roadmap task with a concrete expected result. Run the focused check after each fix, then run the workspace gate, inspect the relevant `wf-cli` PNGs, and have another contributor review the exact candidate commit. While checks are running, keep diagnosing failures and working through ready independent items. Record the tested commit, the portable executable's SHA-256 when applicable, and any pending desktop checks here so the next batch can resume.
 
 Craft Common Actions verifies each compiled input before packaging and checks that intermediate files stay out of the shipped set. Apply the same pattern to Window Frost by tying each live test and release claim to the specific PE-verified executable and its digest. [Upstream change and fixture checks](https://github.com/storytold/craft-common-actions/pull/432)
 
-### Paid reference product
+### Window Frost Pass 17 Flagship Enhancements
 
-Use Snowfall for Windows as the working reference based on its public feature description. Compare what the vendor advertises with what Window Frost’s own build can demonstrate. Use the [Window Frost specification](product-spec.md) and public Windows API documentation for design and implementation. [Snowfall for Windows](https://snowfallmac.com/windows)
+All upgrades follow Window Frost's clean-room design ([docs/product-spec.md](product-spec.md)) and public Windows APIs:
 
-| Area | Public Snowfall description | Window Frost evidence and follow-up |
-|---|---|---|
-| Everyday use | Snow settles on open windows and the taskbar while clicks pass through. | Window Frost implements these behaviors. Run the overlapping-window click, type, drag, and close sequence using the PE-verified executable. |
-| Effect controls | Separate controls for the snowman, snowplow, icicles, and pointer interaction. | Window Frost already has independent icicle and cursor controls. One setting controls its two toys. Consider separate toy controls after the Settings and accessibility checks. |
-| Desktop icons | Snow can settle on desktop icons. | The Window Frost product spec already lists an optional desktop icon shelf. Treat it as a follow-up and verify Explorer visibility and input behavior if it enters scope. |
-| Performance | The vendor describes GPU rendering and reduced work when idle. | Window Frost uses a CPU renderer with dirty updates and battery-aware throttling. Check live Settings responsiveness, fullscreen suppression, and 100%/200% mixed-DPI behavior as well as headless timing. |
+1. **Living Snowman & Interactive Toy Physics (`wf-core`, `wf-sim`, `wf-render`):**
+   - Expressive snowman rig with directional swipe lean/recoil springs, remaining-tier gravity drop and squash-and-stretch landing, cursor-proximity gaze tracking and waving, and idle playful snowball tossing.
+   - Pre-allocated loose physical snowballs (`MAX_LOOSE_SNOWBALLS = 12`) with bounce, roll, spin dimples, contact shadow, and fade-out, plus smooth snowplow approach braking, mutual greeting, and blade scooping.
+2. **Visual Craft & Interactivity (`wf-sim`, `wf-render`):**
+   - Bright pillowy Classic Frost snowdrifts with soft base shading preserving high legibility on both dark and Windows 11 light themes.
+   - Glassy translucent crystalline icicles with brisk cursor-swipe shattering into directional falling shards.
+   - Larger low-alpha foreground crystal bokeh flakes for parallax depth without inflating RNG variance.
+3. **Zero-Injection Windows Desktop Icon Snow Caps (`wf-core`, `wf-win32`, `wf-sim`, `wf-cli`):**
+   - Geometry-only MSAA `IAccessible::accLocation` query against Explorer's desktop `SysListView32` (`Progman` / `WorkerW` -> `SHELLDLL_DefView`), respecting "Show desktop icons" visibility and never querying icon names/labels.
+   - Capped miniature snow caps (`SurfaceKind::DesktopIcon`) layered back-most so application windows and taskbars automatically occlude covered icons, paired with headless `wf-cli --scenario desktop-icons` visual QA coverage.
+4. **Granular Feature Controls (`wf-core`, `wf-sim`, `wf-win32`, `wf-app`):**
+   - Added independent `SetDesktopIconsEnabled`, `SetSnowmanEnabled`, and `SetSnowplowEnabled` commands, config persistence fields (backward-compatible with legacy `toys_enabled` JSON), and native DPI-aware checkboxes in `SettingsWindow` while preserving `SetToysEnabled` compatibility.
 
-### Toy interaction review
-
-This review used Snowfall’s public browser demo and the vendor’s macOS recordings of knockdowns and snowball throws. The Windows product page describes waving and throwing. The licensed Windows build still needs a hands-on review. [Browser demo](https://snowfallmac.com/#try) · [Knockdown recording](https://snowfallmac.com/media/smash.mp4) · [Snowball recording](https://snowfallmac.com/media/throw.mp4) · [Windows features](https://snowfallmac.com/windows)
-
-Window Frost’s seeded 60 FPS `capture-motion --toys-demo` at 200% scale produced a 10-second sequence. The capture uses `7473b8d`, whose toy simulation, toy renderer, and capture path match Pass 17. At approximately 6.5 and 7.7 seconds, the scripted cursor sweeps reduce the snowman from three tiers to two and then one.
-
-| Interaction | Window Frost observation | Quality gap to investigate |
-|---|---|---|
-| Assembly and idle | The base rolls into place. The other tiers grow in place. Once assembled, the snowman sways and its scarf flutters. | The completed character has little activity after it settles. Snowfall shows a visible wind-up before a snowball throw. Prototype one original idle action with a clear start and end. |
-| Knocking it down | A fast swipe hitting any tier removes the highest tier immediately and emits a puff. The remaining tiers stay in place. | In Snowfall’s Mac recording, the remaining body drops after a lower hit and individual parts keep moving. Start with a directional lean and recovery for Window Frost’s swipe, with a readable burst at contact. Keep the gesture click-through. |
-| Snowplow and snow | The plow clears a visible path, sends spray up from the blade, and reverses before touching the snowman. | In the capture, it turns away before the two toys visually react to each other. Give Window Frost’s turnaround a readable brake, pause, and restart. Compare the snow at the blade and in the cleared trail frame by frame. |
-
-For the next playtest, use the same two overlapping windows and 100% and 200% scaling. Record spawn, idle, a slow pointer pass, a fast swipe, a plow approach, and reset. Compare the time to the first visible response, whether the response direction and recovery read at native scale, and whether the underlying app receives ordinary clicks and typing. Repeat with a licensed Windows reference build or an uncut capture before making Windows-specific comparisons about feel or timing. The public browser and macOS footage support the interaction hypotheses. The playtest should use Window Frost’s own geometry, artwork, and controls.
+For live Windows 11 playtesting with the PE-verified portable executable, verify over two overlapping desktop windows and exposed desktop icons at 100% and 200% DPI: spawn, idle toss, slow hover gaze/wave, fast cursor swipe knock and icicle shatter, plow approach/scooping, "Show desktop icons" toggle, and confirm ordinary mouse clicks, scrolls, and typing pass unobstructed to underlying apps.

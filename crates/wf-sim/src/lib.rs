@@ -386,7 +386,8 @@ impl Simulation {
             self.wind_field.set_target_wind(cfg.wind);
             self.wind_field.set_target_mode(cfg.wind_mode);
         }
-        self.toys.set_enabled(cfg.toys_enabled);
+        self.toys.set_snowman_enabled(cfg.snowman_enabled);
+        self.toys.set_snowplow_enabled(cfg.snowplow_enabled);
         self.icicles.set_enabled(cfg.icicles_enabled);
         self.icicles.set_melt_speed(cfg.melt_speed);
 
@@ -396,12 +397,32 @@ impl Simulation {
                 owner.jitter_stash.clear();
             }
             self.cascade.clear();
+        } else if !cfg.desktop_icons_enabled {
+            for owner in self.owners.values_mut() {
+                if owner.kind == SurfaceKind::DesktopIcon {
+                    owner.cells.fill(0);
+                    owner.caps.fill(0);
+                    owner.jitter_stash.clear();
+                }
+            }
+        }
+        let mut needs_ledge_refresh = self.config.max_drift_height != prev_max_drift;
+        if self.has_effective_scene {
+            let desired_icon_settle = cfg.desktop_icons_enabled && cfg.accumulation_enabled;
+            for surface in &mut self.last_effective_scene.surfaces {
+                if surface.kind == SurfaceKind::DesktopIcon
+                    && surface.can_settle != desired_icon_settle
+                {
+                    surface.can_settle = desired_icon_settle;
+                    needs_ledge_refresh = true;
+                }
+            }
         }
         if !cfg.taskbar_snow_enabled {
             self.taskbar_spans.clear();
             self.snowman_spans.clear();
         }
-        if self.config.max_drift_height != prev_max_drift {
+        if needs_ledge_refresh {
             self.refresh_ledges_and_caps();
         }
         self.rebuild_snowman_spans();
@@ -419,7 +440,7 @@ impl Simulation {
         let outcome = self.app_config.apply_command(cmd);
         match cmd {
             Command::TriggerSnowplow => {
-                if self.app_config.toys_enabled
+                if self.app_config.snowplow_enabled
                     && self.app_config.taskbar_snow_enabled
                     && let Some(span) = self
                         .taskbar_spans
@@ -432,7 +453,7 @@ impl Simulation {
                 }
             }
             Command::TriggerSnowman => {
-                if self.app_config.toys_enabled
+                if self.app_config.snowman_enabled
                     && self.app_config.taskbar_snow_enabled
                     && let Some(&span) = self.snowman_spans.iter().max_by_key(|s| s.width())
                 {
@@ -586,7 +607,7 @@ impl Simulation {
             changed = true;
         }
 
-        if self.app_config.toys_enabled {
+        if self.app_config.snowman_enabled {
             if self.toys.apply_cursor_proximity(sample, prev_cursor) {
                 changed = true;
             }
@@ -720,6 +741,8 @@ impl Simulation {
         for surface in &mut effective_scene.surfaces {
             if !self.app_config.accumulation_enabled
                 || (surface.kind == SurfaceKind::Taskbar && !self.app_config.taskbar_snow_enabled)
+                || (surface.kind == SurfaceKind::DesktopIcon
+                    && !self.app_config.desktop_icons_enabled)
             {
                 surface.can_settle = false;
             }
@@ -1433,7 +1456,9 @@ impl Simulation {
             &mut self.rng,
         );
 
-        if self.app_config.toys_enabled && self.app_config.taskbar_snow_enabled {
+        if (self.app_config.snowman_enabled || self.app_config.snowplow_enabled)
+            && self.app_config.taskbar_snow_enabled
+        {
             self.scratch_span_masses.clear();
             for span in &self.taskbar_spans {
                 let mass = self

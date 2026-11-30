@@ -369,7 +369,6 @@ mod imp {
     const ID_CHK_TASKBAR_SNOW: u16 = 116;
     const ID_CHK_CURSOR_BRUSH: u16 = 117;
     const ID_CHK_ICICLES: u16 = 118;
-    const ID_CHK_TOYS: u16 = 119;
     const ID_CHK_STARTUP: u16 = 120;
     const ID_BATTERY_COMBO: u16 = 121;
     const ID_BTN_SNOWPLOW: u16 = 122;
@@ -380,6 +379,9 @@ mod imp {
     const ID_BTN_CLOSE: u16 = 127;
     const ID_WIND_MODE_COMBO: u16 = 128;
     const ID_BTN_UPDATES: u16 = 129;
+    const ID_CHK_DESKTOP_ICONS: u16 = 130;
+    const ID_CHK_SNOWMAN: u16 = 131;
+    const ID_CHK_SNOWPLOW: u16 = 132;
     /// Dialog cancel command ID (`IDCANCEL`), sent by `IsDialogMessageW` on Escape.
     const ID_DIALOG_CANCEL: u16 = 2;
 
@@ -564,10 +566,12 @@ mod imp {
         let checkbox_controls = [
             controls.chk_accumulation,
             controls.chk_taskbar_snow,
-            controls.chk_cursor_brush,
+            controls.chk_desktop_icons,
             controls.chk_icicles,
-            controls.chk_toys,
+            controls.chk_cursor_brush,
             controls.chk_startup,
+            controls.chk_snowman,
+            controls.chk_snowplow,
         ];
         set_theme_for_controls(&checkbox_controls, chk_app, chk_id);
     }
@@ -606,10 +610,12 @@ mod imp {
         hdr_features: HWND,
         chk_accumulation: HWND,
         chk_taskbar_snow: HWND,
-        chk_cursor_brush: HWND,
+        chk_desktop_icons: HWND,
         chk_icicles: HWND,
-        chk_toys: HWND,
+        chk_cursor_brush: HWND,
         chk_startup: HWND,
+        chk_snowman: HWND,
+        chk_snowplow: HWND,
         hdr_actions: HWND,
         lbl_battery: HWND,
         battery_combo: HWND,
@@ -637,7 +643,7 @@ mod imp {
             !hwnd.0.is_null() && self.section_headings().contains(&hwnd)
         }
 
-        fn regular_hwnds(self) -> [HWND; 40] {
+        fn regular_hwnds(self) -> [HWND; 42] {
             [
                 self.lbl_preset,
                 self.preset_combo,
@@ -665,10 +671,12 @@ mod imp {
                 self.frost_vignette_value,
                 self.chk_accumulation,
                 self.chk_taskbar_snow,
-                self.chk_cursor_brush,
+                self.chk_desktop_icons,
                 self.chk_icicles,
-                self.chk_toys,
+                self.chk_cursor_brush,
                 self.chk_startup,
+                self.chk_snowman,
+                self.chk_snowplow,
                 self.lbl_battery,
                 self.battery_combo,
                 self.btn_snowplow,
@@ -788,72 +796,74 @@ mod imp {
     }
 
     fn layout_slider_row(lbl: HWND, slider: HWND, val: HWND, y: i32, dpi: u32) {
-        set_control_rect(lbl, 16, y + 2, 128, 18, dpi);
-        set_control_rect(slider, 152, y, 270, 22, dpi);
-        set_control_rect(val, 428, y + 2, 56, 18, dpi);
+        set_control_rect(lbl, 16, y + 2, 128, 17, dpi);
+        set_control_rect(slider, 152, y, 270, 21, dpi);
+        set_control_rect(val, 428, y + 2, 56, 17, dpi);
     }
 
     fn layout_children(controls: &ChildControls, dpi: u32) {
-        set_control_rect(controls.hdr_atmosphere, 16, 8, 220, 16, dpi);
-        set_control_rect(controls.lbl_version, 244, 8, 240, 16, dpi);
-        set_control_rect(controls.lbl_preset, 16, 29, 128, 18, dpi);
-        set_control_rect(controls.preset_combo, 152, 26, 332, 160, dpi);
-        set_control_rect(controls.lbl_theme, 16, 55, 128, 18, dpi);
-        set_control_rect(controls.theme_combo, 152, 52, 332, 160, dpi);
-        set_control_rect(controls.lbl_wind_mode, 16, 81, 128, 18, dpi);
-        set_control_rect(controls.wind_mode_combo, 152, 78, 332, 160, dpi);
+        set_control_rect(controls.hdr_atmosphere, 16, 6, 220, 15, dpi);
+        set_control_rect(controls.lbl_version, 244, 6, 240, 15, dpi);
+        set_control_rect(controls.lbl_preset, 16, 26, 128, 18, dpi);
+        set_control_rect(controls.preset_combo, 152, 23, 332, 160, dpi);
+        set_control_rect(controls.lbl_theme, 16, 50, 128, 18, dpi);
+        set_control_rect(controls.theme_combo, 152, 47, 332, 160, dpi);
+        set_control_rect(controls.lbl_wind_mode, 16, 74, 128, 18, dpi);
+        set_control_rect(controls.wind_mode_combo, 152, 71, 332, 160, dpi);
 
-        set_control_rect(controls.hdr_snow, 16, 106, 468, 15, dpi);
+        set_control_rect(controls.hdr_snow, 16, 98, 468, 15, dpi);
         layout_slider_row(
             controls.lbl_intensity,
             controls.intensity_slider,
             controls.intensity_value,
-            123,
+            115,
             dpi,
         );
         layout_slider_row(
             controls.lbl_wind,
             controls.wind_slider,
             controls.wind_value,
-            145,
+            136,
             dpi,
         );
         layout_slider_row(
             controls.lbl_flake_size,
             controls.flake_size_slider,
             controls.flake_size_value,
-            167,
+            157,
             dpi,
         );
         layout_slider_row(
             controls.lbl_snow_depth,
             controls.snow_depth_slider,
             controls.snow_depth_value,
-            189,
+            178,
             dpi,
         );
         layout_slider_row(
             controls.lbl_melt_speed,
             controls.melt_speed_slider,
             controls.melt_speed_value,
-            211,
+            199,
             dpi,
         );
         layout_slider_row(
             controls.lbl_frost_vignette,
             controls.frost_vignette_slider,
             controls.frost_vignette_value,
-            233,
+            220,
             dpi,
         );
 
-        set_control_rect(controls.hdr_features, 16, 261, 468, 15, dpi);
-        set_control_rect(controls.chk_accumulation, 16, 279, 228, 19, dpi);
-        set_control_rect(controls.chk_taskbar_snow, 256, 279, 228, 19, dpi);
-        set_control_rect(controls.chk_cursor_brush, 16, 299, 228, 19, dpi);
-        set_control_rect(controls.chk_icicles, 256, 299, 228, 19, dpi);
-        set_control_rect(controls.chk_toys, 16, 319, 228, 19, dpi);
-        set_control_rect(controls.chk_startup, 256, 319, 228, 19, dpi);
+        set_control_rect(controls.hdr_features, 16, 246, 468, 15, dpi);
+        set_control_rect(controls.chk_accumulation, 16, 263, 228, 18, dpi);
+        set_control_rect(controls.chk_taskbar_snow, 256, 263, 228, 18, dpi);
+        set_control_rect(controls.chk_desktop_icons, 16, 282, 228, 18, dpi);
+        set_control_rect(controls.chk_icicles, 256, 282, 228, 18, dpi);
+        set_control_rect(controls.chk_cursor_brush, 16, 301, 228, 18, dpi);
+        set_control_rect(controls.chk_startup, 256, 301, 228, 18, dpi);
+        set_control_rect(controls.chk_snowman, 16, 320, 228, 18, dpi);
+        set_control_rect(controls.chk_snowplow, 256, 320, 228, 18, dpi);
 
         set_control_rect(controls.hdr_actions, 16, 344, 468, 15, dpi);
         set_control_rect(controls.lbl_battery, 16, 365, 128, 18, dpi);
@@ -1227,13 +1237,13 @@ mod imp {
             chk_style,
             ID_CHK_TASKBAR_SNOW,
         )?;
-        let chk_cursor_brush = create_child(
+        let chk_desktop_icons = create_child(
             parent,
             hinstance,
             w!("BUTTON"),
-            w!("Cursor snow brush"),
+            w!("Snow on desktop icons"),
             chk_style,
-            ID_CHK_CURSOR_BRUSH,
+            ID_CHK_DESKTOP_ICONS,
         )?;
         let chk_icicles = create_child(
             parent,
@@ -1243,13 +1253,13 @@ mod imp {
             chk_style,
             ID_CHK_ICICLES,
         )?;
-        let chk_toys = create_child(
+        let chk_cursor_brush = create_child(
             parent,
             hinstance,
             w!("BUTTON"),
-            w!("Taskbar winter toys"),
+            w!("Cursor snow brush"),
             chk_style,
-            ID_CHK_TOYS,
+            ID_CHK_CURSOR_BRUSH,
         )?;
         let chk_startup = create_child(
             parent,
@@ -1258,6 +1268,22 @@ mod imp {
             w!("Launch at Windows startup"),
             chk_style,
             ID_CHK_STARTUP,
+        )?;
+        let chk_snowman = create_child(
+            parent,
+            hinstance,
+            w!("BUTTON"),
+            w!("Taskbar snowman"),
+            chk_style,
+            ID_CHK_SNOWMAN,
+        )?;
+        let chk_snowplow = create_child(
+            parent,
+            hinstance,
+            w!("BUTTON"),
+            w!("Taskbar snowplow"),
+            chk_style,
+            ID_CHK_SNOWPLOW,
         )?;
 
         let hdr_actions = create_child(
@@ -1377,10 +1403,12 @@ mod imp {
             hdr_features,
             chk_accumulation,
             chk_taskbar_snow,
-            chk_cursor_brush,
+            chk_desktop_icons,
             chk_icicles,
-            chk_toys,
+            chk_cursor_brush,
             chk_startup,
+            chk_snowman,
+            chk_snowplow,
             hdr_actions,
             lbl_battery,
             battery_combo,
@@ -1464,10 +1492,12 @@ mod imp {
 
         set_checkbox(controls.chk_accumulation, cfg.accumulation_enabled);
         set_checkbox(controls.chk_taskbar_snow, cfg.taskbar_snow_enabled);
-        set_checkbox(controls.chk_cursor_brush, cfg.cursor_brush_enabled);
+        set_checkbox(controls.chk_desktop_icons, cfg.desktop_icons_enabled);
         set_checkbox(controls.chk_icicles, cfg.icicles_enabled);
-        set_checkbox(controls.chk_toys, cfg.toys_enabled);
+        set_checkbox(controls.chk_cursor_brush, cfg.cursor_brush_enabled);
         set_checkbox(controls.chk_startup, cfg.startup_enabled);
+        set_checkbox(controls.chk_snowman, cfg.snowman_enabled);
+        set_checkbox(controls.chk_snowplow, cfg.snowplow_enabled);
 
         set_combo_selection(
             controls.battery_combo,
@@ -1554,15 +1584,21 @@ mod imp {
             ID_CHK_TASKBAR_SNOW if notif == BN_CLICKED as u16 => Some(
                 Command::SetTaskbarSnowEnabled(read_checkbox(controls.chk_taskbar_snow)),
             ),
+            ID_CHK_DESKTOP_ICONS if notif == BN_CLICKED as u16 => Some(
+                Command::SetDesktopIconsEnabled(read_checkbox(controls.chk_desktop_icons)),
+            ),
             ID_CHK_CURSOR_BRUSH if notif == BN_CLICKED as u16 => Some(
                 Command::SetCursorBrushEnabled(read_checkbox(controls.chk_cursor_brush)),
             ),
             ID_CHK_ICICLES if notif == BN_CLICKED as u16 => Some(Command::SetIciclesEnabled(
                 read_checkbox(controls.chk_icicles),
             )),
-            ID_CHK_TOYS if notif == BN_CLICKED as u16 => {
-                Some(Command::SetToysEnabled(read_checkbox(controls.chk_toys)))
-            }
+            ID_CHK_SNOWMAN if notif == BN_CLICKED as u16 => Some(Command::SetSnowmanEnabled(
+                read_checkbox(controls.chk_snowman),
+            )),
+            ID_CHK_SNOWPLOW if notif == BN_CLICKED as u16 => Some(Command::SetSnowplowEnabled(
+                read_checkbox(controls.chk_snowplow),
+            )),
             ID_CHK_STARTUP if notif == BN_CLICKED as u16 => Some(Command::SetStartupEnabled(
                 read_checkbox(controls.chk_startup),
             )),
@@ -2768,6 +2804,17 @@ mod tests {
             assert!(btn_rc.top >= client_origin.y);
             assert!(btn_rc.right <= client_origin.x + client_rc.right);
             assert!(btn_rc.bottom <= client_origin.y + client_rc.bottom);
+
+            for feature_id in [130, 131, 132] {
+                let child = GetDlgItem(Some(dlg), feature_id)
+                    .expect("new feature checkbox child should exist");
+                let mut chk_rc = RECT::default();
+                assert!(GetWindowRect(child, &mut chk_rc).is_ok());
+                assert!(chk_rc.left >= client_origin.x);
+                assert!(chk_rc.top >= client_origin.y);
+                assert!(chk_rc.right <= client_origin.x + client_rc.right);
+                assert!(chk_rc.bottom <= client_origin.y + client_rc.bottom);
+            }
         }
 
         // Canceling preset dropdown (CBN_SELENDCANCEL) after syncing emits zero commands.

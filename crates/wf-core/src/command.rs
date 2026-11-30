@@ -18,6 +18,9 @@ pub enum Command {
     SetIciclesEnabled(bool),
     SetCursorBrushEnabled(bool),
     SetTaskbarSnowEnabled(bool),
+    SetDesktopIconsEnabled(bool),
+    SetSnowmanEnabled(bool),
+    SetSnowplowEnabled(bool),
     SetToysEnabled(bool),
     SetBatteryMode(BatteryMode),
     TriggerSnowplow,
@@ -124,6 +127,21 @@ pub const COMMAND_CATALOG: &[CommandMeta] = &[
         persistent: true,
     },
     CommandMeta {
+        id: "feature.desktop_icons",
+        label: "Toggle Desktop Icon Snow",
+        persistent: true,
+    },
+    CommandMeta {
+        id: "feature.snowman",
+        label: "Toggle Taskbar Snowman",
+        persistent: true,
+    },
+    CommandMeta {
+        id: "feature.snowplow",
+        label: "Toggle Taskbar Snowplow",
+        persistent: true,
+    },
+    CommandMeta {
         id: "feature.toys",
         label: "Toggle Winter Toys",
         persistent: true,
@@ -197,17 +215,20 @@ impl Command {
             Self::SetIciclesEnabled(_) => 10,
             Self::SetCursorBrushEnabled(_) => 11,
             Self::SetTaskbarSnowEnabled(_) => 12,
-            Self::SetToysEnabled(_) => 13,
-            Self::SetBatteryMode(_) => 14,
-            Self::TriggerSnowplow => 15,
-            Self::TriggerSnowman => 16,
-            Self::ShakeAllSnow => 17,
-            Self::ClearSnow => 18,
-            Self::TogglePause => 19,
-            Self::SetStartupEnabled(_) => 20,
-            Self::OpenSettings => 21,
-            Self::OpenReleasePage => 22,
-            Self::Quit => 23,
+            Self::SetDesktopIconsEnabled(_) => 13,
+            Self::SetSnowmanEnabled(_) => 14,
+            Self::SetSnowplowEnabled(_) => 15,
+            Self::SetToysEnabled(_) => 16,
+            Self::SetBatteryMode(_) => 17,
+            Self::TriggerSnowplow => 18,
+            Self::TriggerSnowman => 19,
+            Self::ShakeAllSnow => 20,
+            Self::ClearSnow => 21,
+            Self::TogglePause => 22,
+            Self::SetStartupEnabled(_) => 23,
+            Self::OpenSettings => 24,
+            Self::OpenReleasePage => 25,
+            Self::Quit => 26,
         };
         &COMMAND_CATALOG[idx]
     }
@@ -354,9 +375,41 @@ impl AppConfig {
                     host_action: changed.then_some(HostAction::PersistConfig),
                 }
             }
+            Command::SetDesktopIconsEnabled(enabled) => {
+                let changed = self.desktop_icons_enabled != enabled;
+                self.desktop_icons_enabled = enabled;
+                CommandOutcome {
+                    config_changed: changed,
+                    host_action: changed.then_some(HostAction::PersistConfig),
+                }
+            }
+            Command::SetSnowmanEnabled(enabled) => {
+                let next_toys = enabled || self.snowplow_enabled;
+                let changed = self.snowman_enabled != enabled || self.toys_enabled != next_toys;
+                self.snowman_enabled = enabled;
+                self.toys_enabled = next_toys;
+                CommandOutcome {
+                    config_changed: changed,
+                    host_action: changed.then_some(HostAction::PersistConfig),
+                }
+            }
+            Command::SetSnowplowEnabled(enabled) => {
+                let next_toys = self.snowman_enabled || enabled;
+                let changed = self.snowplow_enabled != enabled || self.toys_enabled != next_toys;
+                self.snowplow_enabled = enabled;
+                self.toys_enabled = next_toys;
+                CommandOutcome {
+                    config_changed: changed,
+                    host_action: changed.then_some(HostAction::PersistConfig),
+                }
+            }
             Command::SetToysEnabled(enabled) => {
-                let changed = self.toys_enabled != enabled;
+                let changed = self.toys_enabled != enabled
+                    || self.snowman_enabled != enabled
+                    || self.snowplow_enabled != enabled;
                 self.toys_enabled = enabled;
+                self.snowman_enabled = enabled;
+                self.snowplow_enabled = enabled;
                 CommandOutcome {
                     config_changed: changed,
                     host_action: changed.then_some(HostAction::PersistConfig),
@@ -420,6 +473,9 @@ mod tests {
             Command::SetIciclesEnabled(false),
             Command::SetCursorBrushEnabled(false),
             Command::SetTaskbarSnowEnabled(false),
+            Command::SetDesktopIconsEnabled(false),
+            Command::SetSnowmanEnabled(false),
+            Command::SetSnowplowEnabled(false),
             Command::SetToysEnabled(false),
             Command::SetBatteryMode(BatteryMode::Full),
             Command::TriggerSnowplow,
@@ -474,5 +530,27 @@ mod tests {
         let quit = cfg.apply_command(Command::Quit);
         assert!(!quit.config_changed);
         assert_eq!(quit.host_action, Some(HostAction::Quit));
+
+        let desktop_icons = cfg.apply_command(Command::SetDesktopIconsEnabled(false));
+        assert!(desktop_icons.config_changed);
+        assert_eq!(desktop_icons.host_action, Some(HostAction::PersistConfig));
+        assert!(!cfg.desktop_icons_enabled);
+
+        let snowman_off = cfg.apply_command(Command::SetSnowmanEnabled(false));
+        assert!(snowman_off.config_changed);
+        assert!(!cfg.snowman_enabled);
+        assert!(cfg.snowplow_enabled);
+        assert!(cfg.toys_enabled);
+
+        let plow_off = cfg.apply_command(Command::SetSnowplowEnabled(false));
+        assert!(plow_off.config_changed);
+        assert!(!cfg.snowplow_enabled);
+        assert!(!cfg.toys_enabled);
+
+        let toys_on = cfg.apply_command(Command::SetToysEnabled(true));
+        assert!(toys_on.config_changed);
+        assert!(cfg.toys_enabled);
+        assert!(cfg.snowman_enabled);
+        assert!(cfg.snowplow_enabled);
     }
 }

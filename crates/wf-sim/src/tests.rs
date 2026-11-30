@@ -4778,3 +4778,93 @@ fn desktop_icons_accumulate_capped_snow_occlude_behind_windows_and_never_spawn_i
         "snowmen must stay on the taskbar and never spawn on desktop icons"
     );
 }
+
+#[test]
+fn independent_snowman_and_snowplow_toggles_control_each_toy_separately() {
+    let mut sim = Simulation::new(0x7015_0001);
+    let monitor = monitor_1080p();
+    let taskbar =
+        WindowSurface::taskbar(WindowId(1), Rect::new(0, 1032, 1920, 1080), Edge::Top, true);
+    sim.apply_scene(Scene {
+        monitors: vec![monitor],
+        surfaces: vec![taskbar],
+        cursor: None,
+    });
+
+    let _ = sim.apply_command(Command::SetSnowplowEnabled(false));
+    let _ = sim.apply_command(Command::TriggerSnowman);
+    let _ = sim.apply_command(Command::TriggerSnowplow);
+    for _ in 0..20 {
+        sim.step(1.0 / 30.0);
+    }
+    assert_eq!(sim.frame().snowmen.len(), 1);
+    assert!(sim.frame().snowplows.is_empty());
+
+    let _ = sim.apply_command(Command::SetSnowmanEnabled(false));
+    let _ = sim.apply_command(Command::SetSnowplowEnabled(true));
+    let _ = sim.apply_command(Command::TriggerSnowplow);
+    let _ = sim.apply_command(Command::TriggerSnowman);
+    for _ in 0..20 {
+        sim.step(1.0 / 30.0);
+    }
+    assert!(sim.frame().snowmen.is_empty());
+    assert_eq!(sim.frame().snowplows.len(), 1);
+}
+
+#[test]
+fn desktop_icons_toggle_clears_and_restores_icon_snow_without_affecting_windows() {
+    let mut sim = Simulation::new(0xDEC0_7066);
+    let monitor = monitor_1080p();
+    let app = WindowSurface::app(WindowId(1), Rect::new(160, 160, 560, 420), true);
+    let icon = WindowSurface::desktop_icon(WindowId(101), Rect::new(1100, 180, 1180, 260), true);
+    sim.apply_scene(Scene {
+        monitors: vec![monitor],
+        surfaces: vec![app, icon],
+        cursor: None,
+    });
+    let _ = sim.apply_command(Command::SetPreset(wf_core::WeatherPreset::WinterStorm));
+
+    for _ in 0..360 {
+        sim.step(1.0 / 30.0);
+    }
+    let icon_height_before: usize = sim
+        .frame()
+        .drifts
+        .iter()
+        .filter(|seg| seg.owner == icon.id)
+        .map(|seg| seg.contour_len as usize)
+        .sum();
+    let win_height_before: usize = sim
+        .frame()
+        .drifts
+        .iter()
+        .filter(|seg| seg.owner == app.id)
+        .map(|seg| seg.contour_len as usize)
+        .sum();
+    assert!(icon_height_before > 0);
+    assert!(win_height_before > 0);
+
+    let _ = sim.apply_command(Command::SetDesktopIconsEnabled(false));
+    assert_eq!(
+        sim.frame()
+            .drifts
+            .iter()
+            .filter(|seg| seg.owner == icon.id)
+            .count(),
+        0,
+        "disabling desktop icons should immediately clear icon snow"
+    );
+    assert!(
+        sim.frame().drifts.iter().any(|seg| seg.owner == app.id),
+        "window drifts must remain intact when disabling desktop icons"
+    );
+
+    let _ = sim.apply_command(Command::SetDesktopIconsEnabled(true));
+    for _ in 0..360 {
+        sim.step(1.0 / 30.0);
+    }
+    assert!(
+        sim.frame().drifts.iter().any(|seg| seg.owner == icon.id),
+        "re-enabling desktop icons should allow icon snow caps to regrow"
+    );
+}
