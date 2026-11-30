@@ -12,8 +12,8 @@ use std::collections::{HashMap, HashSet};
 
 use wf_core::{
     AppConfig, CascadeClump, Command, CommandOutcome, CursorSample, DepthLayer, DriftSegment, Edge,
-    Facing, FallingShard, Flake, Frame, Icicle, Rect, Scene, SnowmanState, SnowplowState,
-    SurfaceKind, WindowId, WindowSurface,
+    Facing, FallingShard, Flake, Frame, Icicle, Rect, Scene, SnowballState, SnowmanState,
+    SnowplowState, SurfaceKind, WindowId, WindowSurface,
 };
 
 use cascade::{
@@ -170,6 +170,7 @@ pub struct Simulation {
     frame_shards: Vec<FallingShard>,
     frame_snowplows: Vec<SnowplowState>,
     frame_snowmen: Vec<SnowmanState>,
+    frame_snowballs: Vec<SnowballState>,
 }
 
 impl Simulation {
@@ -253,6 +254,7 @@ impl Simulation {
             frame_shards: Vec::new(),
             frame_snowplows: Vec::new(),
             frame_snowmen: Vec::new(),
+            frame_snowballs: Vec::with_capacity(12),
         }
     }
 
@@ -575,6 +577,9 @@ impl Simulation {
         }
 
         if self.app_config.toys_enabled {
+            if self.toys.apply_cursor_proximity(sample, prev_cursor) {
+                changed = true;
+            }
             self.scratch_toy_spray.clear();
             if self.toys.apply_cursor_knock_with_dt(
                 sample,
@@ -1514,7 +1519,7 @@ impl Simulation {
         let intervals_next = &mut self.scratch_intervals_next;
         for &span in &self.taskbar_spans {
             let span_scale = span.resolved_scale(self.display_scale);
-            let min_clearance = (48.0 * span_scale).round() as i32;
+            let min_clearance = (56.0 * span_scale).round() as i32;
             let pad = (16.0 * span_scale).round() as i32;
             cuts.clear();
             for s in surfaces {
@@ -1610,6 +1615,7 @@ impl Simulation {
             shards: &self.frame_shards,
             snowplows: &self.frame_snowplows,
             snowmen: &self.frame_snowmen,
+            snowballs: &self.frame_snowballs,
             theme: self.app_config.theme,
             frost_vignette: self.app_config.frost_vignette,
             ui_scale: self.display_scale,
@@ -2324,6 +2330,7 @@ impl Simulation {
             .fill_frame(&mut self.frame_icicles, &mut self.frame_shards);
         self.toys
             .fill_frame(&mut self.frame_snowplows, &mut self.frame_snowmen);
+        self.toys.fill_snowballs(&mut self.frame_snowballs);
 
         self.frame_drifts.clear();
         self.frame_drift_contour.clear();

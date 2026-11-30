@@ -767,6 +767,14 @@ impl SoftwareRasterizer {
             };
             toy::draw_snowman_scaled_with_wind(snowman, man_scale, frame.wind, target);
         }
+        for ball in frame.snowballs {
+            let ball_scale = if ball.ui_scale.is_finite() && ball.ui_scale > 0.0 {
+                ball.ui_scale.clamp(0.75, 2.5)
+            } else {
+                ui_scale
+            };
+            toy::draw_snowball_scaled(ball, ball_scale, target);
+        }
         for flake in frame.flakes {
             if flake.depth != DepthLayer::Far {
                 self.draw_flake(flake, frame.theme, target);
@@ -1526,7 +1534,13 @@ fn collect_ephemeral_tiles_and_bounds(
             || !snowman.baseline_y.is_finite()
             || !snowman.melt.is_finite()
             || !snowman.sway_phase.is_finite()
+            || !snowman.lean_rad.is_finite()
+            || !snowman.squash.is_finite()
+            || !snowman.wave_phase.is_finite()
+            || !snowman.wave_strength.is_finite()
+            || !snowman.look_x.is_finite()
             || snowman.tier_radii.iter().any(|r| !r.is_finite())
+            || snowman.tier_offsets_y.iter().any(|o| !o.is_finite())
         {
             continue;
         }
@@ -1545,10 +1559,17 @@ fn collect_ephemeral_tiles_and_bounds(
         let r1 = f64::from(snowman.tier_radii[1]).max(0.0);
         let r2 = f64::from(snowman.tier_radii[2]).max(0.0);
         let max_r = r0.max(r1).max(r2);
+        let max_off = snowman
+            .tier_offsets_y
+            .iter()
+            .copied()
+            .fold(0.0_f32, f32::max)
+            .max(0.0);
         let local_x = f64::from(snowman.x) - screen_left;
         let local_y = f64::from(snowman.baseline_y) - screen_top;
-        let half_w = (max_r * 3.2 + 6.0) * scale + 2.0;
-        let top_h = ((r0 + r1 + r2) * 3.0 + 18.0) * scale + 2.0;
+        let top_h = ((r0 + r1 + r2) * 3.0 + 18.0 + f64::from(max_off) + 6.0) * scale + 2.0;
+        let extra_x = top_h * 0.68;
+        let half_w = (max_r * 3.6 + 10.0) * scale + extra_x + 4.0;
         expand_bounds(
             &mut bounds,
             mark_local_f64_rect(
@@ -1561,6 +1582,45 @@ fn collect_ephemeral_tiles_and_bounds(
                 local_y + 2.0,
             ),
         );
+    }
+
+    for ball in frame.snowballs {
+        if !ball.x.is_finite()
+            || !ball.y.is_finite()
+            || !ball.radius.is_finite()
+            || !ball.baseline_y.is_finite()
+            || !ball.spin_rad.is_finite()
+            || !ball.squash.is_finite()
+            || ball.alpha == 0
+            || ball.radius <= 0.0
+        {
+            continue;
+        }
+        let ball_scale = if ball.ui_scale.is_finite() && ball.ui_scale > 0.0 {
+            ball.ui_scale.clamp(0.75, 2.5)
+        } else {
+            ui_scale
+        };
+        let scale = f64::from(ball_scale);
+        let r = f64::from(ball.radius) * scale;
+        let local_x = f64::from(ball.x) - screen_left;
+        let local_y = f64::from(ball.y) - screen_top;
+        let local_base_y = f64::from(ball.baseline_y) - screen_top;
+        let half_w = r * 1.45 + 3.0;
+        let mut bx0 = local_x - half_w;
+        let mut bx1 = local_x + half_w;
+        if ball.clip_x0 < ball.clip_x1 {
+            bx0 = bx0.max(f64::from(ball.clip_x0) - screen_left);
+            bx1 = bx1.min(f64::from(ball.clip_x1) - screen_left);
+        }
+        if bx1 > bx0 {
+            let y0 = (local_y - r * 1.45 - 2.0).min(local_base_y - 2.0 * scale - 2.0);
+            let y1 = local_base_y + 2.0;
+            expand_bounds(
+                &mut bounds,
+                mark_local_f64_rect(screen, tile_cols, out_mask, bx0, y0, bx1, y1),
+            );
+        }
     }
 
     for flake in frame.flakes {
@@ -2281,6 +2341,7 @@ mod tests {
             scarf_color: 0,
             hat_style: 1,
             ui_scale: 0.0,
+            ..SnowmanState::default()
         }];
         let flakes = [
             Flake {
@@ -2408,6 +2469,7 @@ mod tests {
             scarf_color: 2,
             hat_style: 1,
             ui_scale: 0.0,
+            ..SnowmanState::default()
         }];
         let flakes_a = [Flake {
             x: -25.0,
@@ -2510,6 +2572,7 @@ mod tests {
             scarf_color: 4,
             hat_style: 0,
             ui_scale: 0.0,
+            ..SnowmanState::default()
         }];
         let flakes_b = [Flake::basic(-15.0, -30.0, 3.5, 2, 230)];
         let frame_b = Frame {
@@ -2816,6 +2879,7 @@ mod tests {
             scarf_color: 1,
             hat_style: 1,
             ui_scale: 0.0,
+            ..SnowmanState::default()
         }];
         let flakes = [
             Flake {
@@ -2854,6 +2918,7 @@ mod tests {
                     shards: &shards,
                     snowplows: &snowplows,
                     snowmen: &snowmen,
+                    snowballs: &[],
                     theme,
                     frost_vignette: 0.5,
                     ui_scale: 1.5,
@@ -2940,6 +3005,7 @@ mod tests {
             scarf_color: 2,
             hat_style: 0,
             ui_scale: 0.0,
+            ..SnowmanState::default()
         }];
         let flakes = [Flake {
             x: -110.0,
@@ -3660,6 +3726,7 @@ mod tests {
             scarf_color: 1,
             hat_style: 1,
             ui_scale: 1.0,
+            ..SnowmanState::default()
         };
 
         let mut ref_bytes = vec![0u8; 120 * stride];
@@ -4394,6 +4461,126 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn draw_dirty_matches_full_draw_for_leaning_snowman_and_bouncing_snowballs() {
+        use super::DirtyTracker;
+        use wf_core::{Facing, SnowballState, SnowmanPose, SnowmanState};
+
+        let mut raster = SoftwareRasterizer::new();
+        let mut dirty = DirtyTracker::default();
+        let screen = Rect::new(-200, -160, 0, 0); // 200x160
+        let width = screen.width() as usize;
+        let height = screen.height() as usize;
+        let stride = width * 4 + 8;
+        let mut dirty_bytes = vec![0x5Au8; height * stride];
+        let mut full_bytes = vec![0x5Au8; height * stride];
+
+        let snowmen_1 = [SnowmanState {
+            x: -100.0,
+            baseline_y: -16.0,
+            facing: Facing::Right,
+            pose: SnowmanPose::Idle,
+            visible_tiers: 3,
+            tier_radii: [13.0, 9.8, 6.8],
+            melt: 0.0,
+            sway_phase: 0.5,
+            scarf_color: 2,
+            hat_style: 1,
+            ui_scale: 1.5,
+            lean_rad: 0.52,
+            squash: 0.16,
+            wave_phase: 1.1,
+            wave_strength: 1.0,
+            look_x: -0.75,
+            tier_offsets_y: [0.0, 6.0, 14.0],
+        }];
+        let balls_1 = [
+            SnowballState {
+                x: -60.0,
+                y: -52.0,
+                radius: 7.0,
+                baseline_y: -16.0,
+                alpha: 245,
+                spin_rad: 0.8,
+                squash: 0.0,
+                clip_x0: -190,
+                clip_x1: -10,
+                ui_scale: 1.5,
+            },
+            SnowballState {
+                x: -140.0,
+                y: -25.0,
+                radius: 6.0,
+                baseline_y: -16.0,
+                alpha: 230,
+                spin_rad: 2.1,
+                squash: 0.22,
+                clip_x0: -190,
+                clip_x1: -10,
+                ui_scale: 1.5,
+            },
+        ];
+
+        let snowmen_2 = [SnowmanState {
+            lean_rad: -0.35,
+            squash: -0.1,
+            wave_phase: 2.4,
+            look_x: 0.65,
+            tier_offsets_y: [0.0, 0.0, 0.0],
+            ..snowmen_1[0]
+        }];
+        let balls_2 = [SnowballState {
+            x: -42.0,
+            y: -26.5,
+            spin_rad: 1.9,
+            squash: 0.18,
+            ..balls_1[0]
+        }];
+
+        let frames = [
+            Frame {
+                snowmen: &snowmen_1,
+                snowballs: &balls_1,
+                ui_scale: 1.5,
+                ..Frame::empty()
+            },
+            Frame {
+                snowmen: &snowmen_2,
+                snowballs: &balls_2,
+                ui_scale: 1.5,
+                ..Frame::empty()
+            },
+            Frame {
+                ui_scale: 1.5,
+                ..Frame::empty()
+            },
+        ];
+
+        for (step, &frame) in frames.iter().enumerate() {
+            let _ = raster.draw_dirty(
+                frame,
+                BgraTarget {
+                    screen,
+                    stride,
+                    bytes: &mut dirty_bytes,
+                },
+                &mut dirty,
+            );
+            raster.draw(
+                frame,
+                BgraTarget {
+                    screen,
+                    stride,
+                    bytes: &mut full_bytes,
+                },
+            );
+            assert_eq!(
+                dirty_bytes, full_bytes,
+                "dirty vs full parity failed on step {step}"
+            );
         }
     }
 }

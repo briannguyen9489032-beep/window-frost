@@ -185,6 +185,74 @@ pub struct SnowmanState {
     pub hat_style: u8,
     /// Per-toy resolved monitor DPI scale (`<= 0.0` falls back to `Frame::ui_scale`).
     pub ui_scale: f32,
+    /// Horizontal spring-damped lean angle in radians (`-0.65..=0.65`, positive leans right).
+    pub lean_rad: f32,
+    /// Vertical squash-and-stretch factor (`-0.25..=0.35`, positive squashes vertically / widens horizontally).
+    pub squash: f32,
+    /// Oscillation phase in radians for twig-arm waving.
+    pub wave_phase: f32,
+    /// Blend `[0.0, 1.0]` controlling active twig-arm wave intensity.
+    pub wave_strength: f32,
+    /// Smooth horizontal gaze/face shift in `[-1.0, 1.0]` toward cursor or snowplow.
+    pub look_x: f32,
+    /// Per-tier vertical drop height in unscaled logical pixels (`>= 0.0`) above resting stacked height.
+    pub tier_offsets_y: [f32; 3],
+}
+
+impl Default for SnowmanState {
+    fn default() -> Self {
+        Self {
+            x: 0.0,
+            baseline_y: 0.0,
+            facing: Facing::Right,
+            pose: SnowmanPose::Rolling,
+            visible_tiers: 0,
+            tier_radii: [0.0; 3],
+            melt: 0.0,
+            sway_phase: 0.0,
+            scarf_color: 0,
+            hat_style: 0,
+            ui_scale: 1.0,
+            lean_rad: 0.0,
+            squash: 0.0,
+            wave_phase: 0.0,
+            wave_strength: 0.0,
+            look_x: 0.0,
+            tier_offsets_y: [0.0; 3],
+        }
+    }
+}
+
+/// Renderable loose snowball launched from a snowman knockdown, playful toss, or plow scoop.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SnowballState {
+    pub x: f32,
+    pub y: f32,
+    pub radius: f32,
+    pub baseline_y: f32,
+    pub alpha: u8,
+    pub spin_rad: f32,
+    pub squash: f32,
+    pub clip_x0: i32,
+    pub clip_x1: i32,
+    pub ui_scale: f32,
+}
+
+impl Default for SnowballState {
+    fn default() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            radius: 0.0,
+            baseline_y: 0.0,
+            alpha: 255,
+            spin_rad: 0.0,
+            squash: 0.0,
+            clip_x0: 0,
+            clip_x1: 0,
+            ui_scale: 1.0,
+        }
+    }
 }
 
 /// Borrowed simulation output for a single rendered frame.
@@ -199,6 +267,7 @@ pub struct Frame<'a> {
     pub shards: &'a [FallingShard],
     pub snowplows: &'a [SnowplowState],
     pub snowmen: &'a [SnowmanState],
+    pub snowballs: &'a [SnowballState],
     pub theme: WinterTheme,
     pub frost_vignette: f32,
     pub ui_scale: f32,
@@ -218,6 +287,7 @@ impl<'a> Frame<'a> {
             shards: &[],
             snowplows: &[],
             snowmen: &[],
+            snowballs: &[],
             theme: WinterTheme::ClassicFrost,
             frost_vignette: 0.0,
             ui_scale: 1.0,

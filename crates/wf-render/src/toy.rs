@@ -1,6 +1,8 @@
 //! Procedural miniature winter companions: taskbar snowplow and 3-tier snowman.
 
-use wf_core::{BgraTarget, Facing, SnowmanPose, SnowmanState, SnowplowPose, SnowplowState};
+use wf_core::{
+    BgraTarget, Facing, SnowballState, SnowmanPose, SnowmanState, SnowplowPose, SnowplowState,
+};
 
 use crate::blend_premul_bgra;
 
@@ -763,8 +765,14 @@ pub fn draw_snowman_scaled_with_wind(
         || !snowman.baseline_y.is_finite()
         || !snowman.melt.is_finite()
         || !snowman.sway_phase.is_finite()
+        || !snowman.lean_rad.is_finite()
+        || !snowman.squash.is_finite()
+        || !snowman.wave_phase.is_finite()
+        || !snowman.wave_strength.is_finite()
+        || !snowman.look_x.is_finite()
         || !scale.is_finite()
         || snowman.tier_radii.iter().any(|r| !r.is_finite())
+        || snowman.tier_offsets_y.iter().any(|o| !o.is_finite())
     {
         return;
     }
@@ -789,9 +797,14 @@ pub fn draw_snowman_scaled_with_wind(
     canvas.set_max_y(anchor_y);
     let dir = facing_sign(snowman.facing);
     let sway = f64::from(snowman.sway_phase).sin();
+    let lean_sin = f64::from(snowman.lean_rad).clamp(-0.65, 0.65).sin();
+    let squash = f64::from(snowman.squash).clamp(-0.25, 0.35);
+    let wave_phase = f64::from(snowman.wave_phase);
+    let wave_strength = f64::from(snowman.wave_strength).clamp(0.0, 1.0);
+    let look_x = f64::from(snowman.look_x).clamp(-1.0, 1.0);
 
-    let squash_y = 1.0 - 0.50 * melt;
-    let spread_x = 1.0 + 0.12 * melt;
+    let squash_y = (1.0 - 0.50 * melt) * (1.0 - squash);
+    let spread_x = (1.0 + 0.12 * melt) * (1.0 + squash * 0.55);
 
     let r0 = f64::from(snowman.tier_radii[0]) * scale;
     let r1 = f64::from(snowman.tier_radii[1]) * scale;
@@ -800,6 +813,10 @@ pub fn draw_snowman_scaled_with_wind(
         return;
     }
 
+    let off0 = f64::from(snowman.tier_offsets_y[0]).max(0.0) * scale;
+    let off1 = f64::from(snowman.tier_offsets_y[1]).max(0.0) * scale;
+    let off2 = f64::from(snowman.tier_offsets_y[2]).max(0.0) * scale;
+
     let rx0 = r0 * spread_x;
     let ry0 = r0 * squash_y;
     let pose_wobble = match snowman.pose {
@@ -807,17 +824,19 @@ pub fn draw_snowman_scaled_with_wind(
         SnowmanPose::Stacking => (f64::from(snowman.sway_phase) * 2.5).sin() * 0.9 * scale,
         SnowmanPose::Idle | SnowmanPose::Melting => 0.0,
     };
-    let cx0 = anchor_x + pose_wobble * 0.4;
-    let cy0 = anchor_y - ry0 - 0.5;
+    let cx0 = anchor_x + pose_wobble * 0.4 + lean_sin * ry0 * 0.25;
+    let cy0_base = anchor_y - ry0 - 0.5;
+    let cy0 = cy0_base - off0;
 
     // Ground contact shadow + Tier 0 base snowball strictly above baseline_y.
+    let shadow_prox = (1.0 - off0 / (24.0 * scale)).clamp(0.15, 1.0);
     draw_ground_contact_shadow(
         &mut canvas,
         cx0,
         anchor_y,
-        rx0 * 1.15,
+        rx0 * 1.15 * shadow_prox.sqrt(),
         2.0 * scale,
-        68.0 * alpha_scale,
+        68.0 * alpha_scale * shadow_prox,
     );
     draw_shaded_snowball(&mut canvas, cx0, cy0, rx0, ry0, anchor_y, alpha_scale);
 
@@ -827,8 +846,12 @@ pub fn draw_snowman_scaled_with_wind(
 
     let rx1 = r1 * spread_x;
     let ry1 = r1 * squash_y;
-    let cx1 = anchor_x + pose_wobble * 0.75 + sway * (r1 * 0.09).min(1.5 * scale);
-    let cy1 = cy0 - ry0 * 0.78 - ry1 * 0.78;
+    let cy1_base = cy0_base - ry0 * 0.78 - ry1 * 0.78;
+    let cy1 = cy1_base - off1;
+    let cx1 = anchor_x
+        + pose_wobble * 0.75
+        + sway * (r1 * 0.09).min(1.5 * scale)
+        + lean_sin * (anchor_y - cy1) * 0.52;
 
     let torso = SnowballGeom {
         cx: cx1,
@@ -843,11 +866,11 @@ pub fn draw_snowman_scaled_with_wind(
     // Twig arms behind/flanking torso once grown, then torso snowball and coal buttons.
     let torso_dressed = snowman.pose != SnowmanPose::Stacking || snowman.tier_radii[1] >= 6.4;
     if torso_dressed {
-        draw_twig_arms(&mut canvas, &torso);
+        draw_twig_arms(&mut canvas, &torso, wave_phase, wave_strength);
     }
     draw_shaded_snowball(&mut canvas, cx1, cy1, rx1, ry1, anchor_y, alpha_scale);
     if torso_dressed {
-        draw_coal_buttons(&mut canvas, &torso);
+        draw_coal_buttons(&mut canvas, &torso, look_x);
     }
 
     if tiers < 3 || r2 <= 0.0 {
@@ -856,8 +879,12 @@ pub fn draw_snowman_scaled_with_wind(
 
     let rx2 = r2 * spread_x;
     let ry2 = r2 * squash_y;
-    let cx2 = anchor_x + pose_wobble + sway * (r2 * 0.18).min(2.6 * scale);
-    let cy2 = cy1 - ry1 * 0.78 - ry2 * 0.78;
+    let cy2_base = cy1_base - ry1 * 0.78 - ry2 * 0.78;
+    let cy2 = cy2_base - off2;
+    let cx2 = anchor_x
+        + pose_wobble
+        + sway * (r2 * 0.18).min(2.6 * scale)
+        + lean_sin * (anchor_y - cy2) * 0.58;
 
     let neck_y = cy1 - ry1 * 0.76;
     let head = SnowballGeom {
@@ -882,8 +909,74 @@ pub fn draw_snowman_scaled_with_wind(
     }
     draw_shaded_snowball(&mut canvas, cx2, cy2, rx2, ry2, anchor_y, alpha_scale);
     if head_dressed {
-        draw_snowman_face(&mut canvas, &head);
+        draw_snowman_face(&mut canvas, &head, look_x);
         draw_snowman_hat(&mut canvas, &head, snowman.hat_style, snowman.scarf_color);
+    }
+}
+
+/// Rasterizes a loose physical snowball (with bounce squash, spin dimples, and proximity contact shadow)
+/// strictly above `ball.baseline_y`.
+pub fn draw_snowball_scaled(ball: &SnowballState, scale: f32, target: &mut BgraTarget<'_>) {
+    if !ball.x.is_finite()
+        || !ball.y.is_finite()
+        || !ball.radius.is_finite()
+        || !ball.baseline_y.is_finite()
+        || !ball.spin_rad.is_finite()
+        || !ball.squash.is_finite()
+        || !scale.is_finite()
+        || ball.alpha == 0
+        || ball.radius <= 0.0
+    {
+        return;
+    }
+    let Some(mut canvas) = Canvas::new(target) else {
+        return;
+    };
+
+    let scale = f64::from(scale).clamp(0.75, 2.5);
+    let (cx, cy) = canvas.to_local(f64::from(ball.x), f64::from(ball.y));
+    let anchor_y = f64::from(ball.baseline_y) - canvas.screen_top;
+    canvas.set_max_y(anchor_y);
+    if ball.clip_x0 < ball.clip_x1 {
+        let min_local_x = f64::from(ball.clip_x0) - canvas.screen_left;
+        let max_local_x = f64::from(ball.clip_x1) - canvas.screen_left;
+        canvas.set_x_bounds(min_local_x, max_local_x);
+    }
+
+    let r = f64::from(ball.radius) * scale;
+    let squash = f64::from(ball.squash).clamp(-0.20, 0.35);
+    let rx = r * (1.0 + 0.55 * squash);
+    let ry = r * (1.0 - squash);
+    let alpha_scale = f64::from(ball.alpha) / 255.0;
+
+    let height_above_ground = (anchor_y - (cy + ry)).max(0.0);
+    let prox = (1.0 - height_above_ground / (36.0 * scale)).clamp(0.0, 1.0);
+    if prox > 0.02 {
+        draw_ground_contact_shadow(
+            &mut canvas,
+            cx,
+            anchor_y,
+            rx * (0.85 + 0.30 * prox),
+            1.6 * scale,
+            54.0 * alpha_scale * prox,
+        );
+    }
+
+    draw_shaded_snowball(&mut canvas, cx, cy, rx, ry, anchor_y, alpha_scale);
+
+    // Subtle orbiting snow-texture dimples so rolling/tossing spin reads crisply.
+    let dimple_r = (r * 0.16).clamp(0.55 * scale, 1.5 * scale);
+    let dimple_a = (68.0 * alpha_scale).clamp(0.0, 255.0).round() as u8;
+    if dimple_a > 0 {
+        let spin = f64::from(ball.spin_rad);
+        for offset in [0.0_f64, 2.3_f64] {
+            let ang = spin + offset;
+            let dx = cx + ang.cos() * rx * 0.42;
+            let dy = cy + ang.sin() * ry * 0.42;
+            if dy + dimple_r <= anchor_y {
+                canvas.fill_circle_aa(dx, dy, dimple_r, [170, 198, 228], dimple_a);
+            }
+        }
     }
 }
 
@@ -944,48 +1037,78 @@ fn draw_shaded_snowball(
             // Cool slate-blue rim definition so white snowballs remain distinct against bright wallpapers.
             let rim = if nz < 0.36 { (0.36 - nz) / 0.36 } else { 0.0 };
 
-            let r = (172.0 + 83.0 * shade - 36.0 * rim)
+            let r = (192.0 + 63.0 * shade - 30.0 * rim)
                 .clamp(0.0, 255.0)
                 .round() as u8;
-            let g = (196.0 + 59.0 * shade - 26.0 * rim)
+            let g = (210.0 + 45.0 * shade - 22.0 * rim)
                 .clamp(0.0, 255.0)
                 .round() as u8;
-            let b = (226.0 + 29.0 * shade - 10.0 * rim)
-                .clamp(0.0, 255.0)
-                .round() as u8;
+            let b = (234.0 + 21.0 * shade - 8.0 * rim).clamp(0.0, 255.0).round() as u8;
             let src_a = (cov * alpha_scale * 255.0).clamp(0.0, 255.0).round() as u8;
             canvas.blend(lx, ly, b, g, r, src_a);
         }
     }
 }
 
-fn draw_twig_arms(canvas: &mut Canvas<'_, '_>, torso: &SnowballGeom) {
+fn draw_twig_arms(
+    canvas: &mut Canvas<'_, '_>,
+    torso: &SnowballGeom,
+    wave_phase: f64,
+    wave_strength: f64,
+) {
     let arm_a = (255.0 * torso.alpha_scale).clamp(0.0, 255.0).round() as u8;
     let arm_r = (0.11 * torso.rx).clamp(0.55 * torso.scale, 1.4 * torso.scale);
     let twig_r = (arm_r * 0.72).max(0.45 * torso.scale);
     let bark = [112, 74, 44];
+    let dx_rest = torso.rx * 1.10;
+    let dy_rest = -torso.ry * 0.70;
+    let arm_len = dx_rest.hypot(dy_rest).max(1.0);
+    let base_angle = dy_rest.atan2(dx_rest);
 
     for side in [-1.0_f64, 1.0_f64] {
         let sx = torso.cx + side * torso.rx * 0.85;
         let sy = torso.cy - torso.ry * 0.12;
-        let ex = torso.cx + side * torso.rx * 1.95;
-        let ey = torso.cy - torso.ry * 0.82;
+        let (ex, ey) = if side * torso.dir > 0.0 && wave_strength > 0.001 {
+            let wave_angle = base_angle - wave_strength * (0.48 + 0.42 * wave_phase.sin());
+            (
+                sx + side * arm_len * wave_angle.cos(),
+                sy + arm_len * wave_angle.sin(),
+            )
+        } else {
+            (
+                torso.cx + side * torso.rx * 1.95,
+                torso.cy - torso.ry * 0.82,
+            )
+        };
         canvas.fill_capsule_aa([sx, sy], [ex, ey], arm_r, bark, arm_a);
 
-        // Forked upper and outer twig fingers.
-        let fx1 = ex + side * torso.rx * 0.34;
-        let fy1 = ey - torso.ry * 0.32;
-        let fx2 = ex + side * torso.rx * 0.42;
-        let fy2 = ey + torso.ry * 0.10;
+        // Forked upper and outer twig fingers aligned along the arm direction.
+        let vx = ex - sx;
+        let vy = ey - sy;
+        let vlen = vx.hypot(vy).max(1.0);
+        let ux = vx / vlen;
+        let uy = vy / vlen;
+        let px = -uy * side;
+        let py = ux * side;
+        let finger_len = (torso.rx * 0.44).max(1.2 * torso.scale);
+        let fx1 = ex + (ux * 0.82 + px * 0.45) * finger_len;
+        let fy1 = ey + (uy * 0.82 + py * 0.45) * finger_len;
+        let fx2 = ex + (ux * 0.90 - px * 0.35) * finger_len;
+        let fy2 = ey + (uy * 0.90 - py * 0.35) * finger_len;
         canvas.fill_capsule_aa([ex, ey], [fx1, fy1], twig_r, bark, arm_a);
         canvas.fill_capsule_aa([ex, ey], [fx2, fy2], twig_r, bark, arm_a);
     }
 }
 
-fn draw_coal_buttons(canvas: &mut Canvas<'_, '_>, torso: &SnowballGeom) {
+fn draw_coal_buttons(canvas: &mut Canvas<'_, '_>, torso: &SnowballGeom, look_x: f64) {
     let coal_a = (255.0 * torso.alpha_scale).clamp(0.0, 255.0).round() as u8;
     let btn_r = (0.14 * torso.rx).clamp(0.75 * torso.scale, 1.8 * torso.scale);
-    let bx = torso.cx + torso.dir * torso.rx * 0.16;
+    let eff_dir = if look_x.abs() > 0.65 {
+        look_x.signum()
+    } else {
+        torso.dir
+    };
+    let bx = torso.cx + eff_dir * torso.rx * 0.16 + look_x * torso.rx * 0.08;
     for offset in [-0.30_f64, 0.22_f64] {
         canvas.fill_circle_aa(
             bx,
@@ -1126,12 +1249,18 @@ fn draw_blush_cheek(canvas: &mut Canvas<'_, '_>, cx: f64, cy: f64, radius: f64, 
     }
 }
 
-fn draw_snowman_face(canvas: &mut Canvas<'_, '_>, head: &SnowballGeom) {
+fn draw_snowman_face(canvas: &mut Canvas<'_, '_>, head: &SnowballGeom, look_x: f64) {
     let coal_a = (255.0 * head.alpha_scale).clamp(0.0, 255.0).round() as u8;
+    let eff_dir = if look_x.abs() > 0.65 {
+        look_x.signum()
+    } else {
+        head.dir
+    };
+    let gaze_shift = look_x * head.rx * 0.18;
     let eye_r = (0.15 * head.rx).clamp(0.7 * head.scale, 1.6 * head.scale);
     let eye_y = head.cy - head.ry * 0.24;
-    let eye_front_x = head.cx + head.dir * head.rx * 0.44;
-    let eye_back_x = head.cx - head.dir * head.rx * 0.08;
+    let eye_front_x = head.cx + eff_dir * head.rx * 0.44 + gaze_shift * 0.35;
+    let eye_back_x = head.cx - eff_dir * head.rx * 0.08 + gaze_shift * 0.35;
     canvas.fill_circle_aa(eye_front_x, eye_y, eye_r, [32, 36, 44], coal_a);
     canvas.fill_circle_aa(eye_back_x, eye_y, eye_r, [32, 36, 44], coal_a);
 
@@ -1140,25 +1269,25 @@ fn draw_snowman_face(canvas: &mut Canvas<'_, '_>, head: &SnowballGeom) {
     let cheek_r = (0.21 * head.rx).clamp(0.9 * head.scale, 2.3 * head.scale);
     draw_blush_cheek(
         canvas,
-        head.cx + head.dir * head.rx * 0.56,
+        head.cx + eff_dir * head.rx * 0.56 + gaze_shift * 0.35,
         cheek_y,
         cheek_r,
         head.alpha_scale,
     );
     draw_blush_cheek(
         canvas,
-        head.cx - head.dir * head.rx * 0.24,
+        head.cx - eff_dir * head.rx * 0.24 + gaze_shift * 0.35,
         cheek_y,
         cheek_r,
         head.alpha_scale,
     );
 
-    // Tapered orange carrot nose pointing in `facing` direction.
+    // Tapered orange carrot nose pointing in `eff_dir` direction.
     let nose_y = head.cy + head.ry * 0.04;
-    let nose_base_x = head.cx + head.dir * head.rx * 0.24;
+    let nose_base_x = head.cx + eff_dir * head.rx * 0.24 + gaze_shift * 0.35;
     let nose_len = (head.rx * 0.92).max(2.2 * head.scale);
     let nose_half_h = (head.ry * 0.21).clamp(0.7 * head.scale, 1.8 * head.scale);
-    let nose_tip_x = nose_base_x + head.dir * nose_len;
+    let nose_tip_x = nose_base_x + eff_dir * nose_len;
 
     let min_x = nose_base_x.min(nose_tip_x) - 1.0;
     let max_x = nose_base_x.max(nose_tip_x) + 1.0;
@@ -1175,9 +1304,9 @@ fn draw_snowman_face(canvas: &mut Canvas<'_, '_>, head: &SnowballGeom) {
         let py = f64::from(ly) + 0.5;
         for lx in x0..x1 {
             let px = f64::from(lx) + 0.5;
-            let along = ((px - nose_base_x) * head.dir) / nose_len;
-            let end_cov = ((px - nose_base_x) * head.dir + 0.5).clamp(0.0, 1.0)
-                * ((nose_tip_x - px) * head.dir + 0.5).clamp(0.0, 1.0);
+            let along = ((px - nose_base_x) * eff_dir) / nose_len;
+            let end_cov = ((px - nose_base_x) * eff_dir + 0.5).clamp(0.0, 1.0)
+                * ((nose_tip_x - px) * eff_dir + 0.5).clamp(0.0, 1.0);
             if end_cov <= 0.0 {
                 continue;
             }
@@ -1545,6 +1674,7 @@ mod tests {
                 scarf_color: 2,
                 hat_style,
                 ui_scale: 0.0,
+                ..SnowmanState::default()
             };
             draw_snowman(
                 &state,
@@ -1593,6 +1723,7 @@ mod tests {
                 scarf_color: 0,
                 hat_style: 0,
                 ui_scale: 0.0,
+                ..SnowmanState::default()
             },
             &mut BgraTarget {
                 screen,
@@ -1694,6 +1825,7 @@ mod tests {
                 scarf_color: 0,
                 hat_style: 0,
                 ui_scale: 0.0,
+                ..SnowmanState::default()
             },
             SnowmanState {
                 x: -34.0,
@@ -1707,6 +1839,7 @@ mod tests {
                 scarf_color: 1,
                 hat_style: 1,
                 ui_scale: 0.0,
+                ..SnowmanState::default()
             },
             SnowmanState {
                 x: -34.0,
@@ -1720,6 +1853,7 @@ mod tests {
                 scarf_color: 3,
                 hat_style: 0,
                 ui_scale: 0.0,
+                ..SnowmanState::default()
             },
             SnowmanState {
                 x: 200.0,
@@ -1733,6 +1867,7 @@ mod tests {
                 scarf_color: 4,
                 hat_style: 1,
                 ui_scale: 0.0,
+                ..SnowmanState::default()
             },
         ];
         for snowman in &invalid_snowmen {
@@ -1784,6 +1919,7 @@ mod tests {
                 scarf_color: 4,
                 hat_style: 1,
                 ui_scale: 0.0,
+                ..SnowmanState::default()
             },
             &mut BgraTarget {
                 screen,
@@ -1831,6 +1967,7 @@ mod tests {
                 scarf_color: 0,
                 hat_style: 0,
                 ui_scale: 0.0,
+                ..SnowmanState::default()
             },
             &mut BgraTarget {
                 screen: Rect::new(0, 0, 1, 2),
@@ -1899,6 +2036,7 @@ mod tests {
                 scarf_color: 1,
                 hat_style: 0,
                 ui_scale: 0.0,
+                ..SnowmanState::default()
             };
             draw_snowman(
                 &snowman,
@@ -1957,6 +2095,7 @@ mod tests {
             scarf_color: 0,
             hat_style: 1,
             ui_scale: 0.0,
+            ..SnowmanState::default()
         };
 
         let mut prev_plow_count = 0usize;
@@ -2069,6 +2208,7 @@ mod tests {
             scarf_color: 0,
             hat_style: 0,
             ui_scale: 0.0,
+            ..SnowmanState::default()
         };
 
         let mut scarf_frames = Vec::new();
@@ -2189,6 +2329,7 @@ mod tests {
             scarf_color: 0,
             hat_style: 0,
             ui_scale: 0.0,
+            ..SnowmanState::default()
         };
         let mut early_buf = vec![0u8; 96 * stride];
         draw_snowman_scaled_with_wind(
@@ -2247,6 +2388,7 @@ mod tests {
             scarf_color: 0,
             hat_style: 0,
             ui_scale: 0.0,
+            ..SnowmanState::default()
         };
 
         let mut before_wrap = vec![0u8; 96 * stride];
@@ -2330,5 +2472,103 @@ mod tests {
             inside_visible > 0,
             "expected blade/headlight cone inside [60, 120) to render visibly"
         );
+    }
+
+    #[test]
+    fn leaning_waving_dropping_snowman_and_snowball_preserve_premul_and_stay_above_baseline() {
+        use super::{draw_snowball_scaled, draw_snowman_scaled_with_wind};
+        use wf_core::SnowballState;
+
+        let screen = Rect::new(0, 0, 180, 140);
+        let stride = 180 * 4;
+        let baseline_y = 112.0_f32;
+        let baseline_row = baseline_y as usize;
+
+        let expressive = SnowmanState {
+            x: 80.0,
+            baseline_y,
+            facing: Facing::Right,
+            pose: SnowmanPose::Idle,
+            visible_tiers: 3,
+            tier_radii: [13.0, 9.8, 6.8],
+            melt: 0.0,
+            sway_phase: 0.4,
+            scarf_color: 0,
+            hat_style: 1,
+            ui_scale: 1.5,
+            lean_rad: 0.45,
+            squash: 0.18,
+            wave_phase: 1.2,
+            wave_strength: 1.0,
+            look_x: -0.8,
+            tier_offsets_y: [0.0, 8.0, 12.0],
+        };
+        let mut man_buf = vec![0u8; 140 * stride];
+        draw_snowman_scaled_with_wind(
+            &expressive,
+            1.5,
+            0.25,
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut man_buf,
+            },
+        );
+        assert_premul_invariant(&man_buf);
+        assert!(count_nonzero_alpha(&man_buf) > 0);
+        for y in baseline_row..140 {
+            let row = &man_buf[y * stride..y * stride + 180 * 4];
+            assert!(
+                row.as_chunks::<4>().0.iter().all(|px| px[3] == 0),
+                "expressive snowman rendered non-zero alpha at y={y} >= baseline_y={baseline_row}"
+            );
+        }
+
+        for (y_pos, squash, spin, clip) in [
+            (baseline_y - 24.0, 0.0, 0.4, (i32::MIN, i32::MAX)),
+            (baseline_y - 8.0, 0.2, 1.3, (40, 120)),
+        ] {
+            let mut ball_buf = vec![0u8; 140 * stride];
+            let ball = SnowballState {
+                x: 112.0,
+                y: y_pos,
+                radius: 8.0,
+                baseline_y,
+                alpha: 245,
+                spin_rad: spin,
+                squash,
+                clip_x0: clip.0,
+                clip_x1: clip.1,
+                ui_scale: 1.0,
+            };
+            draw_snowball_scaled(
+                &ball,
+                1.0,
+                &mut BgraTarget {
+                    screen,
+                    stride,
+                    bytes: &mut ball_buf,
+                },
+            );
+            assert_premul_invariant(&ball_buf);
+            assert!(count_nonzero_alpha(&ball_buf) > 0);
+            for y in baseline_row..140 {
+                let row = &ball_buf[y * stride..y * stride + 180 * 4];
+                assert!(
+                    row.as_chunks::<4>().0.iter().all(|px| px[3] == 0),
+                    "snowball rendered below baseline at y={y}"
+                );
+            }
+            if clip.0 < clip.1 {
+                for y in 0..140 {
+                    for x in 0..180 {
+                        let a = ball_buf[y * stride + x * 4 + 3];
+                        if (x as i32) < clip.0 || (x as i32) >= clip.1 {
+                            assert_eq!(a, 0, "snowball bled outside clip [{}, {})", clip.0, clip.1);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

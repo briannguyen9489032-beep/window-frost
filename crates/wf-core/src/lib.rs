@@ -11,8 +11,8 @@ pub use config::{
 };
 pub use frame::{
     CascadeClump, DepthLayer, DirtyRegionState, DriftSegment, Facing, FallingShard, Flake, Frame,
-    Icicle, SnowmanPose, SnowmanState, SnowplowPose, SnowplowState, sculpted_drift_crest_height,
-    smoothed_drift_height,
+    Icicle, SnowballState, SnowmanPose, SnowmanState, SnowplowPose, SnowplowState,
+    sculpted_drift_crest_height, smoothed_drift_height,
 };
 pub use scene::{CursorSample, CursorSource, Edge, Scene, SurfaceKind, WindowSurface};
 
