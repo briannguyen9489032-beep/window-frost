@@ -51,8 +51,8 @@ impl Default for SimConfig {
     fn default() -> Self {
         Self {
             max_drift_height: DEFAULT_MAX_DRIFT_HEIGHT,
-            flakes_per_megapixel: 340.0,
-            min_flakes: 160,
+            flakes_per_megapixel: 380.0,
+            min_flakes: 200,
             max_flakes: 960,
             gravity_px_per_sec: 72.0,
             detach_gravity_px_per_sec: 260.0,
@@ -378,9 +378,9 @@ impl Simulation {
             (f32::from(DEFAULT_MAX_DRIFT_HEIGHT) * cfg.snow_depth * self.display_scale)
                 .round()
                 .clamp(6.0, 44.0) as u8;
-        self.config.flakes_per_megapixel = 110.0 + cfg.intensity * 560.0;
-        self.config.min_flakes = (80.0 + cfg.intensity * 260.0).round() as usize;
-        self.config.max_flakes = (220.0 + cfg.intensity * 780.0).round() as usize;
+        self.config.flakes_per_megapixel = 140.0 + cfg.intensity * 600.0;
+        self.config.min_flakes = (100.0 + cfg.intensity * 260.0).round() as usize;
+        self.config.max_flakes = (260.0 + cfg.intensity * 740.0).round() as usize;
         if snap_wind {
             self.wind_field.set_wind(cfg.wind);
             self.wind_field.set_mode(cfg.wind_mode);
@@ -2161,22 +2161,24 @@ impl Simulation {
             DepthLayer::Near => ((u16::from(raw_alpha) * 82) / 100).clamp(172, 224) as u8,
             DepthLayer::Mid | DepthLayer::Far => raw_alpha,
         };
-        if depth == DepthLayer::Mid && matches!(sprite, 4 | 7) && ((sprite_roll >> 3) & 7) == 0 {
-            let hero_scale = 2.00 + (((sprite_roll >> 6) & 7) as f32) * 0.14;
+        let mut pass_through = self.rng.next_f32() < profile.pass_through_prob;
+        let rotation_rad = self.rng.range_f32(0.0, std::f32::consts::TAU);
+        let mut rot_speed = self.rng.range_f32(-0.9, 0.9);
+        let flutter_phase = self.rng.range_f32(0.0, std::f32::consts::TAU);
+        if depth == DepthLayer::Mid && matches!(sprite, 4 | 7) && ((sprite_roll >> 3) & 15) == 0 {
+            let hero_scale = 2.80 + (((sprite_roll >> 7) & 7) as f32) * 0.22;
             base_radius *= hero_scale;
             radius *= hero_scale;
-            vy *= 0.78;
-            alpha = alpha.clamp(128, 168);
+            vy *= 0.58;
+            alpha = alpha.clamp(112, 154);
+            pass_through = true;
+            rot_speed *= 0.45;
         } else if depth == DepthLayer::Near && sprite == 5 && ((sprite_roll >> 3) & 3) == 0 {
             base_radius *= 1.45;
             radius *= 1.45;
             vy *= 0.85;
             alpha = alpha.clamp(174, 198);
         }
-        let pass_through = self.rng.next_f32() < profile.pass_through_prob;
-        let rotation_rad = self.rng.range_f32(0.0, std::f32::consts::TAU);
-        let rot_speed = self.rng.range_f32(-0.9, 0.9);
-        let flutter_phase = self.rng.range_f32(0.0, std::f32::consts::TAU);
 
         Some(AmbientFlake {
             x,

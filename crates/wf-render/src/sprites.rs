@@ -6,10 +6,12 @@ use wf_core::{DepthLayer, WinterTheme};
 
 pub const SPRITE_SIZE: usize = 32;
 pub const SPRITE_COUNT: usize = 8;
+pub(crate) const HERO_SIZE: usize = 128;
 
 pub type SpriteMask = [u8; SPRITE_SIZE * SPRITE_SIZE];
 
 static SHARED_SPRITES: OnceLock<[SpriteMask; SPRITE_COUNT]> = OnceLock::new();
+static SHARED_HERO_CRYSTALS: OnceLock<[Vec<u8>; 4]> = OnceLock::new();
 
 /// Builds 8 procedural 32x32 snowflake alpha masks.
 pub fn build_sprites() -> [SpriteMask; SPRITE_COUNT] {
@@ -136,6 +138,18 @@ pub(crate) fn shared_sprites() -> &'static [SpriteMask; SPRITE_COUNT] {
     SHARED_SPRITES.get_or_init(build_sprites)
 }
 
+/// Returns a `128x128` high-resolution crystal mask for large crystal sprites (`1, 4, 5, 7`).
+pub(crate) fn hero_sprite_for_index(sprite_idx: usize) -> Option<&'static [u8]> {
+    let atlas = SHARED_HERO_CRYSTALS.get_or_init(build_hero_crystals);
+    match sprite_idx {
+        1 => Some(&atlas[0]),
+        4 => Some(&atlas[1]),
+        5 => Some(&atlas[2]),
+        7 => Some(&atlas[3]),
+        _ => None,
+    }
+}
+
 /// Returns a theme- and depth-tinted `(B, G, R)` color for a snowflake sprite.
 #[inline]
 pub(crate) fn flake_tint_bgr(theme: WinterTheme, depth: DepthLayer, sprite: u8) -> (u8, u8, u8) {
@@ -208,18 +222,18 @@ pub(crate) fn sample_sprite_bilinear_texel(sprite: &SpriteMask, sx: f32, sy: f32
     }
 }
 
-/// Samples a `32x32` alpha mask with 16.16 fixed-point texel coordinates.
+/// Samples a square `size x size` alpha mask with 16.16 fixed-point texel coordinates.
 #[inline(always)]
-pub(crate) fn sample_sprite_bilinear_fp16(sprite: &SpriteMask, sx_fp: i32, sy_fp: i32) -> u8 {
+pub(crate) fn sample_mask_bilinear_fp16(sprite: &[u8], size: usize, sx_fp: i32, sy_fp: i32) -> u8 {
     let x0 = (sx_fp >> 16) as isize;
     let y0 = (sy_fp >> 16) as isize;
-    if (x0 as usize) < (SPRITE_SIZE - 1) && (y0 as usize) < (SPRITE_SIZE - 1) {
+    if (x0 as usize) < (size - 1) && (y0 as usize) < (size - 1) {
         let fx = ((sx_fp >> 8) & 0xFF) as u32;
         let fy = ((sy_fp >> 8) & 0xFF) as u32;
         let inv_fx = 256 - fx;
         let inv_fy = 256 - fy;
-        let row0 = (y0 as usize) * SPRITE_SIZE + (x0 as usize);
-        let row1 = row0 + SPRITE_SIZE;
+        let row0 = (y0 as usize) * size + (x0 as usize);
+        let row1 = row0 + size;
         let c00 = u32::from(sprite[row0]);
         let c10 = u32::from(sprite[row0 + 1]);
         let c01 = u32::from(sprite[row1]);
@@ -227,16 +241,16 @@ pub(crate) fn sample_sprite_bilinear_fp16(sprite: &SpriteMask, sx_fp: i32, sy_fp
         let top = c00 * inv_fx + c10 * fx;
         let bot = c01 * inv_fx + c11 * fx;
         ((top * inv_fy + bot * fy + 32_768) >> 16) as u8
-    } else if x0 >= -1 && y0 >= -1 && x0 < SPRITE_SIZE as isize && y0 < SPRITE_SIZE as isize {
+    } else if x0 >= -1 && y0 >= -1 && x0 < size as isize && y0 < size as isize {
         let fx = ((sx_fp >> 8) & 0xFF) as u32;
         let fy = ((sy_fp >> 8) & 0xFF) as u32;
         let inv_fx = 256 - fx;
         let inv_fy = 256 - fy;
         let sample = |x: isize, y: isize| -> u32 {
-            if x < 0 || y < 0 || x >= SPRITE_SIZE as isize || y >= SPRITE_SIZE as isize {
+            if x < 0 || y < 0 || x >= size as isize || y >= size as isize {
                 0
             } else {
-                u32::from(sprite[(y as usize) * SPRITE_SIZE + (x as usize)])
+                u32::from(sprite[(y as usize) * size + (x as usize)])
             }
         };
         let top = sample(x0, y0) * inv_fx + sample(x0 + 1, y0) * fx;
@@ -245,6 +259,12 @@ pub(crate) fn sample_sprite_bilinear_fp16(sprite: &SpriteMask, sx_fp: i32, sy_fp
     } else {
         0
     }
+}
+
+/// Samples a `32x32` alpha mask with 16.16 fixed-point texel coordinates.
+#[inline(always)]
+pub(crate) fn sample_sprite_bilinear_fp16(sprite: &SpriteMask, sx_fp: i32, sy_fp: i32) -> u8 {
+    sample_mask_bilinear_fp16(sprite, SPRITE_SIZE, sx_fp, sy_fp)
 }
 
 /// Precomputes bit-identical vertical bilinear sums across row `y0 = sy_fp >> 16` for unrotated
@@ -623,6 +643,233 @@ fn build_twin_barbed_star() -> SpriteMask {
     mask
 }
 
+fn build_hero_crystals() -> [Vec<u8>; 4] {
+    [
+        build_hero_ice_star_128(),
+        build_hero_fern_dendrite_128(),
+        build_hero_frost_blossom_128(),
+        build_hero_ornate_star_128(),
+    ]
+}
+
+#[inline]
+fn faceted_hex_dist(dx: f32, dy: f32) -> f32 {
+    const SQRT3_OVER_2: f32 = 0.866_025_4;
+    let ax = dx.abs();
+    let ay = dy.abs();
+    (ax * SQRT3_OVER_2 + ay * 0.5).max(ay)
+}
+
+fn build_hero_ice_star_128() -> Vec<u8> {
+    let mut mask = vec![0u8; HERO_SIZE * HERO_SIZE];
+    let center = (HERO_SIZE as f32) * 0.5;
+    let max_r = 59.0f32;
+    let chevrons = [
+        (16.0f32, 0.0f32, 26.5f32, 11.0f32, 1.45f32),
+        (29.0f32, 0.0f32, 41.0f32, 12.2f32, 1.35f32),
+        (42.0f32, 0.0f32, 51.0f32, 8.6f32, 1.15f32),
+    ];
+
+    for y in 0..HERO_SIZE {
+        for x in 0..HERO_SIZE {
+            let dx = x as f32 + 0.5 - center;
+            let dy = y as f32 + 0.5 - center;
+            let (r, _a, u, v) = fold_sixfold(dx, dy);
+            if r >= max_r {
+                continue;
+            }
+            let tip_fade = ((max_r - r) / 2.2).clamp(0.0, 1.0);
+            let (arm_d, arm_t) = segment_dist(u, v, 0.0, 0.0, 56.5, 0.0);
+            let arm_hw = 2.0 - 0.8 * arm_t;
+            let arm = aa_coverage(arm_d, arm_hw, 1.2) * (1.0 - 0.08 * arm_t);
+
+            let mut chev_cov = 0.0f32;
+            for &(ax, ay, bx, by, hw) in &chevrons {
+                let (d, t) = segment_dist(u, v, ax, ay, bx, by);
+                let c = aa_coverage(d, hw * (1.0 - 0.25 * t), 1.15);
+                chev_cov = chev_cov.max(c);
+            }
+
+            let hex = faceted_hex_dist(dx, dy);
+            let inner_star = aa_coverage((hex - 7.8).abs(), 1.35, 1.1) * 0.92;
+            let center_gem = aa_coverage(hex, 4.2, 1.1) * 0.96;
+            let intensity =
+                (arm.max(chev_cov).max(inner_star).max(center_gem) * tip_fade).clamp(0.0, 1.0);
+            mask[y * HERO_SIZE + x] = (intensity * 255.0).round() as u8;
+        }
+    }
+    mask
+}
+
+fn build_hero_fern_dendrite_128() -> Vec<u8> {
+    let mut mask = vec![0u8; HERO_SIZE * HERO_SIZE];
+    let center = (HERO_SIZE as f32) * 0.5;
+    let max_r = 59.5f32;
+    let fronds = [
+        (12.0f32, 0.0f32, 19.5f32, 7.8f32, 1.35f32),
+        (22.0f32, 0.0f32, 34.0f32, 13.0f32, 1.45f32),
+        (32.0f32, 0.0f32, 44.5f32, 13.5f32, 1.40f32),
+        (41.0f32, 0.0f32, 50.5f32, 10.2f32, 1.25f32),
+        (49.0f32, 0.0f32, 54.5f32, 6.0f32, 1.05f32),
+    ];
+
+    for y in 0..HERO_SIZE {
+        for x in 0..HERO_SIZE {
+            let dx = x as f32 + 0.5 - center;
+            let dy = y as f32 + 0.5 - center;
+            let (r, _a, u, v) = fold_sixfold(dx, dy);
+            if r >= max_r {
+                continue;
+            }
+            let tip_fade = ((max_r - r) / 2.0).clamp(0.0, 1.0);
+            let (arm_d, arm_t) = segment_dist(u, v, 0.0, 0.0, 58.0, 0.0);
+            let arm_hw = 1.85 - 0.65 * arm_t;
+            let arm = aa_coverage(arm_d, arm_hw, 1.15);
+
+            let mut branch_cov = 0.0f32;
+            for (idx, &(ax, ay, bx, by, hw)) in fronds.iter().enumerate() {
+                let (d, t) = segment_dist(u, v, ax, ay, bx, by);
+                let c = aa_coverage(d, hw * (1.0 - 0.22 * t), 1.1);
+                branch_cov = branch_cov.max(c);
+
+                // Delicate secondary side-twiglets off the two longest mid-arm fronds.
+                if idx == 1 || idx == 2 {
+                    let fx = bx - ax;
+                    let fy = by - ay;
+                    let flen = fx.hypot(fy).max(1.0);
+                    let dir_x = fx / flen;
+                    let dir_y = fy / flen;
+                    let perp_x = -dir_y;
+                    let perp_y = dir_x;
+                    for &along in &[0.40f32, 0.68f32] {
+                        let ox = ax + fx * along;
+                        let oy = ay + fy * along;
+                        let twig_len = if idx == 1 { 4.2 } else { 3.6 };
+                        for &side in &[-1.0f32, 1.0f32] {
+                            let tx = ox + (dir_x * 0.72 + perp_x * side * 0.69) * twig_len;
+                            let ty = oy + (dir_y * 0.72 + perp_y * side * 0.69) * twig_len;
+                            let (td, tt) = segment_dist(u, v, ox, oy, tx, ty);
+                            let tc = aa_coverage(td, 0.85 * (1.0 - 0.35 * tt), 1.0) * 0.90;
+                            branch_cov = branch_cov.max(tc);
+                        }
+                    }
+                }
+            }
+
+            // Faceted hexagonal center filigree ring with open negative space.
+            let hex = faceted_hex_dist(dx, dy);
+            let hex_ring = aa_coverage((hex - 7.4).abs(), 1.35, 1.0) * 0.94;
+            let inner_hub = aa_coverage(hex, 3.0, 1.0) * 0.92;
+            let intensity =
+                (arm.max(branch_cov).max(hex_ring).max(inner_hub) * tip_fade).clamp(0.0, 1.0);
+            mask[y * HERO_SIZE + x] = (intensity * 255.0).round() as u8;
+        }
+    }
+    mask
+}
+
+fn build_hero_frost_blossom_128() -> Vec<u8> {
+    let mut mask = vec![0u8; HERO_SIZE * HERO_SIZE];
+    let center = (HERO_SIZE as f32) * 0.5;
+    let max_r = 58.0f32;
+
+    for y in 0..HERO_SIZE {
+        for x in 0..HERO_SIZE {
+            let dx = x as f32 + 0.5 - center;
+            let dy = y as f32 + 0.5 - center;
+            let (r, _a, u, v) = fold_sixfold(dx, dy);
+            if r >= max_r {
+                continue;
+            }
+            let tip_fade = ((max_r - r) / 3.0).clamp(0.0, 1.0);
+            let hex = faceted_hex_dist(dx, dy);
+
+            // Broad faceted hexagonal inner plate with sculpted frosted margin.
+            let plate = aa_coverage(hex, 15.5, 1.6) * 0.76;
+            let plate_rim = aa_coverage((hex - 15.5).abs(), 1.6, 1.2) * 0.95;
+
+            // Flared crystal ribs and notched broad crystal tips along each of the 6 lobes.
+            let (rib_d, rib_t) = segment_dist(u, v, 0.0, 0.0, 52.0, 0.0);
+            let rib = aa_coverage(rib_d, 2.6 - 0.9 * rib_t, 1.3) * 0.94;
+
+            let (wing_d, wing_t) = segment_dist(u, v, 24.0, 0.0, 44.0, 11.5);
+            let wing = aa_coverage(wing_d, 2.2 - 0.7 * wing_t, 1.3) * 0.88;
+
+            let (tip_notch_d, _) = segment_dist(u, v, 36.0, 0.0, 49.0, 6.2);
+            let tip_petal = aa_coverage(tip_notch_d, 2.4, 1.4) * 0.86;
+
+            let center_dot = aa_coverage(hex, 5.5, 1.2) * 0.96;
+            let intensity = (plate
+                .max(plate_rim)
+                .max(rib)
+                .max(wing)
+                .max(tip_petal)
+                .max(center_dot)
+                * tip_fade)
+                .clamp(0.0, 1.0);
+            mask[y * HERO_SIZE + x] = (intensity * 255.0).round() as u8;
+        }
+    }
+    mask
+}
+
+fn build_hero_ornate_star_128() -> Vec<u8> {
+    let mut mask = vec![0u8; HERO_SIZE * HERO_SIZE];
+    let center = (HERO_SIZE as f32) * 0.5;
+    let max_r = 59.5f32;
+    let barbs = [
+        (16.0f32, 0.0f32, 26.0f32, 11.8f32, 1.55f32),
+        (28.0f32, 0.0f32, 39.5f32, 13.5f32, 1.45f32),
+        (39.0f32, 0.0f32, 49.0f32, 10.0f32, 1.30f32),
+        (49.0f32, 0.0f32, 54.5f32, 5.8f32, 1.10f32),
+    ];
+
+    for y in 0..HERO_SIZE {
+        for x in 0..HERO_SIZE {
+            let dx = x as f32 + 0.5 - center;
+            let dy = y as f32 + 0.5 - center;
+            let (r, a, u, v) = fold_sixfold(dx, dy);
+            if r >= max_r {
+                continue;
+            }
+            let tip_fade = ((max_r - r) / 2.0).clamp(0.0, 1.0);
+            let (arm_d, arm_t) = segment_dist(u, v, 0.0, 0.0, 58.0, 0.0);
+            let arm = aa_coverage(arm_d, 2.05 - 0.72 * arm_t, 1.15);
+
+            let mut barb_cov = 0.0f32;
+            for &(ax, ay, bx, by, hw) in &barbs {
+                let (d, t) = segment_dist(u, v, ax, ay, bx, by);
+                let c = aa_coverage(d, hw * (1.0 - 0.25 * t), 1.1);
+                barb_cov = barb_cov.max(c);
+            }
+
+            // Crisp double-rimmed hexagonal core.
+            let hex = faceted_hex_dist(dx, dy);
+            let ring_outer = aa_coverage((hex - 14.5).abs(), 1.25, 1.0) * 0.94;
+            let ring_inner = aa_coverage((hex - 9.0).abs(), 1.1, 1.0) * 0.90;
+            let hub = aa_coverage(hex, 3.6, 1.0) * 0.96;
+
+            // Faceted inter-arm ice spears midway between main arms.
+            let inter_a = (FRAC_PI_6 - a).abs();
+            let inter_u = r * inter_a.cos();
+            let inter_v = r * inter_a.sin();
+            let (inter_d, inter_t) = segment_dist(inter_u, inter_v, 9.0, 0.0, 24.0, 0.0);
+            let inter = aa_coverage(inter_d, 1.55 * (1.0 - 0.55 * inter_t), 1.1) * 0.90;
+
+            let intensity = (arm
+                .max(barb_cov)
+                .max(ring_outer)
+                .max(ring_inner)
+                .max(hub)
+                .max(inter)
+                * tip_fade)
+                .clamp(0.0, 1.0);
+            mask[y * HERO_SIZE + x] = (intensity * 255.0).round() as u8;
+        }
+    }
+    mask
+}
+
 #[cfg(test)]
 mod tests {
     use super::{SPRITE_COUNT, SPRITE_SIZE, build_sprites, sample_sprite_bilinear};
@@ -737,5 +984,63 @@ mod tests {
         assert!(accent_tints.contains(&(182, 240, 170)));
         assert!(accent_tints.len() >= 6);
         assert!(classic_tints.iter().all(|&(b, _, r)| b >= r));
+    }
+
+    #[test]
+    fn hero_crystals_128_are_centered_sharp_and_distinct() {
+        use super::{HERO_SIZE, build_hero_crystals, hero_sprite_for_index};
+
+        let heroes = build_hero_crystals();
+        assert_eq!(heroes.len(), 4);
+        assert!(hero_sprite_for_index(1).is_some());
+        assert!(hero_sprite_for_index(4).is_some());
+        assert!(hero_sprite_for_index(5).is_some());
+        assert!(hero_sprite_for_index(7).is_some());
+        assert!(hero_sprite_for_index(0).is_none());
+
+        for (idx, mask) in heroes.iter().enumerate() {
+            assert_eq!(mask.len(), HERO_SIZE * HERO_SIZE);
+            let mut sum_w = 0.0f64;
+            let mut sum_x = 0.0f64;
+            let mut sum_y = 0.0f64;
+            let mut nonzero = 0usize;
+            for y in 0..HERO_SIZE {
+                for x in 0..HERO_SIZE {
+                    let a = mask[y * HERO_SIZE + x];
+                    if a > 0 {
+                        nonzero += 1;
+                    }
+                    let w = f64::from(a);
+                    sum_w += w;
+                    sum_x += (x as f64 + 0.5) * w;
+                    sum_y += (y as f64 + 0.5) * w;
+                }
+            }
+            assert!(nonzero >= 1_200, "hero {idx} too sparse: {nonzero}");
+            let cx = sum_x / sum_w;
+            let cy = sum_y / sum_w;
+            assert!(
+                (cx - 64.0).abs() <= 0.5 && (cy - 64.0).abs() <= 0.5,
+                "hero {idx} off center: ({cx:.3}, {cy:.3})"
+            );
+            assert_eq!(mask[0], 0);
+            assert_eq!(mask[HERO_SIZE - 1], 0);
+            assert_eq!(mask[(HERO_SIZE - 1) * HERO_SIZE], 0);
+            assert_eq!(mask[HERO_SIZE * HERO_SIZE - 1], 0);
+        }
+
+        for i in 0..heroes.len() {
+            for j in (i + 1)..heroes.len() {
+                let l1: u64 = heroes[i]
+                    .iter()
+                    .zip(heroes[j].iter())
+                    .map(|(&a, &b)| u64::from(a.abs_diff(b)))
+                    .sum();
+                assert!(
+                    l1 > 60_000,
+                    "hero {i} and {j} not distinct enough (L1={l1})"
+                );
+            }
+        }
     }
 }

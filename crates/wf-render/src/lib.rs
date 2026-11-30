@@ -8,9 +8,10 @@ mod sprites;
 pub mod toy;
 
 use sprites::{
-    SPRITE_COUNT, SPRITE_SIZE, SpriteMask, build_sprite_halos, build_sprites,
+    HERO_SIZE, SPRITE_COUNT, SPRITE_SIZE, SpriteMask, build_sprite_halos, build_sprites,
     compute_sprite_max_uv_radius_sq, flake_halo_bgr, flake_shade_bgr, flake_tint_bgr,
-    precompute_unrotated_row_v, sample_sprite_bilinear_fp16, sample_unrotated_col_v,
+    hero_sprite_for_index, precompute_unrotated_row_v, sample_mask_bilinear_fp16,
+    sample_sprite_bilinear_fp16, sample_unrotated_col_v,
 };
 use wf_core::{
     BgraTarget, DepthLayer, DirtyRegionState, Flake, Frame, Rasterizer, Rect, WinterTheme,
@@ -191,14 +192,31 @@ impl SoftwareRasterizer {
         }
 
         let sprite_idx = (flake.sprite as usize) % SPRITE_COUNT;
-        let fill_r_sq = self.sprite_max_uv_r_sq[sprite_idx];
+        let hero_mask = if r >= 6.5 {
+            hero_sprite_for_index(sprite_idx)
+        } else {
+            None
+        };
+        let sprite = &self.sprites[sprite_idx];
+        let (fill_mask_slice, fill_dim) =
+            hero_mask.map_or((&sprite[..], SPRITE_SIZE), |m| (m, HERO_SIZE));
+        let fill_center = (fill_dim as f32) * 0.5 - 0.5;
+        let fill_r_sq = if hero_mask.is_some() {
+            0.49 * 0.49
+        } else {
+            self.sprite_max_uv_r_sq[sprite_idx]
+        };
         let halo_r_sq = self.halo_max_uv_r_sq[sprite_idx];
         let diam = (2.0 * r) as f32;
         let outer_diam = (2.0 * r_outer) as f32;
-        let sprite = &self.sprites[sprite_idx];
         let halo_sprite = &self.halos[sprite_idx];
         let (tint_b, tint_g, tint_r) = flake_tint_bgr(theme, flake.depth, flake.sprite);
-        let (shade_b, shade_g, shade_r) = flake_shade_bgr(theme, flake.depth);
+        let is_ethereal_hero = r >= 8.5 && flake.alpha <= 170;
+        let (shade_b, shade_g, shade_r) = if is_ethereal_hero && theme != WinterTheme::CozyHearth {
+            (252, 244, 236)
+        } else {
+            flake_shade_bgr(theme, flake.depth)
+        };
         let (hb, hg, hr) = flake_halo_bgr(theme, flake.depth);
         let effective_alpha = if flake.depth == DepthLayer::Mid
             && matches!(flake.sprite % 8, 1 | 2 | 3 | 4 | 5 | 7)
@@ -210,10 +228,14 @@ impl SoftwareRasterizer {
         } else {
             flake.alpha
         };
-        let shadow_weight: u32 = match flake.depth {
-            DepthLayer::Near => 124,
-            DepthLayer::Mid => 136,
-            DepthLayer::Far => 168,
+        let shadow_weight: u32 = if is_ethereal_hero {
+            40
+        } else {
+            match flake.depth {
+                DepthLayer::Near => 124,
+                DepthLayer::Mid => 136,
+                DepthLayer::Far => 168,
+            }
         };
         let eff_alpha_u32 = u32::from(effective_alpha);
         let eff_alpha_u16 = u16::from(effective_alpha);
@@ -221,7 +243,7 @@ impl SoftwareRasterizer {
         let cx_f32 = local_cx as f32;
         let cy_f32 = local_cy as f32;
         let inv_diam = (1.0 / (2.0 * r)) as f32;
-        let tex_scale = (SPRITE_SIZE as f32) * inv_diam;
+        let tex_scale = (fill_dim as f32) * inv_diam;
         let outer_inv_diam = (1.0 / (2.0 * r_outer)) as f32;
         let outer_tex_scale = (SPRITE_SIZE as f32) * outer_inv_diam;
 
@@ -292,11 +314,11 @@ impl SoftwareRasterizer {
                 }
                 let skip = row_x0 - cx0;
                 let mut du_fill = start_du + (skip as f32) * inv_diam;
-                let mut tx_fp = (((start_du * cos_a - dv_fill * sin_a) * (SPRITE_SIZE as f32)
-                    + 15.5)
+                let mut tx_fp = (((start_du * cos_a - dv_fill * sin_a) * (fill_dim as f32)
+                    + fill_center)
                     * 65536.0) as i32;
-                let mut ty_fp = (((start_du * sin_a + dv_fill * cos_a) * (SPRITE_SIZE as f32)
-                    + 15.5)
+                let mut ty_fp = (((start_du * sin_a + dv_fill * cos_a) * (fill_dim as f32)
+                    + fill_center)
                     * 65536.0) as i32;
                 let mut dir_t_fp = ((start_du * 0.65 + dv_fill * 0.95 + 0.5) * 65536.0) as i32;
                 if skip > 0 {
@@ -306,7 +328,7 @@ impl SoftwareRasterizer {
                 }
 
                 let row = &mut target.bytes[row_offset..row_offset + (row_x1 as usize) * 4];
-                if sin_a == 0.0 {
+                if sin_a == 0.0 && hero_mask.is_none() {
                     let mut fill_row_v = [0u32; SPRITE_SIZE + 2];
                     let fill_valid =
                         fill_row_in && precompute_unrotated_row_v(sprite, ty_fp, &mut fill_row_v);
@@ -360,14 +382,15 @@ impl SoftwareRasterizer {
                 } else {
                     for lx in row_x0..row_x1 {
                         let fill_mask = if fill_row_in && (-0.5..0.5).contains(&du_fill) {
-                            sample_sprite_bilinear_fp16(sprite, tx_fp, ty_fp)
+                            sample_mask_bilinear_fp16(fill_mask_slice, fill_dim, tx_fp, ty_fp)
                         } else {
                             0
                         };
                         let du_sh = du_fill - sdx_inv;
                         let shadow_mask = if sh_row_in && (-0.5..0.5).contains(&du_sh) {
-                            sample_sprite_bilinear_fp16(
-                                sprite,
+                            sample_mask_bilinear_fp16(
+                                fill_mask_slice,
+                                fill_dim,
                                 tx_fp.wrapping_add(sh_dtx_fp),
                                 ty_fp.wrapping_add(sh_dty_fp),
                             )
