@@ -1281,7 +1281,7 @@ impl ToysEngine {
         if self.snowmen.is_empty() {
             self.snowman_cooldown = (self.snowman_cooldown - dt).max(0.0);
             if self.snowman_cooldown <= 0.0
-                && let Some(span) = pick_snowman_span(spans, rng)
+                && let Some(span) = pick_snowman_span(spans, self.snowplow.as_ref(), rng)
             {
                 self.snowmen
                     .push(SnowmanAgent::spawn(span, self.ui_scale, rng));
@@ -1684,20 +1684,72 @@ fn pick_plow_span(
     best.map(|(_, span)| span)
 }
 
+fn is_span_ahead_of_plow(span: TaskbarSurfaceSpan, plow: &SnowplowAgent) -> bool {
+    if (span.baseline_y as f32 - plow.span.baseline_y as f32).abs() > PLOW_SNOWMAN_Y_TOLERANCE_PX {
+        return false;
+    }
+    match plow.facing {
+        Facing::Right => span.x1 as f32 > plow.x,
+        Facing::Left => (span.x0 as f32) < plow.x,
+    }
+}
+
 fn pick_snowman_span(
     spans: &[TaskbarSurfaceSpan],
+    active_plow: Option<&SnowplowAgent>,
     rng: &mut SplitMix64,
 ) -> Option<TaskbarSurfaceSpan> {
-    let eligible: Vec<TaskbarSurfaceSpan> = spans
-        .iter()
-        .copied()
-        .filter(|span| span.width() >= MIN_TOY_SPAN_WIDTH)
-        .collect();
-    if eligible.is_empty() {
-        return None;
+    let mut total_clear = 0u64;
+    let mut clear_count = 0usize;
+    let mut single_clear = None;
+    let mut total_all = 0u64;
+    let mut all_count = 0usize;
+    let mut single_all = None;
+    for &span in spans {
+        let w = span.width();
+        if w < MIN_TOY_SPAN_WIDTH {
+            continue;
+        }
+        let weight = u64::from((w - MIN_TOY_SPAN_WIDTH + 1) as u32);
+        total_all += weight;
+        all_count += 1;
+        single_all = Some(span);
+        if active_plow.is_none_or(|plow| !is_span_ahead_of_plow(span, plow)) {
+            total_clear += weight;
+            clear_count += 1;
+            single_clear = Some(span);
+        }
     }
-    let idx = rng.range_usize(eligible.len());
-    eligible.get(idx).copied()
+    let (use_clear_only, total_weight) = if clear_count == 1 {
+        return single_clear;
+    } else if total_clear > 0 {
+        (true, total_clear)
+    } else if all_count == 1 {
+        return single_all;
+    } else if total_all > 0 {
+        (false, total_all)
+    } else {
+        return None;
+    };
+
+    let mut pick = (f64::from(rng.next_f32()) * (total_weight as f64)).floor() as u64;
+    let mut fallback = None;
+    for &span in spans {
+        let w = span.width();
+        if w < MIN_TOY_SPAN_WIDTH {
+            continue;
+        }
+        if use_clear_only && active_plow.is_some_and(|plow| is_span_ahead_of_plow(span, plow)) {
+            continue;
+        }
+        fallback = Some(span);
+        let weight = u64::from((w - MIN_TOY_SPAN_WIDTH + 1) as u32);
+        if pick < weight {
+            return Some(span);
+        }
+        pick -= weight;
+    }
+    fallback
 }
 
 fn find_matching_span(

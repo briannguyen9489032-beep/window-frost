@@ -48,10 +48,10 @@ pub const fn profile_for_layer(layer: DepthLayer) -> DepthProfile {
     match layer {
         DepthLayer::Far => DepthProfile {
             speed_scale: 0.65,
-            radius_min: 1.4,
-            radius_max: 2.4,
-            alpha_min: 115,
-            alpha_max: 170,
+            radius_min: 1.0,
+            radius_max: 2.0,
+            alpha_min: 125,
+            alpha_max: 195,
             wind_sensitivity: 0.65,
             pass_through_prob: 0.48,
         },

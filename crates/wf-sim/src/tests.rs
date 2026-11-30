@@ -4941,3 +4941,42 @@ fn live_snowbank_builds_organic_rolling_contour_and_wind_spindrift() {
         "expected brisk wind over built snowbank to emit landing/spindrift particles (max_detached={max_detached_count})"
     );
 }
+
+#[test]
+fn winter_storm_spawns_translucent_hero_dendrites_and_fine_far_specks() {
+    let mut sim = Simulation::new(0xF1AF_5104);
+    let monitor = monitor_1080p();
+    sim.apply_scene(Scene {
+        monitors: vec![monitor],
+        surfaces: Vec::new(),
+        cursor: None,
+    });
+    let _ = sim.apply_command(Command::SetPreset(wf_core::WeatherPreset::WinterStorm));
+    for _ in 0..30 {
+        sim.step(1.0 / 30.0);
+    }
+
+    let flakes = sim.frame().flakes;
+    let far_specks = flakes
+        .iter()
+        .filter(|f| f.depth == wf_core::DepthLayer::Far && f.radius <= 2.2)
+        .count();
+    let hero_dendrites = flakes
+        .iter()
+        .filter(|f| {
+            f.depth == wf_core::DepthLayer::Mid
+                && matches!(f.sprite, 4 | 7)
+                && f.radius >= 7.0
+                && f.alpha <= 170
+        })
+        .count();
+
+    assert!(
+        far_specks >= 20,
+        "expected abundant fine background sky specks (Far <= 2.2px), got {far_specks}"
+    );
+    assert!(
+        hero_dendrites >= 1,
+        "expected translucent oversized dendrite crystals (Mid sprite 4|7, r>=7, a<=170), got {hero_dendrites}"
+    );
+}

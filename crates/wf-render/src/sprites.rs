@@ -358,22 +358,34 @@ fn build_winter_crystal_star() -> SpriteMask {
     let mut mask = [0u8; SPRITE_SIZE * SPRITE_SIZE];
     let center = 16.0f32;
     let max_r = 14.5f32;
+    let chevrons = [
+        (4.6f32, 0.0f32, 7.0f32, 2.7f32, 0.44f32),
+        (8.4f32, 0.0f32, 10.5f32, 2.2f32, 0.38f32),
+    ];
+
     for y in 0..SPRITE_SIZE {
         for x in 0..SPRITE_SIZE {
             let dx = x as f32 + 0.5 - center;
             let dy = y as f32 + 0.5 - center;
-            let r = (dx * dx + dy * dy).sqrt();
+            let (r, _a, u, v) = fold_sixfold(dx, dy);
             if r >= max_r {
                 continue;
             }
-            let angle = dy.atan2(dx);
-            let arms = (angle * 3.0).cos().abs().powf(8.0);
-            let barbs = (angle * 6.0).cos().abs().powf(5.0)
-                * (1.0 - ((r - 8.5).abs() / 4.0)).clamp(0.0, 1.0);
-            let core = (1.0 - (r / 4.8)).clamp(0.0, 1.0).powf(1.5);
-            let radial = (1.0 - (r / max_r)).clamp(0.0, 1.0);
-            let halo = radial.powf(2.4) * 0.35;
-            let intensity = (core + halo + (arms * 0.85 + barbs * 0.55) * radial).clamp(0.0, 1.0);
+
+            let tip_fade = ((max_r - r) / 1.1).clamp(0.0, 1.0);
+            let (arm_d, arm_t) = segment_dist(u, v, 0.0, 0.0, 13.4, 0.0);
+            let arm_hw = 0.62 - 0.22 * arm_t;
+            let arm = aa_coverage(arm_d, arm_hw, 0.62) * (1.0 - 0.12 * arm_t);
+
+            let mut chev_cov = 0.0f32;
+            for &(ax, ay, bx, by, hw) in &chevrons {
+                let (d, t) = segment_dist(u, v, ax, ay, bx, by);
+                let c = aa_coverage(d, hw, 0.62) * (1.0 - 0.24 * t);
+                chev_cov = chev_cov.max(c);
+            }
+
+            let core = (1.0 - r / 2.5).clamp(0.0, 1.0).powf(1.15);
+            let intensity = (arm.max(chev_cov).max(core) * tip_fade).clamp(0.0, 1.0);
             mask[y * SPRITE_SIZE + x] = (intensity * 255.0).round() as u8;
         }
     }
@@ -431,12 +443,14 @@ fn build_ice_sparkle_mote() -> SpriteMask {
 fn build_delicate_fern_crystal() -> SpriteMask {
     let mut mask = [0u8; SPRITE_SIZE * SPRITE_SIZE];
     let center = 16.0f32;
-    let max_r = 14.5f32;
-    // 3 pairs of delicate fern side-fronds along each of the 6 arms.
+    let max_r = 14.6f32;
+    let sqrt3_over_2 = 0.866_025_4f32;
+    // 4 pairs of delicate fern side-fronds along each of the 6 arms.
     let fronds = [
-        (3.8f32, 0.0f32, 6.4f32, 2.9f32, 0.45f32),
-        (6.7f32, 0.0f32, 9.7f32, 3.3f32, 0.42f32),
-        (9.6f32, 0.0f32, 11.7f32, 2.2f32, 0.36f32),
+        (3.0f32, 0.0f32, 5.2f32, 2.3f32, 0.42f32),
+        (5.6f32, 0.0f32, 8.8f32, 3.4f32, 0.42f32),
+        (8.5f32, 0.0f32, 11.1f32, 2.7f32, 0.38f32),
+        (10.9f32, 0.0f32, 12.6f32, 1.7f32, 0.34f32),
     ];
 
     for y in 0..SPRITE_SIZE {
@@ -448,20 +462,23 @@ fn build_delicate_fern_crystal() -> SpriteMask {
                 continue;
             }
 
-            let tip_fade = ((max_r - r) / 1.4).clamp(0.0, 1.0);
-            let (arm_d, arm_t) = segment_dist(u, v, 0.0, 0.0, 13.8, 0.0);
-            let arm_hw = 0.68 - 0.24 * arm_t;
-            let arm = aa_coverage(arm_d, arm_hw, 0.85) * (1.0 - 0.15 * arm_t);
+            let tip_fade = ((max_r - r) / 1.1).clamp(0.0, 1.0);
+            let (arm_d, arm_t) = segment_dist(u, v, 0.0, 0.0, 14.0, 0.0);
+            let arm_hw = 0.56 - 0.16 * arm_t;
+            let arm = aa_coverage(arm_d, arm_hw, 0.58) * (1.0 - 0.10 * arm_t);
 
             let mut frond_cov = 0.0f32;
             for &(ax, ay, bx, by, hw) in &fronds {
                 let (d, t) = segment_dist(u, v, ax, ay, bx, by);
-                let c = aa_coverage(d, hw, 0.8) * (1.0 - 0.28 * t);
+                let c = aa_coverage(d, hw, 0.58) * (1.0 - 0.22 * t);
                 frond_cov = frond_cov.max(c);
             }
 
-            let core = (1.0 - r / 2.6).clamp(0.0, 1.0).powf(1.3) * 0.96;
-            let intensity = (arm.max(frond_cov).max(core) * tip_fade).clamp(0.0, 1.0);
+            let hex_d = (dx.abs() * sqrt3_over_2 + dy.abs() * 0.5).max(dy.abs());
+            let hex_plate = aa_coverage(hex_d, 2.2, 0.65) * 0.96;
+            let core = (1.0 - r / 2.2).clamp(0.0, 1.0);
+            let intensity =
+                (arm.max(frond_cov).max(hex_plate).max(core) * tip_fade).clamp(0.0, 1.0);
             mask[y * SPRITE_SIZE + x] = (intensity * 255.0).round() as u8;
         }
     }
@@ -554,10 +571,11 @@ fn build_fluffy_powder_puff() -> SpriteMask {
 fn build_twin_barbed_star() -> SpriteMask {
     let mut mask = [0u8; SPRITE_SIZE * SPRITE_SIZE];
     let center = 16.0f32;
-    let max_r = 14.5f32;
+    let max_r = 14.6f32;
     let barbs = [
-        (4.5f32, 0.0f32, 6.9f32, 3.4f32, 0.58f32),
-        (8.6f32, 0.0f32, 11.3f32, 2.5f32, 0.50f32),
+        (4.2f32, 0.0f32, 6.8f32, 3.1f32, 0.48f32),
+        (7.4f32, 0.0f32, 10.2f32, 3.0f32, 0.44f32),
+        (10.5f32, 0.0f32, 12.3f32, 1.8f32, 0.36f32),
     ];
 
     for y in 0..SPRITE_SIZE {
@@ -569,27 +587,36 @@ fn build_twin_barbed_star() -> SpriteMask {
                 continue;
             }
 
-            let tip_fade = ((max_r - r) / 1.2).clamp(0.0, 1.0);
-            let (arm_d, arm_t) = segment_dist(u, v, 0.0, 0.0, 14.0, 0.0);
-            let arm_hw = 0.86 - 0.30 * arm_t;
-            let arm = aa_coverage(arm_d, arm_hw, 0.85);
+            let tip_fade = ((max_r - r) / 1.1).clamp(0.0, 1.0);
+            let (arm_d, arm_t) = segment_dist(u, v, 0.0, 0.0, 14.1, 0.0);
+            let arm_hw = 0.72 - 0.24 * arm_t;
+            let arm = aa_coverage(arm_d, arm_hw, 0.60);
 
             let mut barb_cov = 0.0f32;
             for &(ax, ay, bx, by, hw) in &barbs {
                 let (d, t) = segment_dist(u, v, ax, ay, bx, by);
-                let c = aa_coverage(d, hw, 0.8) * (1.0 - 0.22 * t);
+                let c = aa_coverage(d, hw, 0.60) * (1.0 - 0.20 * t);
                 barb_cov = barb_cov.max(c);
             }
 
-            // Short crisp inter-arm spikes midway between main arms.
+            // Faceted hexagonal center crystal ring.
+            let ring_d = (u - 2.9).abs();
+            let ring_arm = if u <= 3.3 {
+                aa_coverage(ring_d, 0.46, 0.55) * 0.92
+            } else {
+                0.0
+            };
+
+            // Short crisp inter-arm diamond needles midway between main arms.
             let inter_a = (FRAC_PI_6 - a).abs();
             let inter_u = r * inter_a.cos();
             let inter_v = r * inter_a.sin();
-            let (inter_d, inter_t) = segment_dist(inter_u, inter_v, 0.0, 0.0, 5.6, 0.0);
-            let inter = aa_coverage(inter_d, 0.45 * (1.0 - 0.4 * inter_t), 0.75) * 0.82;
+            let (inter_d, inter_t) = segment_dist(inter_u, inter_v, 0.0, 0.0, 5.4, 0.0);
+            let inter = aa_coverage(inter_d, 0.42 * (1.0 - 0.38 * inter_t), 0.58) * 0.88;
 
-            let core = (1.0 - r / 3.8).clamp(0.0, 1.0).powf(1.25) * 0.96;
-            let intensity = (arm.max(barb_cov).max(inter).max(core) * tip_fade).clamp(0.0, 1.0);
+            let core = (1.0 - r / 2.4).clamp(0.0, 1.0);
+            let intensity =
+                (arm.max(barb_cov).max(ring_arm).max(inter).max(core) * tip_fade).clamp(0.0, 1.0);
             mask[y * SPRITE_SIZE + x] = (intensity * 255.0).round() as u8;
         }
     }

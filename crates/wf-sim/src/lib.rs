@@ -51,9 +51,9 @@ impl Default for SimConfig {
     fn default() -> Self {
         Self {
             max_drift_height: DEFAULT_MAX_DRIFT_HEIGHT,
-            flakes_per_megapixel: 240.0,
-            min_flakes: 100,
-            max_flakes: 700,
+            flakes_per_megapixel: 340.0,
+            min_flakes: 160,
+            max_flakes: 960,
             gravity_px_per_sec: 72.0,
             detach_gravity_px_per_sec: 260.0,
             detach_ttl_secs: 1.6,
@@ -378,9 +378,9 @@ impl Simulation {
             (f32::from(DEFAULT_MAX_DRIFT_HEIGHT) * cfg.snow_depth * self.display_scale)
                 .round()
                 .clamp(6.0, 44.0) as u8;
-        self.config.flakes_per_megapixel = 80.0 + cfg.intensity * 440.0;
-        self.config.min_flakes = (40.0 + cfg.intensity * 180.0).round() as usize;
-        self.config.max_flakes = (180.0 + cfg.intensity * 780.0).round() as usize;
+        self.config.flakes_per_megapixel = 110.0 + cfg.intensity * 560.0;
+        self.config.min_flakes = (80.0 + cfg.intensity * 260.0).round() as usize;
+        self.config.max_flakes = (220.0 + cfg.intensity * 780.0).round() as usize;
         if snap_wind {
             self.wind_field.set_wind(cfg.wind);
             self.wind_field.set_mode(cfg.wind_mode);
@@ -2129,8 +2129,7 @@ impl Simulation {
 
             let r = base_radius * (self.app_config.flake_size * chosen_scale).clamp(0.5, 3.0);
             if is_side {
-                let edge_pad = 14.0 * chosen_scale;
-                let offset = (r + self.rng.range_f32(1.0, 2.5)).min(edge_pad - 0.5);
+                let offset = (r + self.rng.range_f32(1.0, 2.5)).min(6.5 * chosen_scale);
                 let sx = if blowing_right {
                     chosen_monitor.left as f32 - offset
                 } else {
@@ -2149,7 +2148,7 @@ impl Simulation {
         let sway_phase = self.rng.range_f32(0.0, std::f32::consts::TAU);
         let sway_amp = self.rng.range_f32(6.0, 18.0) * profile.wind_sensitivity;
         const NEAR_SPRITES: [u8; 8] = [0, 0, 5, 6, 0, 5, 6, 5];
-        const MID_SPRITES: [u8; 8] = [1, 2, 3, 4, 5, 7, 1, 6];
+        const MID_SPRITES: [u8; 8] = [1, 4, 3, 7, 2, 5, 4, 7];
         const FAR_SPRITES: [u8; 4] = [0, 3, 0, 6];
         let sprite_roll = self.rng.next_u64();
         let sprite = match depth {
@@ -2162,7 +2161,13 @@ impl Simulation {
             DepthLayer::Near => ((u16::from(raw_alpha) * 82) / 100).clamp(172, 224) as u8,
             DepthLayer::Mid | DepthLayer::Far => raw_alpha,
         };
-        if depth == DepthLayer::Near && sprite == 5 && ((sprite_roll >> 3) & 3) == 0 {
+        if depth == DepthLayer::Mid && matches!(sprite, 4 | 7) && ((sprite_roll >> 3) & 7) == 0 {
+            let hero_scale = 2.00 + (((sprite_roll >> 6) & 7) as f32) * 0.14;
+            base_radius *= hero_scale;
+            radius *= hero_scale;
+            vy *= 0.78;
+            alpha = alpha.clamp(128, 168);
+        } else if depth == DepthLayer::Near && sprite == 5 && ((sprite_roll >> 3) & 3) == 0 {
             base_radius *= 1.45;
             radius *= 1.45;
             vy *= 0.85;
@@ -2724,7 +2729,7 @@ fn is_flake_within_monitors(
         let cx = m.left as f32 + (m.width() as f32) * 0.5;
         let cy = m.top as f32 + (m.height() as f32) * 0.5;
         let ms = resolve_scale_for_point(monitor_scales, default_scale, cx, cy).max(1.0);
-        let edge_pad = 14.0 * ms;
+        let edge_pad = 7.5 * ms;
         let bottom_limit = m.bottom as f32 + 12.0 * ms;
         if x >= m.left as f32 && x < m.right as f32 {
             column_limit = Some(column_limit.map_or(bottom_limit, |b| b.max(bottom_limit)));

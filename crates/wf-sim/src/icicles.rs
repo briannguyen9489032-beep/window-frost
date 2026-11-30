@@ -20,8 +20,8 @@ const CLUSTER_MIN_SPACING_PX: f32 = 12.0;
 const CLUSTER_MAX_SPACING_PX: f32 = 22.0;
 const CLUSTER_LINK_DISTANCE_PX: f32 = 28.0;
 const BREATHING_GAP_MIN_PX: f32 = 45.0;
-const BREATHING_GAP_MAX_PX: f32 = 95.0;
-const SPAWN_RATE_PER_SEC: f32 = 7.0;
+const BREATHING_GAP_MAX_PX: f32 = 70.0;
+const SPAWN_RATE_PER_SEC: f32 = 10.5;
 const MELT_RATE_PX_PER_SEC: f32 = 10.0;
 const SHARD_GRAVITY_PX_PER_SEC2: f32 = 340.0;
 const SHARD_TTL_SECS: f32 = 1.4;
@@ -1147,7 +1147,7 @@ impl IcicleEngine {
 
             let span_width = hi - lo;
             let prefer_extend = !extendable_clusters.is_empty()
-                && (span_width < breathing_min * 1.5 || rng.next_f32() < 0.65);
+                && (span_width < breathing_min * 1.5 || rng.next_f32() < 0.78);
 
             let x = if prefer_extend {
                 let (c_min, c_max) =
