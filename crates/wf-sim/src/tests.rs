@@ -3458,7 +3458,8 @@ fn strong_wind_and_wind_mode_changes_maintain_full_screen_and_upwind_snow_covera
         "upwind right side and downwind left side must both rebuild after wind reversal: left={rev_left_mass}, right={rev_right_mass}"
     );
 
-    // Verify a newly spawned detached particle accelerates in the negative wind direction.
+    // Keep the probe first while the rest of the simulation can emit more particles.
+    sim.detached.clear();
     sim.detached.push(DetachedFlake {
         x: 640.0,
         y: 120.0,
@@ -3473,11 +3474,15 @@ fn strong_wind_and_wind_mode_changes_maintain_full_screen_and_upwind_snow_covera
     for _ in 0..15 {
         sim.step(1.0 / 30.0);
     }
+    let probe = sim
+        .detached
+        .first()
+        .expect("detached wind probe must survive");
     assert!(
-        sim.detached
-            .last()
-            .is_some_and(|d| d.x < 625.0 && d.vx < -25.0),
-        "expected detached snow to drift strongly with -0.9 wind"
+        probe.x < 625.0 && probe.vx < -25.0,
+        "expected detached snow to drift strongly with -0.9 wind, got x={} and vx={}",
+        probe.x,
+        probe.vx
     );
 }
 
@@ -4209,6 +4214,48 @@ fn diagonal_flakes_land_when_entering_a_rising_shoulder() {
             "diagonal flake from x={start_x} tunneled into the rising crest"
         );
     }
+}
+
+#[test]
+fn leftward_snowfall_requires_entering_the_half_open_ledge() {
+    let mut sim = Simulation::new(0);
+    let win = WindowId(91);
+    sim.apply_scene(Scene {
+        monitors: vec![Rect::new(0, 0, 800, 600)],
+        surfaces: vec![WindowSurface::app(win, Rect::new(100, 300, 400, 500), true)],
+        cursor: None,
+    });
+    let ledge = sim.exposed_ledges[0];
+
+    let owner = sim.owners.get_mut(&win).expect("window pile");
+    assert_eq!(
+        swept_drift_hit(&ledge, owner, (401.0, 299.0), (399.0, 301.0), 0.5),
+        None,
+        "the flake reaches the baseline while still outside the ledge"
+    );
+    assert_eq!(
+        swept_drift_hit(&ledge, owner, (401.0, 297.0), (399.0, 301.0), 0.75),
+        Some((0.75, 399)),
+        "the flake enters the ledge before reaching the baseline"
+    );
+
+    let short_bank_start = owner.cells.len() - 8;
+    owner.cells[short_bank_start..].fill(12);
+    let end_height = visible_crest_height_at(&owner.cells, owner.cells.len() - 1, ledge.max_height);
+    assert!(end_height > 1, "the right end must be above the baseline");
+    let inside_crest = 300.0 - f32::from(end_height) + 1.0;
+    assert_eq!(
+        swept_drift_hit(&ledge, owner, (400.0, inside_crest), (399.0, 300.0), 1.0),
+        Some((0.0, 399)),
+        "a flake starting outside can enter the side of the drift immediately"
+    );
+
+    owner.cells.fill(12);
+    assert_eq!(
+        swept_drift_hit(&ledge, owner, (240.25, 290.0), (241.25, 291.0), 10.0),
+        None,
+        "crossing a column boundary within a uniform drift is not a new contact"
+    );
 }
 
 #[test]

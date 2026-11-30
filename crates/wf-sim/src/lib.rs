@@ -2736,6 +2736,7 @@ fn swept_drift_hit(
     let left = (prev.0.min(next.0).floor() as i32).max(ledge.x0);
     let right = (prev.0.max(next.0).floor() as i32).min(ledge.x1 - 1);
     let limit = base_t.min(1.0);
+    let mut previous_crest_t = f32::INFINITY;
 
     // Visit only the swept columns in travel order. A collision can occur either on
     // a column's top or when the flake enters a taller column below its top.
@@ -2760,15 +2761,18 @@ fn swept_drift_hit(
         };
         let height = visible_crest_height_at(&owner.cells, idx, ledge.max_height);
         let crest_t = (ledge.y.saturating_sub(i32::from(height)) as f32 - prev.1) / dy;
-        if crest_t < 0.0 && enter <= 0.0 {
+        let starts_in_column = enter < 0.0 || (enter == 0.0 && dx >= 0.0);
+        let was_inside = crest_t < enter && previous_crest_t < enter;
+        previous_crest_t = crest_t;
+        if (crest_t < 0.0 && starts_in_column) || was_inside {
             continue;
         }
 
         let hit = crest_t.max(enter);
-        // Cells own [column, column + 1). Leftward travel enters at the excluded
-        // edge, so arriving exactly at that edge on the final sample is a miss.
+        // Cells own [column, column + 1). Leftward entry at the excluded edge
+        // requires time to reach the interior before the sweep or ledge ends.
         let within_column = if dx < 0.0 {
-            hit <= exit && (hit < 1.0 || hit > enter)
+            hit <= exit && (hit > enter || enter < limit)
         } else {
             hit < exit
         };
