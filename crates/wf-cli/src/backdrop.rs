@@ -81,6 +81,12 @@ pub fn render_synthetic_backdrop(scene: &Scene, screen: Rect, theme: Theme) -> V
             (SurfaceKind::Taskbar, Theme::Win11Light) => {
                 ([243, 243, 243], [243, 243, 243], [214, 218, 224])
             }
+            (SurfaceKind::DesktopIcon, Theme::Dark) => {
+                ([64, 132, 206], [82, 152, 224], [110, 174, 238])
+            }
+            (SurfaceKind::DesktopIcon, Theme::Light | Theme::Win11Light) => {
+                ([74, 144, 214], [96, 166, 234], [48, 108, 174])
+            }
             (_, Theme::Dark) => {
                 let tint = ((idx % 3) as u8) * 10;
                 (
@@ -107,10 +113,11 @@ pub fn render_synthetic_backdrop(scene: &Scene, screen: Rect, theme: Theme) -> V
             }
         };
 
-        let title_h = if surface.kind == SurfaceKind::Taskbar {
-            0
-        } else {
-            32
+        let is_icon = surface.kind == SurfaceKind::DesktopIcon;
+        let title_h = match surface.kind {
+            SurfaceKind::Taskbar => 0,
+            SurfaceKind::DesktopIcon => 10,
+            SurfaceKind::AppWindow | SurfaceKind::MonitorBottom => 32,
         };
         for ly in y0..y1 {
             let local_win_y = (screen.top + ly as i32) - surface.rect.top;
@@ -118,6 +125,13 @@ pub fn render_synthetic_backdrop(scene: &Scene, screen: Rect, theme: Theme) -> V
             for lx in x0..x1 {
                 let gx = screen.left + lx as i32;
                 let gy = screen.top + ly as i32;
+                if is_icon {
+                    let dx = (gx - surface.rect.left).min(surface.rect.right - 1 - gx);
+                    let dy = (gy - surface.rect.top).min(surface.rect.bottom - 1 - gy);
+                    if dx + dy < 2 {
+                        continue;
+                    }
+                }
                 let is_border = gx == surface.rect.left
                     || gx + 1 == surface.rect.right
                     || gy == surface.rect.top

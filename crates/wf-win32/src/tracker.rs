@@ -262,35 +262,127 @@ pub(crate) fn classify_taskbar_surface(
     }
 }
 
+pub(crate) const MAX_DESKTOP_ICONS: usize = 256;
+pub(crate) const DESKTOP_ICON_ID_PREFIX: u64 = 0xD000_0000_0000_0000;
+
+/// Filters, clips, insets, and assigns stable deterministic IDs to desktop icon rectangles.
+pub(crate) fn normalize_desktop_icon_rects(
+    raw_rects: &[Rect],
+    monitors: &[Rect],
+    taskbars: &[Rect],
+) -> Vec<(WindowId, Rect)> {
+    if monitors.is_empty() || raw_rects.is_empty() {
+        return Vec::new();
+    }
+
+    let mut used_ids = HashSet::new();
+    let mut out = Vec::new();
+    for &raw in raw_rects {
+        if raw.is_empty()
+            || raw.width() < 16
+            || raw.height() < 16
+            || raw.width() > 360
+            || raw.height() > 360
+        {
+            continue;
+        }
+        let Some(best_monitor) = monitors
+            .iter()
+            .copied()
+            .filter(|m| !m.is_empty())
+            .filter_map(|m| {
+                let inter = raw.intersect(m)?;
+                let area = i64::from(inter.width()) * i64::from(inter.height());
+                Some((m, area))
+            })
+            .max_by_key(|&(_, area)| area)
+            .map(|(m, _)| m)
+        else {
+            continue;
+        };
+        if taskbars
+            .iter()
+            .any(|tb| !tb.is_empty() && raw.intersect(*tb).is_some())
+        {
+            continue;
+        }
+        let Some(clipped) = raw.intersect(best_monitor) else {
+            continue;
+        };
+        if clipped.width() < 16 || clipped.height() < 16 {
+            continue;
+        }
+
+        let inset = ((clipped.width() as f32) * 0.14).round().clamp(4.0, 14.0) as i32;
+        let (left, right) = if clipped.width() > inset * 2 + 12 {
+            (clipped.left + inset, clipped.right - inset)
+        } else {
+            (clipped.left, clipped.right)
+        };
+
+        let qx = (i64::from(clipped.left.div_euclid(8)) & 0x00FF_FFFF) as u64;
+        let qy = (i64::from(clipped.top.div_euclid(8)) & 0x00FF_FFFF) as u64;
+        let base_id = DESKTOP_ICON_ID_PREFIX | (qx << 24) | qy;
+        let mut id_val = base_id;
+        let mut salt = 1u64;
+        while !used_ids.insert(id_val) {
+            id_val = DESKTOP_ICON_ID_PREFIX | ((salt & 0xFF) << 48) | (qx << 24) | qy;
+            salt = salt.wrapping_add(1);
+            if salt > 255 {
+                break;
+            }
+        }
+        if !used_ids.contains(&id_val) {
+            continue;
+        }
+
+        out.push((
+            WindowId(id_val),
+            Rect::new(left, clipped.top, right, clipped.bottom),
+        ));
+        if out.len() >= MAX_DESKTOP_ICONS {
+            break;
+        }
+    }
+    out
+}
+
 #[cfg(windows)]
 mod imp {
     use std::collections::HashSet;
     use std::ffi::c_void;
     use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
 
-    use wf_core::{Edge, Rect, Scene, SceneSource, WindowSurface};
+    use wf_core::{Edge, Rect, Scene, SceneSource, WindowId, WindowSurface};
     use windows::Win32::Foundation::{
-        ERROR_INVALID_WINDOW_HANDLE, GetLastError, HWND, RECT, SetLastError,
+        ERROR_INVALID_WINDOW_HANDLE, GetLastError, HWND, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
+        SetLastError,
     };
     use windows::Win32::Graphics::Dwm::{
         DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
     };
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
     use windows::Win32::System::Threading::GetCurrentProcessId;
-    use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Accessibility::{
+        AccessibleObjectFromWindow, HWINEVENTHOOK, IAccessible, SetWinEventHook, UnhookWinEvent,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
-        EVENT_OBJECT_DESTROY, GA_ROOT, GW_HWNDNEXT, GWL_EXSTYLE, GWL_STYLE, GetAncestor,
-        GetClassNameW, GetDesktopWindow, GetForegroundWindow, GetLayeredWindowAttributes,
-        GetShellWindow, GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
-        GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
-        LAYERED_WINDOW_ATTRIBUTES_FLAGS, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT,
+        EVENT_OBJECT_DESTROY, FindWindowExW, FindWindowW, GA_ROOT, GW_HWNDNEXT, GWL_EXSTYLE,
+        GWL_STYLE, GetAncestor, GetClassNameW, GetDesktopWindow, GetForegroundWindow,
+        GetLayeredWindowAttributes, GetShellWindow, GetTopWindow, GetWindow, GetWindowLongPtrW,
+        GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
+        LAYERED_WINDOW_ATTRIBUTES_FLAGS, OBJID_CLIENT, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT,
         WINEVENT_SKIPOWNPROCESS, WS_CHILD, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
         WS_EX_TOOLWINDOW,
     };
+    use windows::core::{Interface, w};
 
     use super::{
-        HookDestroyedRouter, IdentityTable, LayeredVisibility, WindowIdentity,
+        HookDestroyedRouter, IdentityTable, LayeredVisibility, MAX_DESKTOP_ICONS, WindowIdentity,
         classify_layered_window, classify_taskbar_surface, filter_fullscreen_monitors,
-        is_true_fullscreen_candidate,
+        is_true_fullscreen_candidate, normalize_desktop_icon_rects,
     };
     use crate::error::Win32Error;
     use crate::monitors::enumerate_monitors;
@@ -347,11 +439,153 @@ mod imp {
         }
     }
 
+    const ICON_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+    const MAX_WORKERW_SEARCH: usize = 256;
+
+    struct ComGuard {
+        should_uninit: bool,
+    }
+
+    impl ComGuard {
+        fn init_apartment() -> Option<Self> {
+            // SAFETY: Initializes thread-local COM apartment state with null reserved pointer.
+            let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            if hr == S_OK || hr == S_FALSE {
+                Some(Self {
+                    should_uninit: true,
+                })
+            } else if hr == RPC_E_CHANGED_MODE {
+                Some(Self {
+                    should_uninit: false,
+                })
+            } else {
+                None
+            }
+        }
+    }
+
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                // SAFETY: Matches a preceding `CoInitializeEx` call returning `S_OK` or `S_FALSE` on this thread.
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    fn find_defview_listview(parent: HWND) -> Option<HWND> {
+        // SAFETY: `parent` is a top-level shell handle and class name is a static null-terminated UTF-16 string.
+        let def_view =
+            unsafe { FindWindowExW(Some(parent), None, w!("SHELLDLL_DefView"), None) }.ok()?;
+        if def_view.0.is_null() {
+            return None;
+        }
+        // SAFETY: `def_view` is a live shell view child and class name is a static null-terminated UTF-16 string.
+        let listview =
+            unsafe { FindWindowExW(Some(def_view), None, w!("SysListView32"), None) }.ok()?;
+        (!listview.0.is_null()).then_some(listview)
+    }
+
+    fn find_desktop_listview_hwnd() -> Option<HWND> {
+        let mut candidate = None;
+        // SAFETY: Static UTF-16 class literal passed to `FindWindowW`.
+        if let Ok(progman) = unsafe { FindWindowW(w!("Progman"), None) }
+            && !progman.0.is_null()
+        {
+            candidate = find_defview_listview(progman);
+        }
+
+        if candidate.is_none() {
+            let mut prev_worker: Option<HWND> = None;
+            for _ in 0..MAX_WORKERW_SEARCH {
+                // SAFETY: Enumerates top-level `WorkerW` windows safely via `FindWindowExW`.
+                let Ok(worker) = (unsafe { FindWindowExW(None, prev_worker, w!("WorkerW"), None) })
+                else {
+                    break;
+                };
+                if worker.0.is_null() {
+                    break;
+                }
+                if let Some(lv) = find_defview_listview(worker) {
+                    candidate = Some(lv);
+                    break;
+                }
+                prev_worker = Some(worker);
+            }
+        }
+
+        // Respect Explorer's "Show desktop icons" visibility toggle.
+        candidate.filter(|&lv| {
+            // SAFETY: `IsWindowVisible` safely inspects visibility state for `lv`.
+            unsafe { IsWindowVisible(lv).as_bool() }
+        })
+    }
+
+    fn query_desktop_icon_rects() -> Vec<Rect> {
+        let Some(listview) = find_desktop_listview_hwnd() else {
+            return Vec::new();
+        };
+        let Some(_com) = ComGuard::init_apartment() else {
+            return Vec::new();
+        };
+
+        let mut raw_acc: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `listview` is a valid visible HWND, `IAccessible::IID` is a valid GUID, and `raw_acc` is stack-owned.
+        if unsafe {
+            AccessibleObjectFromWindow(
+                listview,
+                OBJID_CLIENT.0 as u32,
+                &IAccessible::IID,
+                &mut raw_acc,
+            )
+        }
+        .is_err()
+            || raw_acc.is_null()
+        {
+            return Vec::new();
+        }
+        // SAFETY: `AccessibleObjectFromWindow` succeeded and wrote a non-null owning `IAccessible` interface pointer.
+        let accessible = unsafe { IAccessible::from_raw(raw_acc) };
+
+        // SAFETY: `accessible` is a valid COM `IAccessible` interface pointer.
+        let count = unsafe { accessible.accChildCount() }.unwrap_or(0);
+        if count <= 0 {
+            return Vec::new();
+        }
+        let capped = (count as usize).min(MAX_DESKTOP_ICONS) as i32;
+        let mut rects = Vec::with_capacity(capped as usize);
+
+        // Query geometry only (`accLocation`); never read item labels (`accName`) to preserve privacy.
+        for child_id in 1..=capped {
+            let var_child = VARIANT::from(child_id);
+            let mut left = 0i32;
+            let mut top = 0i32;
+            let mut width = 0i32;
+            let mut height = 0i32;
+            // SAFETY: Stack integers are valid out-pointers and `var_child` is a valid `VT_I4` child ID `VARIANT`.
+            let res = unsafe {
+                accessible.accLocation(&mut left, &mut top, &mut width, &mut height, &var_child)
+            };
+            if res.is_ok()
+                && width > 0
+                && height > 0
+                && let (Some(right), Some(bottom)) =
+                    (left.checked_add(width), top.checked_add(height))
+            {
+                rects.push(Rect::new(left, top, right, bottom));
+            }
+        }
+        rects
+    }
+
     /// Captures visible, uncloaked desktop windows front-to-back using DWM bounds.
     pub struct DesktopTracker {
         self_pid: u32,
         identities: IdentityTable,
         destroy_hook: HWINEVENTHOOK,
+        cached_icons: Vec<(WindowId, Rect)>,
+        last_icon_refresh: Option<Instant>,
+        last_icon_monitors: Vec<Rect>,
     }
 
     impl DesktopTracker {
@@ -382,6 +616,9 @@ mod imp {
                 self_pid,
                 identities: IdentityTable::default(),
                 destroy_hook,
+                cached_icons: Vec::new(),
+                last_icon_refresh: None,
+                last_icon_monitors: Vec::new(),
             })
         }
 
@@ -673,19 +910,42 @@ mod imp {
             let monitors = filter_fullscreen_monitors(raw_monitors, fullscreen_fg);
 
             let mut present = HashSet::with_capacity(entries.len());
-            let mut surfaces = Vec::with_capacity(entries.len());
+            let mut taskbar_rects = Vec::new();
+            let mut surfaces = Vec::with_capacity(entries.len() + self.cached_icons.len());
             for (identity, rect, kind, can_settle) in entries {
                 present.insert(identity);
                 let id = self.identities.id_for(identity);
                 let surface = match kind {
                     TrackedKind::App => WindowSurface::app(id, rect, can_settle),
                     TrackedKind::Taskbar(edge) => {
+                        taskbar_rects.push(rect);
                         WindowSurface::taskbar(id, rect, edge, can_settle)
                     }
                 };
                 surfaces.push(surface);
             }
             self.identities.retain_present(&present);
+
+            if monitors.is_empty() {
+                self.cached_icons.clear();
+                self.last_icon_monitors.clear();
+                self.last_icon_refresh = None;
+            } else if self
+                .last_icon_refresh
+                .is_none_or(|t| t.elapsed() >= ICON_REFRESH_INTERVAL)
+                || self.last_icon_monitors != monitors
+            {
+                let raw_icons = query_desktop_icon_rects();
+                self.cached_icons =
+                    normalize_desktop_icon_rects(&raw_icons, &monitors, &taskbar_rects);
+                self.last_icon_monitors.clone_from(&monitors);
+                self.last_icon_refresh = Some(Instant::now());
+            }
+
+            // Desktop icons always sit behind all application windows and taskbars.
+            for &(id, rect) in &self.cached_icons {
+                surfaces.push(WindowSurface::desktop_icon(id, rect, true));
+            }
 
             Ok(Scene {
                 monitors,
@@ -757,9 +1017,67 @@ impl SceneSource for DesktopTracker {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use wf_core::{Edge, Rect};
 
-    use super::classify_taskbar_surface;
+    use super::{
+        DESKTOP_ICON_ID_PREFIX, MAX_DESKTOP_ICONS, classify_taskbar_surface,
+        normalize_desktop_icon_rects,
+    };
+
+    #[test]
+    fn normalize_desktop_icon_rects_filters_insets_excludes_taskbar_and_assigns_stable_ids() {
+        let left_mon = Rect::new(-1920, 0, 0, 1080);
+        let primary = Rect::new(0, 0, 1920, 1080);
+        let monitors = [left_mon, primary];
+        let taskbars = [Rect::new(0, 1032, 1920, 1080)];
+
+        let raw = vec![
+            // Valid primary icon (width=80 -> inset=11 -> [31..89]).
+            Rect::new(20, 40, 100, 130),
+            // Valid negative-origin secondary monitor icon.
+            Rect::new(-1880, 60, -1800, 150),
+            // Too small (<16px).
+            Rect::new(200, 40, 212, 52),
+            // Oversized (>360px).
+            Rect::new(300, 40, 700, 460),
+            // Overlaps taskbar.
+            Rect::new(400, 990, 480, 1060),
+            // Off-monitor.
+            Rect::new(3000, 100, 3080, 180),
+        ];
+
+        let normalized = normalize_desktop_icon_rects(&raw, &monitors, &taskbars);
+        assert_eq!(normalized.len(), 2);
+        assert_eq!(
+            normalized[0].0.0 & 0xF000_0000_0000_0000,
+            DESKTOP_ICON_ID_PREFIX
+        );
+        assert_eq!(normalized[0].1, Rect::new(31, 40, 89, 130));
+        assert_eq!(normalized[1].1, Rect::new(-1869, 60, -1811, 150));
+
+        // Stability across calls.
+        let again = normalize_desktop_icon_rects(&raw, &monitors, &taskbars);
+        assert_eq!(normalized, again);
+
+        // Colliding 8px grid bucket receives unique IDs and respects MAX_DESKTOP_ICONS.
+        let crowded: Vec<Rect> = (0..(MAX_DESKTOP_ICONS + 20))
+            .map(|i| {
+                let col = (i % 16) as i32;
+                let row = (i / 16) as i32;
+                if i < 2 {
+                    Rect::new(100 + i as i32 * 2, 100, 160 + i as i32 * 2, 160)
+                } else {
+                    Rect::new(200 + col * 80, 40 + row * 60, 264 + col * 80, 96 + row * 60)
+                }
+            })
+            .collect();
+        let crowded_out = normalize_desktop_icon_rects(&crowded, &[primary], &taskbars);
+        assert_eq!(crowded_out.len(), MAX_DESKTOP_ICONS);
+        let unique_ids: HashSet<u64> = crowded_out.iter().map(|(id, _)| id.0).collect();
+        assert_eq!(unique_ids.len(), MAX_DESKTOP_ICONS);
+    }
 
     #[test]
     fn classify_taskbar_surface_handles_primary_edges_autohide_and_secondary() {

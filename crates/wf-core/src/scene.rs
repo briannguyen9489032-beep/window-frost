@@ -9,6 +9,7 @@ pub enum SurfaceKind {
     AppWindow,
     Taskbar,
     MonitorBottom,
+    DesktopIcon,
 }
 
 /// Edge of a surface along which snow or icicles attach.
@@ -50,6 +51,17 @@ impl WindowSurface {
             rect,
             kind: SurfaceKind::Taskbar,
             settle_edge,
+            can_settle,
+        }
+    }
+
+    /// Creates a desktop icon surface settling along its top edge.
+    pub const fn desktop_icon(id: WindowId, rect: Rect, can_settle: bool) -> Self {
+        Self {
+            id,
+            rect,
+            kind: SurfaceKind::DesktopIcon,
+            settle_edge: Edge::Top,
             can_settle,
         }
     }

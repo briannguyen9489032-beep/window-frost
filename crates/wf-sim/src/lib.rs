@@ -2246,18 +2246,26 @@ impl Simulation {
                     relax_repose_pass(&mut owner.cells, &owner.caps, run_start, run_end);
                 }
 
-                // 6px rounded-corner edge taper at AppWindow outer left/right corners.
-                if owner.kind == SurfaceKind::AppWindow && width >= 16 {
+                // Rounded-corner edge taper at AppWindow (6px) and DesktopIcon (4px) outer corners.
+                let edge_taper = if owner.kind == SurfaceKind::AppWindow && width >= 16 {
+                    Some((6usize, 7u16))
+                } else if owner.kind == SurfaceKind::DesktopIcon && width >= 12 {
+                    Some((4usize, 5u16))
+                } else {
+                    None
+                };
+                if let Some((taper_len, denom)) = edge_taper {
                     for pos in run_start..run_end {
                         let dist_from_edge = pos.min(width - 1 - pos);
-                        if dist_from_edge >= 6 {
+                        if dist_from_edge >= taper_len {
                             continue;
                         }
-                        let corner_cap =
-                            ((u16::from(owner.caps[pos]) * (dist_from_edge as u16 + 1)) / 7) as u8;
+                        let corner_cap = ((u16::from(owner.caps[pos])
+                            * (dist_from_edge as u16 + 1))
+                            / denom) as u8;
                         if owner.cells[pos] > corner_cap {
                             owner.cells[pos] -= 1;
-                            if pos < 6 {
+                            if pos < taper_len {
                                 let inward = pos + 1;
                                 if inward < run_end && owner.cells[inward] < owner.caps[inward] {
                                     owner.cells[inward] += 1;
@@ -2444,9 +2452,14 @@ fn segment_overhang_drop(
     if owner_kind == SurfaceKind::MonitorBottom {
         return 0;
     }
-    let mut max_drop = 4u8;
+    let mut max_drop = if owner_kind == SurfaceKind::DesktopIcon {
+        2u8
+    } else {
+        4u8
+    };
     if let Some(scene) = scene {
-        let drop_bottom = i64::from(y) + 4;
+        let drop_limit = i64::from(max_drop);
+        let drop_bottom = i64::from(y) + drop_limit;
         for (front_z_idx, front) in scene.surfaces.iter().enumerate() {
             if front_z_idx >= owner_z_idx {
                 break;
@@ -2457,7 +2470,7 @@ fn segment_overhang_drop(
             if i64::from(front.rect.bottom) > i64::from(y)
                 && i64::from(front.rect.top) < drop_bottom
             {
-                let gap = (i64::from(front.rect.top) - i64::from(y)).clamp(0, 4) as u8;
+                let gap = (i64::from(front.rect.top) - i64::from(y)).clamp(0, drop_limit) as u8;
                 max_drop = max_drop.min(gap);
                 if max_drop == 0 {
                     break;

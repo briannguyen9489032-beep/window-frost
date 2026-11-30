@@ -1,7 +1,7 @@
 //! Front-to-back top-edge occlusion solver clipped to physical monitor spans
 //! and upward vertical drift clearance beneath monitors and higher-z windows.
 
-use wf_core::{Scene, WindowId};
+use wf_core::{Scene, SurfaceKind, WindowId};
 
 /// Default maximum upward snow drift height in physical pixels.
 pub const DEFAULT_MAX_DRIFT_HEIGHT: u8 = 18;
@@ -111,7 +111,8 @@ pub fn compute_exposed_ledges_scaled_into(
 
         events.clear();
         for front in &scene.surfaces[..z_index] {
-            if front.rect.is_empty()
+            if front.kind == SurfaceKind::DesktopIcon
+                || front.rect.is_empty()
                 || front.rect.top > y
                 || i64::from(front.rect.bottom) <= min_y
                 || front.rect.right <= left
@@ -180,17 +181,25 @@ pub fn compute_exposed_ledges_scaled_into(
                 }
             }
 
-            let seg_scale_milli = if monitor_scales.is_empty() {
-                0u16
+            let seg_scale = if monitor_scales.is_empty() {
+                fallback_scale
             } else {
                 let mid_x = (i64::from(ax) + i64::from(bx)) as f32 * 0.5;
-                let s = crate::resolve_scale_for_point(
+                crate::resolve_scale_for_point(
                     monitor_scales,
                     fallback_scale,
                     mid_x,
                     y.saturating_sub(1) as f32,
-                );
-                (s * 1000.0).round() as u16
+                )
+            };
+            if surface.kind == SurfaceKind::DesktopIcon {
+                let icon_cap = (9.0 * seg_scale).round().clamp(4.0, 255.0) as u8;
+                clearance = clearance.min(icon_cap);
+            }
+            let seg_scale_milli = if monitor_scales.is_empty() {
+                0u16
+            } else {
+                (seg_scale * 1000.0).round() as u16
             };
 
             if let Some(prev) = out.last_mut()

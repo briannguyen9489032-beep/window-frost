@@ -25,6 +25,7 @@ enum Scenario {
     TaskbarBasic,
     FullShowcase,
     DragInertia,
+    DesktopIcons,
 }
 
 impl Scenario {
@@ -35,8 +36,9 @@ impl Scenario {
             "taskbar-basic" => Ok(Self::TaskbarBasic),
             "full-showcase" => Ok(Self::FullShowcase),
             "drag-inertia" => Ok(Self::DragInertia),
+            "desktop-icons" => Ok(Self::DesktopIcons),
             other => Err(format!(
-                "unknown scenario '{other}' (expected two-windows, overlap-close, taskbar-basic, full-showcase, or drag-inertia)"
+                "unknown scenario '{other}' (expected two-windows, overlap-close, taskbar-basic, full-showcase, drag-inertia, or desktop-icons)"
             )),
         }
     }
@@ -113,6 +115,27 @@ fn build_scenario_scene(scenario: Scenario, screen: Rect) -> Scene {
     let surfaces = match scenario {
         Scenario::TwoWindows | Scenario::OverlapClose | Scenario::DragInertia => vec![front, back],
         Scenario::TaskbarBasic | Scenario::FullShowcase => vec![taskbar, front, back],
+        Scenario::DesktopIcons => {
+            let mut list = vec![taskbar, front, back];
+            let icon_specs = [
+                (101, 1100, 72, 1164, 136),
+                (102, 1188, 72, 1252, 136),
+                (103, 1100, 176, 1164, 240),
+                (104, 1188, 176, 1252, 240),
+                (105, 1100, 280, 1164, 344),
+                (106, 1188, 280, 1252, 344),
+                // Partially/fully covered behind `back` window ([500..1080, 240..610])
+                (107, 940, 300, 1004, 364),
+            ];
+            for (id_num, l, t, r, b) in icon_specs {
+                list.push(WindowSurface::desktop_icon(
+                    WindowId(id_num),
+                    scale_rect(screen, l, t, r, b),
+                    true,
+                ));
+            }
+            list
+        }
     };
 
     Scene {
@@ -1318,6 +1341,7 @@ mod tests {
             Scenario::TaskbarBasic,
             Scenario::FullShowcase,
             Scenario::DragInertia,
+            Scenario::DesktopIcons,
         ] {
             let dark_png = render_scenario_png(RenderOptions {
                 scenario,

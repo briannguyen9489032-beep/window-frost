@@ -4713,3 +4713,68 @@ fn cursor_swipe_through_window_icicles_shatters_them_into_shards() {
         "expected shattered icicle to produce falling shards"
     );
 }
+
+#[test]
+fn desktop_icons_accumulate_capped_snow_occlude_behind_windows_and_never_spawn_icicles_or_toys() {
+    let mut sim = Simulation::new(0xDEC0_1C04);
+    let monitor = monitor_1080p();
+    let app = WindowSurface::app(WindowId(1), Rect::new(200, 180, 620, 520), true);
+    let taskbar =
+        WindowSurface::taskbar(WindowId(2), Rect::new(0, 1032, 1920, 1080), Edge::Top, true);
+    let exposed_icon =
+        WindowSurface::desktop_icon(WindowId(101), Rect::new(1100, 180, 1180, 260), true);
+    let occluded_icon =
+        WindowSurface::desktop_icon(WindowId(102), Rect::new(300, 260, 380, 340), true);
+
+    sim.apply_scene(Scene {
+        monitors: vec![monitor],
+        surfaces: vec![app, taskbar, exposed_icon, occluded_icon],
+        cursor: None,
+    });
+    let _ = sim.apply_command(Command::SetPreset(wf_core::WeatherPreset::WinterStorm));
+    let _ = sim.apply_command(Command::SetIciclesEnabled(true));
+    let _ = sim.apply_command(Command::SetToysEnabled(true));
+    let _ = sim.apply_command(Command::TriggerSnowman);
+
+    for _ in 0..420 {
+        sim.step(1.0 / 30.0);
+    }
+
+    let frame = sim.frame();
+    let mut exposed_max = 0u8;
+    let mut occluded_max = 0u8;
+    for seg in frame.drifts {
+        let peak = frame
+            .drift_heights(seg)
+            .and_then(|s| s.iter().copied().max())
+            .unwrap_or(0);
+        if seg.owner == exposed_icon.id {
+            exposed_max = exposed_max.max(peak);
+        } else if seg.owner == occluded_icon.id {
+            occluded_max = occluded_max.max(peak);
+        }
+    }
+
+    assert!(
+        exposed_max > 0 && exposed_max <= 9,
+        "exposed desktop icon should grow a capped miniature snow cap (got {exposed_max})"
+    );
+    assert_eq!(
+        occluded_max, 0,
+        "desktop icon covered by an app window must remain bare"
+    );
+    assert!(
+        frame
+            .icicles
+            .iter()
+            .all(|ic| ic.owner != exposed_icon.id && ic.owner != occluded_icon.id),
+        "desktop icons must never grow icicles"
+    );
+    assert!(
+        frame
+            .snowmen
+            .iter()
+            .all(|sm| (sm.baseline_y - taskbar.rect.top as f32).abs() <= 1.0),
+        "snowmen must stay on the taskbar and never spawn on desktop icons"
+    );
+}
