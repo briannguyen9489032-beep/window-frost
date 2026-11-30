@@ -2319,10 +2319,20 @@ impl Simulation {
                 if run_end - run_start < 2 {
                     continue;
                 }
-                for _ in 0..2 {
+                let relax_passes = if matches!(
+                    owner.kind,
+                    SurfaceKind::Taskbar | SurfaceKind::MonitorBottom
+                ) {
+                    3
+                } else {
+                    2
+                };
+                for pass in 0..relax_passes {
                     relax_repose_pass(&mut owner.cells, &owner.caps, run_start, run_end);
                     relax_curvature_and_peaks(&mut owner.cells, &owner.caps, run_start, run_end);
-                    relax_repose_pass(&mut owner.cells, &owner.caps, run_start, run_end);
+                    if pass < 2 {
+                        relax_repose_pass(&mut owner.cells, &owner.caps, run_start, run_end);
+                    }
                 }
 
                 // Soft rounded-corner edge taper at AppWindow (6..12px) and DesktopIcon (4px) corners.
@@ -3017,8 +3027,8 @@ fn organic_column_cap(
     let wind = wind_bias.clamp(-1.0, 1.0);
     if kind == SurfaceKind::DesktopIcon {
         let dome =
-            0.66 + 0.34 * (std::f32::consts::PI * frac).sin() + 0.06 * wind * (2.0 * frac - 1.0);
-        return (f32::from(hard_cap) * dome.clamp(0.55, 1.0))
+            0.78 + 0.22 * (std::f32::consts::PI * frac).sin() + 0.03 * wind * (2.0 * frac - 1.0);
+        return (f32::from(hard_cap) * dome.clamp(0.68, 1.0))
             .round()
             .clamp(1.0, f32::from(hard_cap)) as u8;
     }
@@ -3092,24 +3102,19 @@ fn deposit_live_snow_pillow_scaled(
         return;
     };
 
-    let half_w = (11.0 * s).round().clamp(8.0, 28.0) as isize;
+    let half_w = (15.0 * s).round().clamp(11.0, 36.0) as isize;
     for offset in -half_w..=half_w {
         let pos = center as isize + offset;
         if pos >= run_start as isize && pos < run_end as isize {
             let d = (offset as f32).abs() / s;
-            let base = if d <= 2.2 {
-                3.0
-            } else if d <= 5.2 {
-                2.0
-            } else if d <= 11.2 {
-                1.0
-            } else {
-                0.0
-            };
-            if base <= 0.0 {
+            if d > 15.0 {
                 continue;
             }
-            let amount = (base * s).round().max(1.0).clamp(1.0, 12.0) as u8;
+            let bell = 0.5 + 0.5 * (std::f32::consts::PI * d / 15.0).cos();
+            let amount = (2.5 * bell * s).round().clamp(0.0, 12.0) as u8;
+            if amount == 0 {
+                continue;
+            }
             let idx = pos as usize;
             let cap = organic_column_cap(
                 owner_id,
