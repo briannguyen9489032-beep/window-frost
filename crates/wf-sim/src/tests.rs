@@ -4980,3 +4980,80 @@ fn winter_storm_spawns_translucent_hero_dendrites_and_fine_far_specks() {
         "expected translucent oversized dendrite crystals (Mid sprite 4|7, r>=7, a<=170), got {hero_dendrites}"
     );
 }
+
+#[test]
+fn slow_drag_sheds_less_snow_than_fast_accelerated_drag() {
+    let win = WindowId(9901);
+    let monitor = monitor_1080p();
+    let setup = |seed: u64| -> Simulation {
+        let mut sim = Simulation::new(seed);
+        sim.set_runtime_density_scale(0.0);
+        sim.apply_scene_with_dt(
+            Scene {
+                monitors: vec![monitor],
+                surfaces: vec![WindowSurface::app(win, Rect::new(100, 180, 560, 440), true)],
+                cursor: None,
+            },
+            1.0 / 60.0,
+        );
+        if let Some(owner) = sim.owners.get_mut(&win) {
+            owner.cells.fill(14);
+        }
+        sim
+    };
+
+    let mut slow_sim = setup(0x5100_0001);
+    let mut fast_sim = setup(0x5100_0001);
+    let init_mass = slow_sim.owner_drift_mass(win);
+    assert_eq!(init_mass, fast_sim.owner_drift_mass(win));
+
+    // Slow smooth drag: 2px per 1/30s (60 px/s) across 300px total displacement.
+    for step in 1..=150 {
+        let left = 100 + step * 2;
+        slow_sim.apply_scene_with_dt(
+            Scene {
+                monitors: vec![monitor],
+                surfaces: vec![WindowSurface::app(
+                    win,
+                    Rect::new(left, 180, left + 460, 440),
+                    true,
+                )],
+                cursor: None,
+            },
+            1.0 / 30.0,
+        );
+        slow_sim.step(1.0 / 30.0);
+    }
+
+    // Fast accelerated downward-diagonal flick: 25px per 1/60s (1500 px/s) across 300px total displacement.
+    let mut fast_clumps_seen = 0usize;
+    for step in 1..=12 {
+        let left = 100 + step * 25;
+        let top = 180 + step * 10;
+        fast_sim.apply_scene_with_dt(
+            Scene {
+                monitors: vec![monitor],
+                surfaces: vec![WindowSurface::app(
+                    win,
+                    Rect::new(left, top, left + 460, top + 260),
+                    true,
+                )],
+                cursor: None,
+            },
+            1.0 / 60.0,
+        );
+        fast_clumps_seen = fast_clumps_seen.max(fast_sim.frame().clumps.len());
+        fast_sim.step(1.0 / 60.0);
+    }
+
+    let slow_rem = slow_sim.owner_drift_mass(win);
+    let fast_rem = fast_sim.owner_drift_mass(win);
+    assert!(
+        slow_rem > fast_rem,
+        "expected slow smooth drag to retain more snow than fast accelerated flick: slow_rem={slow_rem}, fast_rem={fast_rem}"
+    );
+    assert!(
+        fast_clumps_seen > 0,
+        "expected fast accelerated flick to drop falling snow clumps"
+    );
+}

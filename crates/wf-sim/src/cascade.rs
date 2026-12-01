@@ -26,11 +26,13 @@ pub enum MotionKind {
     VigorousShake,
 }
 
-/// Smoothed velocity and shake state for a tracked window.
+/// Smoothed velocity, acceleration, and shake state for a tracked window.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WindowMotion {
     pub vx: f32,
     pub vy: f32,
+    pub ax: f32,
+    pub ay: f32,
     pub shake_impulse: f32,
     pub reversal_impulse: f32,
     pub kind: MotionKind,
@@ -41,6 +43,8 @@ impl Default for WindowMotion {
         Self {
             vx: 0.0,
             vy: 0.0,
+            ax: 0.0,
+            ay: 0.0,
             shake_impulse: 0.0,
             reversal_impulse: 0.0,
             kind: MotionKind::Stationary,
@@ -55,6 +59,8 @@ struct TrackedWindow {
     anchor_top: i32,
     vx: f32,
     vy: f32,
+    ax: f32,
+    ay: f32,
     shake_impulse: f32,
     shed_cooldown: f32,
     pending_dt: f32,
@@ -128,6 +134,8 @@ impl WindowMotionTracker {
                     anchor_top: rect.top,
                     vx: 0.0,
                     vy: 0.0,
+                    ax: 0.0,
+                    ay: 0.0,
                     shake_impulse: 0.0,
                     shed_cooldown: 0.0,
                     pending_dt: 0.0,
@@ -142,6 +150,8 @@ impl WindowMotionTracker {
             return WindowMotion {
                 vx: entry.vx,
                 vy: entry.vy,
+                ax: entry.ax,
+                ay: entry.ay,
                 shake_impulse: entry.shake_impulse,
                 reversal_impulse: 0.0,
                 kind: entry.kind,
@@ -156,16 +166,34 @@ impl WindowMotionTracker {
         };
 
         if rect.left == entry.prev_rect.left && rect.top == entry.prev_rect.top {
+            let prev_norm_speed = entry.vx.hypot(entry.vy) / scale;
+            let stop_impulse = if entry.shake_impulse < 0.35
+                && prev_norm_speed > 380.0
+                && entry.shed_cooldown <= 0.0
+            {
+                entry.shed_cooldown = 0.24;
+                ((prev_norm_speed - 380.0) / 1100.0).clamp(0.14, 0.42)
+            } else {
+                0.0
+            };
             let decay = (-dt * 8.0).exp();
             let shake_decay = (-dt * 4.5).exp();
             entry.vx *= decay;
             entry.vy *= decay;
+            entry.ax *= decay;
+            entry.ay *= decay;
             entry.shake_impulse *= shake_decay;
             if entry.vx.abs() < 0.5 {
                 entry.vx = 0.0;
             }
             if entry.vy.abs() < 0.5 {
                 entry.vy = 0.0;
+            }
+            if entry.ax.abs() < 1.0 {
+                entry.ax = 0.0;
+            }
+            if entry.ay.abs() < 1.0 {
+                entry.ay = 0.0;
             }
             if entry.shake_impulse < 0.005 {
                 entry.shake_impulse = 0.0;
@@ -181,8 +209,10 @@ impl WindowMotionTracker {
             return WindowMotion {
                 vx: entry.vx,
                 vy: entry.vy,
+                ax: entry.ax,
+                ay: entry.ay,
                 shake_impulse: entry.shake_impulse,
-                reversal_impulse: 0.0,
+                reversal_impulse: stop_impulse,
                 kind: entry.kind,
             };
         }
@@ -197,12 +227,20 @@ impl WindowMotionTracker {
             let decay = (-dt * 6.0).exp();
             entry.vx *= decay;
             entry.vy *= decay;
+            entry.ax *= decay;
+            entry.ay *= decay;
             entry.shake_impulse *= (-dt * 4.5).exp();
             if entry.vx.abs() < 0.5 {
                 entry.vx = 0.0;
             }
             if entry.vy.abs() < 0.5 {
                 entry.vy = 0.0;
+            }
+            if entry.ax.abs() < 1.0 {
+                entry.ax = 0.0;
+            }
+            if entry.ay.abs() < 1.0 {
+                entry.ay = 0.0;
             }
             if entry.shake_impulse < 0.005 {
                 entry.shake_impulse = 0.0;
@@ -212,6 +250,8 @@ impl WindowMotionTracker {
             return WindowMotion {
                 vx: entry.vx,
                 vy: entry.vy,
+                ax: entry.ax,
+                ay: entry.ay,
                 shake_impulse: entry.shake_impulse,
                 reversal_impulse: 0.0,
                 kind: entry.kind,
@@ -225,28 +265,41 @@ impl WindowMotionTracker {
         let prev_vx = entry.vx;
         let prev_vy = entry.vy;
         let alpha = 1.0 - (-eff_dt * 14.0).exp();
+        let inst_ax = (inst_vx - prev_vx) / eff_dt;
+        let inst_ay = (inst_vy - prev_vy) / eff_dt;
         entry.vx += alpha * (inst_vx - entry.vx);
         entry.vy += alpha * (inst_vy - entry.vy);
+        entry.ax += alpha * (inst_ax - entry.ax);
+        entry.ay += alpha * (inst_ay - entry.ay);
 
         entry.shake_impulse *= (-eff_dt * 3.0).exp();
         let norm_prev_speed = prev_vx.hypot(prev_vy) / scale;
         let norm_inst_speed = inst_vx.hypot(inst_vy) / scale;
         let dot = inst_vx * prev_vx + inst_vy * prev_vy;
         let norm_dv = (inst_vx - prev_vx).hypot(inst_vy - prev_vy) / scale;
+        let norm_vy = inst_vy / scale;
 
         let is_reversal = dot < 0.0 && norm_prev_speed > 65.0 && norm_inst_speed > 65.0;
+        let is_fast_drop =
+            norm_vy > 750.0 && norm_vy > (inst_vx / scale).abs() * 1.5 && norm_dv > 600.0;
         if is_reversal {
             let reversal_boost = (norm_dv / 1100.0).clamp(0.18, 0.95);
             entry.shake_impulse = (entry.shake_impulse + reversal_boost).min(2.0);
-        } else if norm_dv > 900.0 {
-            let jerk_boost = ((norm_dv - 900.0) / 3000.0).clamp(0.0, 0.25);
-            entry.shake_impulse = (entry.shake_impulse + jerk_boost).min(2.0);
+        } else {
+            if norm_dv > 950.0 {
+                let jerk_boost = ((norm_dv - 950.0) / 1400.0).clamp(0.0, 0.52);
+                entry.shake_impulse = (entry.shake_impulse + jerk_boost).min(2.0);
+            }
+            if is_fast_drop {
+                let drop_boost = ((norm_vy - 750.0) / 900.0).clamp(0.0, 0.48);
+                entry.shake_impulse = (entry.shake_impulse + drop_boost).min(2.0);
+            }
         }
 
         let mut reversal_impulse = 0.0_f32;
         if entry.shake_impulse >= 0.40
             && entry.shed_cooldown <= 0.0
-            && (is_reversal || norm_dv > 750.0)
+            && (is_reversal || is_fast_drop || norm_dv > 1100.0)
         {
             reversal_impulse = (entry.shake_impulse * 0.65).clamp(0.35, 1.0);
             entry.shed_cooldown = 0.24;
@@ -265,6 +318,8 @@ impl WindowMotionTracker {
         WindowMotion {
             vx: entry.vx,
             vy: entry.vy,
+            ax: entry.ax,
+            ay: entry.ay,
             shake_impulse: entry.shake_impulse,
             reversal_impulse,
             kind: entry.kind,
@@ -276,6 +331,8 @@ impl WindowMotionTracker {
         self.windows.get(&id).map(|entry| WindowMotion {
             vx: entry.vx,
             vy: entry.vy,
+            ax: entry.ax,
+            ay: entry.ay,
             shake_impulse: entry.shake_impulse,
             reversal_impulse: 0.0,
             kind: entry.kind,
@@ -840,10 +897,14 @@ impl CascadeEngine {
                 }
 
                 let s = clump.scale;
-                let target_vx = wind.sample_vx(t_now, clump.x, clump.y, DepthLayer::Mid) * s;
+                let heaviness = ((clump.mass as f32 / 16.0).sqrt()).clamp(0.62, 1.32);
+                let flutter =
+                    (1.0 - heaviness).max(0.0) * (t_now * 4.2 + clump.angle_rad).sin() * 24.0 * s;
+                let target_vx =
+                    wind.sample_vx(t_now, clump.x, clump.y, DepthLayer::Mid) * s + flutter;
                 clump.vx += (target_vx - clump.vx) * drag_blend;
-                clump.vy = (clump.vy + CASCADE_GRAVITY_PX_PER_SEC2 * s * sub_dt)
-                    .min(CASCADE_MAX_FALL_SPEED * s);
+                clump.vy = (clump.vy + CASCADE_GRAVITY_PX_PER_SEC2 * heaviness * s * sub_dt)
+                    .min(CASCADE_MAX_FALL_SPEED * (0.52 + 0.48 * heaviness) * s);
 
                 let prev_x = clump.x;
                 let prev_y = clump.y;
@@ -863,9 +924,13 @@ impl CascadeEngine {
                         if step_trails_emitted < 16
                             && let Some(sink) = trail_sink.as_mut()
                         {
-                            let sprite = if (step_trails_emitted & 1) == 0 { 0 } else { 6 };
-                            let trail_r = (clump.radius * sink.rng.range_f32(0.34, 0.50))
-                                .clamp(1.6 * s, 3.8 * s);
+                            let sprite = if step_trails_emitted.is_multiple_of(2) {
+                                0
+                            } else {
+                                6
+                            };
+                            let trail_r = (clump.radius * sink.rng.range_f32(0.24, 0.36))
+                                .clamp(1.1 * s, 2.0 * s);
                             sink.puffs.push(ClumpTrailPuff {
                                 x: new_x - clump.vx.clamp(-200.0 * s, 200.0 * s) * 0.015
                                     + sink.rng.range_f32(-2.5, 2.5) * s,
@@ -875,7 +940,7 @@ impl CascadeEngine {
                                 vy: clump.vy * 0.18 + sink.rng.range_f32(-8.0, 14.0) * s,
                                 radius: trail_r,
                                 sprite,
-                                alpha: 175,
+                                alpha: 190,
                                 ttl: sink.rng.range_f32(0.26, 0.44),
                             });
                             step_trails_emitted += 1;
@@ -934,7 +999,7 @@ impl CascadeEngine {
         let stretch = rng.range_f32(0.88, 1.45);
         let alpha = (205.0 + rng.range_f32(0.0, 45.0)).round() as u8;
         let sprite = CLUMP_SPRITES[rng.range_usize(CLUMP_SPRITES.len())];
-        let trail_remaining = if mass >= 18 { 0.42 } else { 0.0 };
+        let trail_remaining = if mass >= 12 { 0.48 } else { 0.0 };
 
         self.clumps.push(ActiveClump {
             x: pos.0,
@@ -1510,5 +1575,73 @@ mod tests {
 
         assert_eq!(engine.total_active_mass(), display_b_mass_before);
         assert_eq!(engine.culled_overflow_mass(), closed_mass);
+    }
+
+    #[test]
+    fn fast_downward_drag_and_sudden_stop_trigger_inertial_shed_impulse() {
+        let mut tracker = WindowMotionTracker::new();
+        let id = WindowId(501);
+        let dt = 1.0 / 60.0;
+        let _ = tracker.update(id, Rect::new(200, 120, 600, 420), dt);
+
+        // Slow downward pull should not trigger shake/drop impulse.
+        let slow = tracker.update(id, Rect::new(200, 122, 600, 422), dt);
+        assert_eq!(slow.kind, MotionKind::GentleDrag);
+        assert_eq!(slow.reversal_impulse, 0.0);
+
+        // Rapid downward acceleration (>340 px/s) builds shake_impulse & reversal_impulse.
+        let fast_drop = tracker.update(id, Rect::new(200, 152, 600, 452), dt);
+        assert!(fast_drop.ay > 0.0);
+        assert!(
+            fast_drop.reversal_impulse > 0.0,
+            "expected rapid downward pull to trigger inertial drop impulse, got {fast_drop:?}"
+        );
+
+        // Wait cooldown, drag briskly horizontally, then stop abruptly -> deceleration impulse.
+        let mut horiz = WindowMotionTracker::new();
+        let hid = WindowId(502);
+        let mut rect = Rect::new(100, 200, 500, 500);
+        let _ = horiz.update(hid, rect, dt);
+        for _ in 0..8 {
+            rect = Rect::new(rect.left + 12, rect.top, rect.right + 12, rect.bottom);
+            let _ = horiz.update(hid, rect, dt);
+        }
+        // Let cooldown expire while maintaining brisk speed (~480 px/s).
+        for _ in 0..15 {
+            rect = Rect::new(rect.left + 8, rect.top, rect.right + 8, rect.bottom);
+            let _ = horiz.update(hid, rect, dt);
+        }
+        let stopped = horiz.update(hid, rect, dt);
+        assert_eq!(stopped.kind, MotionKind::Stationary);
+        assert!(
+            stopped.reversal_impulse > 0.0,
+            "expected sudden stop from brisk horizontal drag to shed inertial snow, got {stopped:?}"
+        );
+    }
+
+    #[test]
+    fn lighter_clumps_fall_slower_than_heavy_clumps_under_same_gravity() {
+        let mut rng_light = SplitMix64::new(0xA117_0001);
+        let mut rng_heavy = SplitMix64::new(0xA117_0002);
+        let mut light_engine = CascadeEngine::new();
+        let mut heavy_engine = CascadeEngine::new();
+        light_engine.push_clump_scaled((200.0, 100.0), 6, (0.0, 0.0), 1.0, &mut rng_light);
+        heavy_engine.push_clump_scaled((200.0, 100.0), 42, (0.0, 0.0), 1.0, &mut rng_heavy);
+
+        let wind = WindField::new(0.0);
+        let monitors = [Rect::new(0, 0, 1920, 1080)];
+        for step in 0..30 {
+            let t = (step as f32) * (1.0 / 30.0);
+            light_engine.step(1.0 / 30.0, t, &wind, &monitors, &[], |_, _, _| {});
+            heavy_engine.step(1.0 / 30.0, t, &wind, &monitors, &[], |_, _, _| {});
+        }
+        assert_eq!(light_engine.clumps.len(), 1);
+        assert_eq!(heavy_engine.clumps.len(), 1);
+        assert!(
+            heavy_engine.clumps[0].y > light_engine.clumps[0].y + 20.0,
+            "expected heavier snow drop to fall faster than light drop: heavy_y={}, light_y={}",
+            heavy_engine.clumps[0].y,
+            light_engine.clumps[0].y
+        );
     }
 }

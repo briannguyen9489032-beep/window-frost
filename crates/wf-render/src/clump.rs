@@ -5,9 +5,37 @@ use crate::sprites::{SPRITE_COUNT, sample_sprite_bilinear, shared_sprites};
 use wf_core::{BgraTarget, CascadeClump};
 
 const COLOR_CENTER: [f64; 3] = [255.0, 255.0, 255.0];
-const COLOR_UPPER_ICE: [f64; 3] = [222.0, 236.0, 252.0];
-const COLOR_UNDERSIDE_ICE: [f64; 3] = [138.0, 176.0, 220.0];
-const COLOR_OUTER_SLATE: [f64; 3] = [88.0, 122.0, 166.0];
+const COLOR_UPPER_ICE: [f64; 3] = [246.0, 250.0, 255.0];
+const COLOR_UNDERSIDE_ICE: [f64; 3] = [170.0, 204.0, 238.0];
+const COLOR_OUTER_SHADOW: [f64; 3] = [96.0, 134.0, 186.0];
+
+#[inline]
+fn clump_grid_hash(seed: u64, gx: i64, gy: i64) -> f64 {
+    let mut z = seed
+        ^ (gx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (gy as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    ((z & 0xFFFF) as f64 / 65_535.0) * 2.0 - 1.0
+}
+
+#[inline]
+fn clump_value_noise(seed: u64, x: f64, y: f64) -> f64 {
+    let gx = x.floor() as i64;
+    let gy = y.floor() as i64;
+    let fx = x - (gx as f64);
+    let fy = y - (gy as f64);
+    let sx = fx * fx * (3.0 - 2.0 * fx);
+    let sy = fy * fy * (3.0 - 2.0 * fy);
+    let v00 = clump_grid_hash(seed, gx, gy);
+    let v10 = clump_grid_hash(seed, gx + 1, gy);
+    let v01 = clump_grid_hash(seed, gx, gy + 1);
+    let v11 = clump_grid_hash(seed, gx + 1, gy + 1);
+    let top = v00 + (v10 - v00) * sx;
+    let bot = v01 + (v11 - v01) * sx;
+    top + (bot - top) * sy
+}
 
 #[inline]
 fn lerp_rgb(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
@@ -115,15 +143,15 @@ pub fn draw_cascade_clump(clump: &CascadeClump, target: &mut BgraTarget<'_>) {
             let radial_lobe = 1.0 - (1.0 - lobe_mask) * d2.sqrt().clamp(0.0, 1.0);
             let sprite_a = sample_sprite_bilinear(sprite, u as f32, v as f32);
             let sprite_f = f64::from(sprite_a) / 255.0;
-            let radial_puff = (1.0 - d2).powf(1.35);
-            let edge_feather = (1.0 - d2 * d2).clamp(0.0, 1.0);
+            let radial_puff = (1.0 - d2).powf(1.25);
+            let edge_feather = (1.0 - d2 * d2).clamp(0.0, 1.0).powf(1.15);
             let mask_f =
-                ((sprite_f * 0.65 + radial_puff * 0.55).min(1.0) * edge_feather * radial_lobe)
+                ((sprite_f * 0.58 + radial_puff * 0.62).min(1.0) * edge_feather * radial_lobe)
                     .clamp(0.0, 1.0);
 
             let d = d2.sqrt().clamp(0.0, 1.0);
             let rim_band = (1.0 - ((d - 0.80).abs() / 0.20).clamp(0.0, 1.0))
-                * (0.22 + 0.34 * underside)
+                * (0.12 + 0.48 * underside)
                 * radial_lobe;
             let combined_f = mask_f.max(rim_band).clamp(0.0, 1.0);
 
@@ -132,11 +160,20 @@ pub fn draw_cascade_clump(clump: &CascadeClump, target: &mut BgraTarget<'_>) {
                 continue;
             }
 
-            let rim_t = d * d * (3.0 - 2.0 * d);
+            let fluff = clump_value_noise(
+                0xC10B ^ u64::from(clump.sprite),
+                nx * 4.5 + 8.0,
+                ny * 4.5 + 8.0,
+            );
+            let rim_t = (d * d * (3.0 - 2.0 * d)) * (0.76 + 0.24 * underside);
             let rim_rgb = lerp_rgb(COLOR_UPPER_ICE, COLOR_UNDERSIDE_ICE, underside);
-            let outer_t = ((d - 0.66) / 0.34).clamp(0.0, 1.0) * (0.35 + 0.65 * underside);
-            let edge_rgb = lerp_rgb(rim_rgb, COLOR_OUTER_SLATE, outer_t);
-            let rgb = lerp_rgb(COLOR_CENTER, edge_rgb, rim_t);
+            let outer_t = ((d - 0.56) / 0.36).clamp(0.0, 1.0) * (0.08 + 0.92 * underside);
+            let edge_rgb = lerp_rgb(rim_rgb, COLOR_OUTER_SHADOW, outer_t);
+            let mut rgb = lerp_rgb(COLOR_CENTER, edge_rgb, rim_t);
+            let fluff_amp = 9.0 * (1.0 - d * 0.6);
+            rgb[0] += fluff * fluff_amp;
+            rgb[1] += fluff * fluff_amp * 0.72;
+            rgb[2] += fluff * fluff_amp * 0.35;
 
             let r_u8 = rgb[0].round().clamp(0.0, 255.0) as u8;
             let g_u8 = rgb[1].round().clamp(0.0, 255.0) as u8;

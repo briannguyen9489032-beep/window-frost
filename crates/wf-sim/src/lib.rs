@@ -995,15 +995,35 @@ impl Simulation {
 
                             let cell_len = owner.cells.len();
                             if cell_len > 0 && !self.paused {
-                                let shed_budget =
-                                    ((dt * 18.0
-                                        * (inst_speed / (400.0 * mon_scale)).clamp(0.4, 2.0))
-                                    .round() as usize)
-                                        .clamp(1, MAX_GENTLE_SHED_COLS);
-                                let shed_prob = (0.018 * (dt * 30.0).clamp(0.5, 3.0)).min(0.08);
-                                let start_idx = self.rng.range_usize(cell_len);
+                                let norm_speed = inst_speed / mon_scale;
+                                let norm_accel = motion.ax.hypot(motion.ay) / mon_scale;
+                                let is_slow_smooth = norm_speed < 180.0 && norm_accel < 600.0;
+                                let speed_factor = (norm_speed / 400.0).clamp(0.25, 2.0);
+                                let shed_budget = if is_slow_smooth {
+                                    1
+                                } else {
+                                    ((dt * 18.0 * speed_factor).round() as usize)
+                                        .clamp(1, MAX_GENTLE_SHED_COLS)
+                                };
+                                let shed_prob = if is_slow_smooth {
+                                    (0.008 * (dt * 30.0).clamp(0.5, 2.0)).min(0.03)
+                                } else {
+                                    (0.018 * (dt * 30.0).clamp(0.5, 3.0)).min(0.08)
+                                };
+                                // Bias shedding slightly toward the trailing edge opposite window velocity.
+                                let rand_start = self.rng.range_usize(cell_len);
+                                let start_idx = if dx > 2 && cell_len > 8 {
+                                    (rand_start / 3).min(cell_len - 1)
+                                } else if dx < -2 && cell_len > 8 {
+                                    ((cell_len * 2) / 3 + (rand_start % (cell_len / 3).max(1)))
+                                        % cell_len
+                                } else {
+                                    rand_start
+                                };
                                 let mut shed_cols = 0usize;
-                                let opp_vx = (-(dx as f32 / dt) * 0.08).clamp(-45.0, 45.0);
+                                let inertia_scale =
+                                    (0.08 + (norm_accel / 4500.0).clamp(0.0, 0.14)).min(0.22);
+                                let opp_vx = (-(dx as f32 / dt) * inertia_scale).clamp(-70.0, 70.0);
                                 let opp_vy = (-(dy as f32 / dt) * 0.05).clamp(-30.0, 30.0);
                                 let ttl = self.config.detach_ttl_secs;
                                 let max_ttl = ttl.max(0.05);
@@ -1018,19 +1038,40 @@ impl Simulation {
                                         let sprite =
                                             if shed_cols.is_multiple_of(2) { 0 } else { 6 };
                                         shed_cols += 1;
+                                        let vy = if dy > 0 {
+                                            (opp_vy + self.rng.range_f32(2.0, 16.0)).max(0.5)
+                                        } else {
+                                            (opp_vy + self.rng.range_f32(8.0, 26.0)).max(2.0)
+                                        };
+                                        let radius = if is_slow_smooth {
+                                            self.rng.range_f32(2.2, 3.0) * mon_scale
+                                        } else {
+                                            self.rng.range_f32(2.4, 3.8) * mon_scale
+                                        };
+                                        let alpha = if is_slow_smooth { 180 } else { 215 };
                                         self.detached.push(DetachedFlake {
                                             x: surface.rect.left as f32 + idx as f32,
                                             y: surface.rect.top as f32
                                                 - self.rng.range_f32(0.0, 2.5),
                                             vx: opp_vx + self.rng.range_f32(-14.0, 14.0),
-                                            vy: (opp_vy + self.rng.range_f32(8.0, 26.0)).max(2.0),
-                                            radius: self.rng.range_f32(2.2, 3.6) * mon_scale,
+                                            vy,
+                                            radius,
                                             sprite,
-                                            alpha: 215,
+                                            alpha,
                                             ttl,
                                             max_ttl,
                                         });
                                     }
+                                }
+                                if norm_speed >= 500.0 && norm_accel >= 900.0 {
+                                    let _ = self.cascade.spawn_from_shake_scaled(
+                                        (surface.rect.top, surface.rect.left),
+                                        &mut owner.cells,
+                                        0.10,
+                                        (motion.vx * 0.45, motion.vy * 0.2),
+                                        surf_scale,
+                                        &mut self.rng,
+                                    );
                                 }
                             }
 
@@ -1179,6 +1220,37 @@ impl Simulation {
                         owner.anchor_top = owner.rect.top;
                     }
                     owner.moving = false;
+                    if self.config.auto_spawn
+                        && !self.paused
+                        && motion.reversal_impulse > 0.0
+                        && !owner.cells.is_empty()
+                    {
+                        let mon_scale = resolve_scale_for_point(
+                            &self.monitor_scales,
+                            self.display_scale,
+                            surface.rect.left as f32,
+                            surface.rect.top as f32,
+                        );
+                        let shed_count = self.cascade.spawn_from_shake_scaled(
+                            (surface.rect.top, surface.rect.left),
+                            &mut owner.cells,
+                            motion.reversal_impulse * 0.55,
+                            (motion.vx, motion.vy),
+                            mon_scale,
+                            &mut self.rng,
+                        );
+                        if shed_count > 0 {
+                            relax_exposed_window(
+                                owner,
+                                owner.cells.len() / 2,
+                                0,
+                                owner.cells.len(),
+                                owner.cells.len(),
+                                2,
+                                true,
+                            );
+                        }
+                    }
                 }
             } else {
                 self.owners.insert(
