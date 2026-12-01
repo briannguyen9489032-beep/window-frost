@@ -16,7 +16,9 @@ pub use frame::{
     sculpted_drift_crest_height, smoothed_drift_height,
 };
 pub use scene::{CursorSample, CursorSource, Edge, Scene, SurfaceKind, WindowSurface};
-pub use update::{APP_VERSION, SemVer, UpdateStatus};
+pub use update::{
+    APP_VERSION, SemVer, UpdateStatus, parse_sha256_checksum, release_asset_urls, sha256_hex,
+};
 
 /// Half-open rectangle `[left, right) x [top, bottom)` in signed physical screen pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

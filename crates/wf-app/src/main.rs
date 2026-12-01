@@ -3,7 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::ops::ControlFlow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use wf_core::{AppConfig, Command, CursorSource, Frame, HostAction, Rect, SceneSource};
@@ -12,7 +12,8 @@ use wf_sim::Simulation;
 use wf_win32::{
     ConfigStore, DesktopTracker, OverlayPresenter, PowerState, SettingsWindow, SingleInstanceGuard,
     StartupEntry, TrayCommand, TrayHost, UpdateCheckEvent, UpdateCheckKind, UpdateCheckOutcome,
-    UpdateChecker, Win32CursorSource,
+    UpdateChecker, UpdateInstallOutcome, UpdateInstaller, UpdatePrompt, UpdatePromptOutcome,
+    Win32CursorSource,
 };
 
 const SIM_DT_SECS: f32 = 1.0 / 60.0;
@@ -23,7 +24,7 @@ const PAUSED_WAIT_INTERVAL: Duration = Duration::from_millis(250);
 const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 const CONFIG_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const POWER_POLL_INTERVAL: Duration = Duration::from_secs(5);
-const AUTO_UPDATE_INITIAL_DELAY: Duration = Duration::from_secs(5);
+const AUTO_UPDATE_INITIAL_DELAY: Duration = Duration::from_secs(2);
 const AUTO_UPDATE_POLL_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_CATCHUP: Duration = Duration::from_millis(100);
 const MAX_CONSECUTIVE_PRESENT_ERRORS: u32 = 60;
@@ -552,6 +553,9 @@ trait CommandHost {
     fn open_release_page(&mut self) -> Result<(), String>;
     fn notify_release_page_error(&mut self, err: &str);
     fn request_update_check(&mut self, kind: UpdateCheckKind);
+    fn show_update_install_prompt(&mut self, tag: &str) -> bool;
+    fn show_update_error_prompt(&mut self, tag: &str, err: &str) -> bool;
+    fn start_update_install(&mut self, tag: &str) -> bool;
     fn set_tray_available_update(&mut self, tag: Option<&str>);
     fn show_tray_notification(&mut self, title: &str, body: &str, open_releases_on_click: bool);
     fn set_startup_enabled(&mut self, enabled: bool) -> Result<(), String>;
@@ -562,6 +566,8 @@ struct Win32CommandHost<'a> {
     tray: &'a mut TrayHost,
     settings: &'a mut SettingsWindow,
     update_checker: &'a mut UpdateChecker,
+    update_prompt: &'a mut UpdatePrompt,
+    update_installer: &'a mut UpdateInstaller,
     exe_path: Option<&'a Path>,
 }
 
@@ -596,6 +602,23 @@ impl CommandHost for Win32CommandHost<'_> {
 
     fn request_update_check(&mut self, kind: UpdateCheckKind) {
         let _ = self.update_checker.start_check(kind);
+    }
+
+    fn show_update_install_prompt(&mut self, tag: &str) -> bool {
+        self.update_prompt
+            .show_install_prompt(tag, wf_core::APP_VERSION)
+    }
+
+    fn show_update_error_prompt(&mut self, tag: &str, err: &str) -> bool {
+        self.update_prompt.show_error_fallback_prompt(tag, err)
+    }
+
+    fn start_update_install(&mut self, tag: &str) -> bool {
+        let Some(exe) = self.exe_path else {
+            return false;
+        };
+        self.update_installer
+            .start_install(tag.to_string(), exe.to_path_buf())
     }
 
     fn set_tray_available_update(&mut self, tag: Option<&str>) {
@@ -656,9 +679,10 @@ fn handle_update_check_event<H: CommandHost>(
                 || update_state.notified_tag.as_deref() != Some(tag.as_str());
             if should_notify {
                 let body = format!(
-                    "Version {tag} is available (installed: v{}). Click to open GitHub Releases.",
+                    "Version {tag} is available (installed: v{}). Confirm the prompt or click to open GitHub Releases.",
                     wf_core::APP_VERSION
                 );
+                let _ = host.show_update_install_prompt(&tag);
                 host.show_tray_notification("Window Frost Update Available", &body, true);
                 update_state.notified_tag = Some(tag);
             }
@@ -678,6 +702,40 @@ fn handle_update_check_event<H: CommandHost>(
                 let body = format!("Could not check GitHub Releases ({err}).");
                 host.show_tray_notification("Update Check Failed", &body, false);
             }
+        }
+    }
+}
+
+fn handle_update_prompt_outcome<H: CommandHost>(outcome: UpdatePromptOutcome, host: &mut H) {
+    match outcome {
+        UpdatePromptOutcome::InstallAccepted { tag } => {
+            let body = format!("Downloading {tag} and verifying SHA-256 checksum...");
+            host.show_tray_notification("Updating Window Frost", &body, false);
+            if !host.start_update_install(&tag) {
+                let _ =
+                    host.show_update_error_prompt(&tag, "could not locate running executable path");
+            }
+        }
+        UpdatePromptOutcome::InstallDeclined { .. } | UpdatePromptOutcome::OpenReleasesDeclined => {
+        }
+        UpdatePromptOutcome::OpenReleasesAccepted => {
+            if let Err(err) = host.open_release_page() {
+                eprintln!("window-frost: failed to open release page: {err}");
+                host.notify_release_page_error(&err);
+            }
+        }
+    }
+}
+
+fn handle_update_install_outcome<H: CommandHost>(
+    outcome: UpdateInstallOutcome,
+    host: &mut H,
+) -> Option<PathBuf> {
+    match outcome {
+        UpdateInstallOutcome::ReadyToRelaunch { exe_path, .. } => Some(exe_path),
+        UpdateInstallOutcome::Failed { tag, error } => {
+            let _ = host.show_update_error_prompt(&tag, &error);
+            None
         }
     }
 }
@@ -882,10 +940,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("Per-Monitor DPI awareness initialization failed".into());
     }
 
-    let Some(_instance_guard) = SingleInstanceGuard::acquire("Local\\WindowFrostSingleInstance")?
+    let Some(instance_guard) = SingleInstanceGuard::acquire("Local\\WindowFrostSingleInstance")?
     else {
         return Ok(());
     };
+    let mut instance_guard = Some(instance_guard);
 
     let config_store = ConfigStore::new();
     let mut config = config_store.load();
@@ -905,7 +964,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut cursor_source = Win32CursorSource::new();
     let mut cursor_sampler = CursorSamplerState::default();
     let mut update_checker = UpdateChecker::new();
+    let mut update_prompt = UpdatePrompt::new();
+    let mut update_installer = UpdateInstaller::new();
     let exe_path = std::env::current_exe().ok();
+    if let Some(ref path) = exe_path {
+        wf_win32::cleanup_previous_exe(path);
+    }
+    let mut relaunch_exe: Option<PathBuf> = None;
     let mut rasterizer = SoftwareRasterizer::new();
 
     let initial_scene = tracker.snapshot()?;
@@ -937,6 +1002,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             tray: &mut tray,
             settings: &mut settings,
             update_checker: &mut update_checker,
+            update_prompt: &mut update_prompt,
+            update_installer: &mut update_installer,
             exe_path: exe_path.as_deref(),
         };
         let mut ctx = DispatchContext {
@@ -984,6 +1051,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 tray: &mut tray,
                 settings: &mut settings,
                 update_checker: &mut update_checker,
+                update_prompt: &mut update_prompt,
+                update_installer: &mut update_installer,
                 exe_path: exe_path.as_deref(),
             };
             let mut ctx = DispatchContext {
@@ -998,8 +1067,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(update_event) = ctx.host.update_checker.poll() {
                 handle_update_check_event(update_event, &mut update_state, ctx.host);
             }
+            if let Some(prompt_outcome) = ctx.host.update_prompt.poll() {
+                handle_update_prompt_outcome(prompt_outcome, ctx.host);
+            }
+            if let Some(install_outcome) = ctx.host.update_installer.poll()
+                && let Some(path) = handle_update_install_outcome(install_outcome, ctx.host)
+            {
+                relaunch_exe = Some(path);
+                break 'main_loop;
+            }
             if update_state.due_auto_check(loop_start, ctx.sim.config().auto_update_check_enabled)
                 && !ctx.host.update_checker.is_in_flight()
+                && !ctx.host.update_prompt.is_open()
+                && !ctx.host.update_installer.is_in_flight()
                 && ctx
                     .host
                     .update_checker
@@ -1167,6 +1247,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     if config_saver.is_dirty() {
         config_saver.flush_now(|| config_store.save(&sim.config()));
+    }
+    if let Some(new_exe) = relaunch_exe {
+        drop(tray);
+        drop(settings);
+        drop(presenter);
+        drop(tracker);
+        drop(instance_guard.take());
+        let _ = std::process::Command::new(new_exe).spawn();
     }
     Ok(())
 }
@@ -1676,6 +1764,10 @@ mod tests {
         release_page_error: Option<&'static str>,
         release_page_errors: Vec<String>,
         requested_update_checks: Vec<UpdateCheckKind>,
+        update_install_prompts: Vec<String>,
+        update_error_prompts: Vec<(String, String)>,
+        started_update_installs: Vec<String>,
+        start_install_result: bool,
         tray_available_updates: Vec<Option<String>>,
         tray_notifications: Vec<(String, String, bool)>,
         startup_calls: Vec<bool>,
@@ -1694,6 +1786,10 @@ mod tests {
                 release_page_error: None,
                 release_page_errors: Vec::new(),
                 requested_update_checks: Vec::new(),
+                update_install_prompts: Vec::new(),
+                update_error_prompts: Vec::new(),
+                started_update_installs: Vec::new(),
+                start_install_result: true,
                 tray_available_updates: Vec::new(),
                 tray_notifications: Vec::new(),
                 startup_calls: Vec::new(),
@@ -1734,6 +1830,22 @@ mod tests {
 
         fn request_update_check(&mut self, kind: UpdateCheckKind) {
             self.requested_update_checks.push(kind);
+        }
+
+        fn show_update_install_prompt(&mut self, tag: &str) -> bool {
+            self.update_install_prompts.push(tag.to_string());
+            true
+        }
+
+        fn show_update_error_prompt(&mut self, tag: &str, err: &str) -> bool {
+            self.update_error_prompts
+                .push((tag.to_string(), err.to_string()));
+            true
+        }
+
+        fn start_update_install(&mut self, tag: &str) -> bool {
+            self.started_update_installs.push(tag.to_string());
+            self.start_install_result
         }
 
         fn set_tray_available_update(&mut self, tag: Option<&str>) {
@@ -3217,7 +3329,7 @@ mod tests {
         assert!(host.tray_notifications.is_empty());
         assert_eq!(host.tray_available_updates, vec![None]);
 
-        // First automatic detection of v0.9.0 shows one clickable release toast.
+        // First automatic detection of v0.9.0 shows one clickable release toast AND interactive prompt.
         handle_update_check_event(
             UpdateCheckEvent {
                 kind: UpdateCheckKind::Automatic,
@@ -3228,11 +3340,12 @@ mod tests {
             &mut poll_state,
             &mut host,
         );
+        assert_eq!(host.update_install_prompts, vec!["v0.9.0".to_string()]);
         assert_eq!(host.tray_notifications.len(), 1);
         assert!(host.tray_notifications[0].2);
         assert!(host.tray_notifications[0].1.contains("v0.9.0"));
 
-        // Second automatic detection of the exact same tag suppresses duplicate toast spam.
+        // Second automatic detection of the exact same tag suppresses duplicate toast/prompt spam.
         handle_update_check_event(
             UpdateCheckEvent {
                 kind: UpdateCheckKind::Automatic,
@@ -3243,6 +3356,7 @@ mod tests {
             &mut poll_state,
             &mut host,
         );
+        assert_eq!(host.update_install_prompts.len(), 1);
         assert_eq!(host.tray_notifications.len(), 1);
     }
 
@@ -3275,5 +3389,60 @@ mod tests {
         assert_eq!(host.tray_notifications[1].0, "Update Check Failed");
         assert!(host.tray_notifications[1].1.contains("timed out"));
         assert!(!host.tray_notifications[1].2);
+    }
+
+    #[test]
+    fn update_prompt_accept_starts_install_and_decline_is_noop() {
+        let mut host = MockCommandHost::new();
+        handle_update_prompt_outcome(
+            UpdatePromptOutcome::InstallDeclined {
+                tag: "v0.9.0".to_string(),
+            },
+            &mut host,
+        );
+        assert!(host.started_update_installs.is_empty());
+        assert!(host.tray_notifications.is_empty());
+
+        handle_update_prompt_outcome(
+            UpdatePromptOutcome::InstallAccepted {
+                tag: "v0.9.0".to_string(),
+            },
+            &mut host,
+        );
+        assert_eq!(host.started_update_installs, vec!["v0.9.0".to_string()]);
+        assert_eq!(host.tray_notifications.len(), 1);
+        assert_eq!(host.tray_notifications[0].0, "Updating Window Frost");
+        assert!(host.update_error_prompts.is_empty());
+
+        handle_update_prompt_outcome(UpdatePromptOutcome::OpenReleasesAccepted, &mut host);
+        assert_eq!(host.release_page_opens, 1);
+    }
+
+    #[test]
+    fn update_install_ready_returns_relaunch_path_and_failure_offers_releases_fallback() {
+        let mut host = MockCommandHost::new();
+        let target_exe = PathBuf::from("C:\\Apps\\window-frost.exe");
+        let relaunch = handle_update_install_outcome(
+            UpdateInstallOutcome::ReadyToRelaunch {
+                exe_path: target_exe.clone(),
+                tag: "v0.9.0".to_string(),
+            },
+            &mut host,
+        );
+        assert_eq!(relaunch, Some(target_exe));
+        assert!(host.update_error_prompts.is_empty());
+
+        let none_path = handle_update_install_outcome(
+            UpdateInstallOutcome::Failed {
+                tag: "v0.9.0".to_string(),
+                error: "checksum mismatch".to_string(),
+            },
+            &mut host,
+        );
+        assert_eq!(none_path, None);
+        assert_eq!(
+            host.update_error_prompts,
+            vec![("v0.9.0".to_string(), "checksum mismatch".to_string())]
+        );
     }
 }
