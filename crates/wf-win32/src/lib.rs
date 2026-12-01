@@ -30,7 +30,10 @@ pub use settings::SettingsWindow;
 pub use startup::{StartupEntry, format_startup_command};
 pub use tracker::DesktopTracker;
 pub use tray::{TrayCommand, TrayHost};
-pub use update::{UpdateCheckEvent, UpdateCheckKind, UpdateCheckOutcome, UpdateChecker};
+pub use update::{
+    UpdateCheckEvent, UpdateCheckKind, UpdateCheckOutcome, UpdateChecker, UpdateInstallOutcome,
+    UpdateInstaller, UpdatePrompt, UpdatePromptOutcome, cleanup_previous_exe,
+};
 
 /// Drains queued Win32 messages (routing modeless dialog keyboard navigation to
 /// `dialog_hwnd` when provided) and sleeps until `deadline` or new input arrives.
