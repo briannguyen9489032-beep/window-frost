@@ -27,9 +27,9 @@ fn icicle_facet_colors(theme: WinterTheme, shadow_t: f64, tip_glint: f64) -> ([f
     match theme {
         WinterTheme::ClassicFrost => (
             [
-                212.0 - 84.0 * shadow_t,
-                236.0 - 54.0 * shadow_t,
-                254.0 - 24.0 * shadow_t,
+                224.0 - 58.0 * shadow_t,
+                242.0 - 38.0 * shadow_t,
+                255.0 - 16.0 * shadow_t,
             ],
             [255.0, 255.0, 255.0],
         ),

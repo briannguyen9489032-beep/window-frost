@@ -2010,18 +2010,18 @@ impl Simulation {
                                     ^ (hit_x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
                                     ^ u64::from(self.sim_time.to_bits()),
                             );
-                            if (h & 7) == 0 {
-                                let ttl = 0.24 + hash_unit_f32(h ^ 4) * 0.18;
+                            if (h & 15) == 0 {
+                                let ttl = 0.16 + hash_unit_f32(h ^ 4) * 0.12;
                                 self.detached.push(DetachedFlake {
                                     x: hit_x as f32
                                         + (hash_unit_f32(h ^ 5) - 0.5) * 2.0 * hit_scale,
                                     y: (ledge_y - i32::from(col_h)) as f32 - 1.0,
                                     vx: wind_vx_hint * 0.35
                                         + (hash_unit_f32(h ^ 1) * 2.0 - 1.0) * 14.0 * hit_scale,
-                                    vy: -(16.0 + hash_unit_f32(h ^ 2) * 18.0) * hit_scale,
-                                    radius: (2.25 + hash_unit_f32(h ^ 3) * 0.65) * hit_scale,
+                                    vy: -(10.0 + hash_unit_f32(h ^ 2) * 14.0) * hit_scale,
+                                    radius: (1.15 + hash_unit_f32(h ^ 3) * 0.55) * hit_scale,
                                     sprite: 0,
-                                    alpha: 85 + ((h >> 8) & 31) as u8,
+                                    alpha: 135 + ((h >> 8) & 31) as u8,
                                     ttl,
                                     max_ttl: ttl,
                                 });
@@ -2219,13 +2219,13 @@ impl Simulation {
         let vx = self.rng.range_f32(-10.0, 10.0);
         let sway_phase = self.rng.range_f32(0.0, std::f32::consts::TAU);
         let sway_amp = self.rng.range_f32(6.0, 18.0) * profile.wind_sensitivity;
-        const NEAR_SPRITES: [u8; 8] = [0, 0, 5, 6, 0, 5, 6, 5];
-        const MID_SPRITES: [u8; 8] = [0, 6, 4, 3, 0, 7, 1, 2];
+        const NEAR_SPRITES: [u8; 8] = [0, 0, 0, 6, 0, 0, 6, 5];
+        const MID_SPRITES: [u8; 16] = [0, 0, 6, 3, 0, 0, 6, 3, 0, 6, 0, 3, 0, 4, 7, 1];
         const FAR_SPRITES: [u8; 4] = [0, 3, 0, 6];
         let sprite_roll = self.rng.next_u64();
         let sprite = match depth {
             DepthLayer::Near => NEAR_SPRITES[(sprite_roll & 7) as usize],
-            DepthLayer::Mid => MID_SPRITES[(sprite_roll & 7) as usize],
+            DepthLayer::Mid => MID_SPRITES[(sprite_roll & 15) as usize],
             DepthLayer::Far => FAR_SPRITES[(sprite_roll & 3) as usize],
         };
         let raw_alpha = profile.sample_alpha(self.rng.next_f32());
@@ -2237,7 +2237,7 @@ impl Simulation {
         let rotation_rad = self.rng.range_f32(0.0, std::f32::consts::TAU);
         let mut rot_speed = self.rng.range_f32(-0.9, 0.9);
         let flutter_phase = self.rng.range_f32(0.0, std::f32::consts::TAU);
-        if depth == DepthLayer::Mid && matches!(sprite, 4 | 7) && ((sprite_roll >> 3) & 7) == 0 {
+        if depth == DepthLayer::Mid && matches!(sprite, 4 | 7) && ((sprite_roll >> 4) & 3) == 0 {
             let hero_scale = 2.80 + (((sprite_roll >> 7) & 7) as f32) * 0.22;
             base_radius *= hero_scale;
             radius *= hero_scale;
@@ -2527,15 +2527,15 @@ impl Simulation {
                     let wy = (owner.rect.top - i32::from(h_col)) as f32 - 1.0;
                     let mon_scale =
                         resolve_scale_for_point(&self.monitor_scales, self.display_scale, wx, wy);
-                    let ttl = 0.34 + hash_unit_f32(h ^ 14) * 0.24;
+                    let ttl = 0.20 + hash_unit_f32(h ^ 14) * 0.16;
                     self.detached.push(DetachedFlake {
                         x: wx,
                         y: wy,
                         vx: w.signum() * (58.0 + hash_unit_f32(h ^ 11) * 68.0) * mon_scale,
-                        vy: -(10.0 + hash_unit_f32(h ^ 12) * 20.0) * mon_scale,
-                        radius: (2.25 + hash_unit_f32(h ^ 13) * 0.65) * mon_scale,
+                        vy: -(8.0 + hash_unit_f32(h ^ 12) * 14.0) * mon_scale,
+                        radius: (1.2 + hash_unit_f32(h ^ 13) * 0.55) * mon_scale,
                         sprite: 0,
-                        alpha: 75 + ((h >> 16) & 47) as u8,
+                        alpha: 135 + ((h >> 16) & 39) as u8,
                         ttl,
                         max_ttl: ttl,
                     });
@@ -3053,19 +3053,19 @@ fn visible_crest_height_at(cells: &[u8], idx: usize, max_height: u8) -> u8 {
 
     let mut run_start = idx;
     let mut left_steps = 0usize;
-    while run_start > 0 && left_steps < 16 && cells[run_start - 1] > 0 {
+    while run_start > 0 && left_steps < 26 && cells[run_start - 1] > 0 {
         run_start -= 1;
         left_steps += 1;
     }
     let mut run_end = idx + 1;
     let mut right_steps = 0usize;
-    while run_end < cells.len() && right_steps < 16 && cells[run_end] > 0 {
+    while run_end < cells.len() && right_steps < 26 && cells[run_end] > 0 {
         run_end += 1;
         right_steps += 1;
     }
 
     // Evaluate the exact canonical sculpted crest contour over the local contiguous non-zero run
-    // in O(1) bounded work (`sculpted_drift_crest_height` only reads +/-7 neighbors and endpoints within 12px).
+    // in O(1) bounded work (`sculpted_drift_crest_height` only reads +/-7 neighbors and endpoints within 24px).
     let smoothed =
         wf_core::sculpted_drift_crest_height(&cells[run_start..run_end], idx - run_start);
     smoothed.round().clamp(0.0, f32::from(max_height)) as u8

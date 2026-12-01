@@ -7,9 +7,9 @@ use wf_core::{BgraTarget, DriftSegment, WinterTheme};
 
 const COLOR_CREST: [f64; 3] = [255.0, 255.0, 255.0]; // #FFFFFF
 const COLOR_UPPER: [f64; 3] = [254.0, 255.0, 255.0]; // #FEFFFF
-const COLOR_LOWER: [f64; 3] = [192.0, 218.0, 242.0]; // #C0DAF2
-const COLOR_BASE: [f64; 3] = [130.0, 162.0, 204.0]; // #82A2CC
-const COLOR_RIM: [f64; 3] = [166.0, 194.0, 226.0]; // #A6C2E2
+const COLOR_LOWER: [f64; 3] = [198.0, 222.0, 246.0]; // #C6DEF6
+const COLOR_BASE: [f64; 3] = [152.0, 182.0, 218.0]; // #98B6DA
+const COLOR_RIM: [f64; 3] = [184.0, 208.0, 236.0]; // #B8D0EC
 
 /// Minimum drift segment width in columns required to render a bezel overhang lip.
 pub const OVERHANG_MIN_SEGMENT_LEN: usize = 20;

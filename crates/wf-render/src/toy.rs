@@ -1264,10 +1264,10 @@ fn draw_shaded_snowball(canvas: &mut Canvas<'_, '_>, spec: &SnowballDrawSpec) {
                 } else {
                     let radial = r2.sqrt();
                     let theta = ny.atan2(nx) - spin_rad;
-                    let edge_bump = 0.022 * (theta * 5.0 + p1).sin()
-                        + 0.015 * (theta * 9.0 - p2).cos()
-                        + 0.009 * (theta * 13.0 + p3).sin();
-                    let eff_r = (1.0 + edge_bump).clamp(0.955, 1.038);
+                    let edge_bump = 0.011 * (theta * 5.0 + p1).sin()
+                        + 0.007 * (theta * 9.0 - p2).cos()
+                        + 0.004 * (theta * 13.0 + p3).sin();
+                    let eff_r = (1.0 + edge_bump).clamp(0.975, 1.025);
                     let cov = ((eff_r - radial) * min_r + 0.5).clamp(0.0, 1.0);
                     let nz = (eff_r * eff_r - r2).max(0.0).sqrt();
                     (cov, nz)
@@ -1283,27 +1283,27 @@ fn draw_shaded_snowball(canvas: &mut Canvas<'_, '_>, spec: &SnowballDrawSpec) {
                         sny * 10.5 + 16.0,
                     );
                     let grain = (broad_bump * 0.64 + fine_grain * 0.36).clamp(-1.0, 1.0);
-                    let ndotl = (base_ndotl + grain * 0.16).clamp(0.0, 1.0);
-                    let shade = (0.28 + 0.72 * ndotl).clamp(0.0, 1.0);
+                    let ndotl = (base_ndotl + grain * 0.06).clamp(0.0, 1.0);
+                    let shade = (0.34 + 0.66 * ndotl).clamp(0.0, 1.0);
                     let nz_f32 = nz as f32;
-                    let rim = if nz_f32 < 0.36 {
-                        (0.36 - nz_f32) / 0.36
+                    let rim = if nz_f32 < 0.32 {
+                        (0.32 - nz_f32) / 0.32
                     } else {
                         0.0
                     };
-                    let sparkle = if ndotl > 0.60 && fine_grain > 0.70 {
-                        14.0_f32
+                    let sparkle = if ndotl > 0.64 && fine_grain > 0.72 {
+                        10.0_f32
                     } else {
                         0.0_f32
                     };
 
-                    let r = (206.0 + 49.0 * shade - 24.0 * rim + grain * 11.0 + sparkle)
+                    let r = (214.0 + 41.0 * shade - 18.0 * rim + grain * 4.5 + sparkle)
                         .clamp(0.0, 255.0)
                         .round() as u8;
-                    let g = (221.0 + 34.0 * shade - 17.0 * rim + grain * 8.5 + sparkle)
+                    let g = (227.0 + 28.0 * shade - 13.0 * rim + grain * 3.5 + sparkle)
                         .clamp(0.0, 255.0)
                         .round() as u8;
-                    let b = (241.0 + 14.0 * shade - 6.0 * rim + grain * 4.0 + sparkle * 0.5)
+                    let b = (244.0 + 11.0 * shade - 5.0 * rim + grain * 1.5 + sparkle * 0.5)
                         .clamp(0.0, 255.0)
                         .round() as u8;
                     let src_a = ((cov as f32) * alpha_f32 * 255.0).clamp(0.0, 255.0).round() as u8;

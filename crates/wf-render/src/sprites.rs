@@ -528,7 +528,7 @@ fn fold_sixfold(dx: f32, dy: f32) -> (f32, f32, f32, f32) {
 fn build_soft_bokeh_orb() -> SpriteMask {
     let mut mask = [0u8; SPRITE_SIZE * SPRITE_SIZE];
     let center = 16.0f32;
-    let max_r = 14.5f32;
+    let max_r = 13.8f32;
     for y in 0..SPRITE_SIZE {
         for x in 0..SPRITE_SIZE {
             let dx = x as f32 + 0.5 - center;
@@ -538,7 +538,7 @@ fn build_soft_bokeh_orb() -> SpriteMask {
                 0.0
             } else {
                 let s = 1.0 - d * d;
-                s.powf(2.2) * 255.0
+                s.powf(1.85) * 255.0
             };
             mask[y * SPRITE_SIZE + x] = alpha.round() as u8;
         }
@@ -551,8 +551,8 @@ fn build_winter_crystal_star() -> SpriteMask {
     let center = 16.0f32;
     let max_r = 14.5f32;
     let chevrons = [
-        (4.6f32, 0.0f32, 7.0f32, 2.7f32, 0.44f32),
-        (8.4f32, 0.0f32, 10.5f32, 2.2f32, 0.38f32),
+        (4.6f32, 0.0f32, 7.0f32, 2.7f32, 0.34f32),
+        (8.4f32, 0.0f32, 10.5f32, 2.2f32, 0.29f32),
     ];
 
     for y in 0..SPRITE_SIZE {
@@ -566,17 +566,17 @@ fn build_winter_crystal_star() -> SpriteMask {
 
             let tip_fade = ((max_r - r) / 1.1).clamp(0.0, 1.0);
             let (arm_d, arm_t) = segment_dist(u, v, 0.0, 0.0, 13.4, 0.0);
-            let arm_hw = 0.62 - 0.22 * arm_t;
-            let arm = aa_coverage(arm_d, arm_hw, 0.62) * (1.0 - 0.12 * arm_t);
+            let arm_hw = 0.46 - 0.16 * arm_t;
+            let arm = aa_coverage(arm_d, arm_hw, 0.58) * (1.0 - 0.12 * arm_t);
 
             let mut chev_cov = 0.0f32;
             for &(ax, ay, bx, by, hw) in &chevrons {
                 let (d, t) = segment_dist(u, v, ax, ay, bx, by);
-                let c = aa_coverage(d, hw, 0.62) * (1.0 - 0.24 * t);
+                let c = aa_coverage(d, hw, 0.58) * (1.0 - 0.24 * t);
                 chev_cov = chev_cov.max(c);
             }
 
-            let core = (1.0 - r / 2.5).clamp(0.0, 1.0).powf(1.15);
+            let core = (1.0 - r / 2.2).clamp(0.0, 1.0).powf(1.2);
             let intensity = (arm.max(chev_cov).max(core) * tip_fade).clamp(0.0, 1.0);
             mask[y * SPRITE_SIZE + x] = (intensity * 255.0).round() as u8;
         }
@@ -610,7 +610,7 @@ fn build_hex_frost_crystal() -> SpriteMask {
 fn build_ice_sparkle_mote() -> SpriteMask {
     let mut mask = [0u8; SPRITE_SIZE * SPRITE_SIZE];
     let center = 16.0f32;
-    let max_r = 13.5f32;
+    let max_r = 10.8f32;
     for y in 0..SPRITE_SIZE {
         for x in 0..SPRITE_SIZE {
             let dx = x as f32 + 0.5 - center;
@@ -619,13 +619,10 @@ fn build_ice_sparkle_mote() -> SpriteMask {
             if r >= max_r {
                 continue;
             }
-            let radial = (1.0 - r / max_r).clamp(0.0, 1.0);
-            let core = (1.0 - r / 5.0).clamp(0.0, 1.0).powf(1.4);
-            let cross = ((dx.abs() / (r + 1.0)).powf(5.0) + (dy.abs() / (r + 1.0)).powf(5.0))
-                .clamp(0.0, 1.0)
-                * radial.powf(1.2)
-                * 0.6;
-            let intensity = (core + radial.powf(2.6) * 0.55 + cross).clamp(0.0, 1.0);
+            let d = (r / max_r).clamp(0.0, 1.0);
+            let core = (1.0 - r / 4.2).clamp(0.0, 1.0).powf(1.3);
+            let halo = (1.0 - d * d).powf(3.2) * 0.68;
+            let intensity = core.max(halo).clamp(0.0, 1.0);
             mask[y * SPRITE_SIZE + x] = (intensity * 255.0).round() as u8;
         }
     }
@@ -637,12 +634,12 @@ fn build_delicate_fern_crystal() -> SpriteMask {
     let center = 16.0f32;
     let max_r = 14.6f32;
     let sqrt3_over_2 = 0.866_025_4f32;
-    // 4 pairs of delicate fern side-fronds along each of the 6 arms.
+    // 4 pairs of hairline-delicate fern side-fronds along each of the 6 arms.
     let fronds = [
-        (3.0f32, 0.0f32, 5.2f32, 2.3f32, 0.42f32),
-        (5.6f32, 0.0f32, 8.8f32, 3.4f32, 0.42f32),
-        (8.5f32, 0.0f32, 11.1f32, 2.7f32, 0.38f32),
-        (10.9f32, 0.0f32, 12.6f32, 1.7f32, 0.34f32),
+        (3.0f32, 0.0f32, 5.2f32, 2.3f32, 0.32f32),
+        (5.6f32, 0.0f32, 8.8f32, 3.4f32, 0.32f32),
+        (8.5f32, 0.0f32, 11.1f32, 2.7f32, 0.28f32),
+        (10.9f32, 0.0f32, 12.6f32, 1.7f32, 0.25f32),
     ];
 
     for y in 0..SPRITE_SIZE {
@@ -656,19 +653,19 @@ fn build_delicate_fern_crystal() -> SpriteMask {
 
             let tip_fade = ((max_r - r) / 1.1).clamp(0.0, 1.0);
             let (arm_d, arm_t) = segment_dist(u, v, 0.0, 0.0, 14.0, 0.0);
-            let arm_hw = 0.56 - 0.16 * arm_t;
-            let arm = aa_coverage(arm_d, arm_hw, 0.58) * (1.0 - 0.10 * arm_t);
+            let arm_hw = 0.42 - 0.12 * arm_t;
+            let arm = aa_coverage(arm_d, arm_hw, 0.55) * (1.0 - 0.10 * arm_t);
 
             let mut frond_cov = 0.0f32;
             for &(ax, ay, bx, by, hw) in &fronds {
                 let (d, t) = segment_dist(u, v, ax, ay, bx, by);
-                let c = aa_coverage(d, hw, 0.58) * (1.0 - 0.22 * t);
+                let c = aa_coverage(d, hw, 0.55) * (1.0 - 0.22 * t);
                 frond_cov = frond_cov.max(c);
             }
 
             let hex_d = (dx.abs() * sqrt3_over_2 + dy.abs() * 0.5).max(dy.abs());
-            let hex_plate = aa_coverage(hex_d, 2.2, 0.65) * 0.96;
-            let core = (1.0 - r / 2.2).clamp(0.0, 1.0);
+            let hex_plate = aa_coverage(hex_d, 1.8, 0.6) * 0.94;
+            let core = (1.0 - r / 1.9).clamp(0.0, 1.0);
             let intensity =
                 (arm.max(frond_cov).max(hex_plate).max(core) * tip_fade).clamp(0.0, 1.0);
             mask[y * SPRITE_SIZE + x] = (intensity * 255.0).round() as u8;
@@ -720,21 +717,9 @@ fn build_frost_blossom_crystal() -> SpriteMask {
 fn build_fluffy_powder_puff() -> SpriteMask {
     let mut mask = [0u8; SPRITE_SIZE * SPRITE_SIZE];
     let center = 16.0f32;
-    let max_r = 14.6f32;
+    let max_r = 14.5f32;
 
-    // Three-fold symmetric lobe offsets keep the alpha centroid centered at (16, 16)
-    // while giving a softly scalloped, cloud-like snow puff contour.
-    let mut lobes = [(0.0f32, 0.0f32, 9.2f32, 0.92f32); 7];
-    for i in 0..6 {
-        let angle = (i as f32) * FRAC_PI_3 + 0.25;
-        let (dist, lobe_r, weight) = if i % 2 == 0 {
-            (6.0, 6.7, 0.84)
-        } else {
-            (5.4, 5.4, 0.72)
-        };
-        lobes[i + 1] = (angle.cos() * dist, angle.sin() * dist, lobe_r, weight);
-    }
-
+    // Symmetrical rounded fluffy snow disc: velvety soft plateau without triangular lobes.
     for y in 0..SPRITE_SIZE {
         for x in 0..SPRITE_SIZE {
             let dx = x as f32 + 0.5 - center;
@@ -743,17 +728,12 @@ fn build_fluffy_powder_puff() -> SpriteMask {
             if r >= max_r {
                 continue;
             }
-
-            let mut complement = 1.0f32;
-            for &(lx, ly, lr, w) in &lobes {
-                let d = (dx - lx).hypot(dy - ly) / lr;
-                if d < 1.0 {
-                    let s = (1.0 - d * d).powf(1.75) * w;
-                    complement *= 1.0 - s;
-                }
-            }
-            let outer_fade = ((max_r - r) / 1.4).clamp(0.0, 1.0);
-            let intensity = ((1.0 - complement) * outer_fade).clamp(0.0, 1.0);
+            let d = r / max_r;
+            let theta = dy.atan2(dx);
+            let micro_fluff = 0.96 + 0.04 * (theta * 6.0).cos() * d;
+            let soft_disc = (1.0 - d * d).clamp(0.0, 1.0).powf(0.95) * micro_fluff;
+            let outer_fade = ((max_r - r) / 2.0).clamp(0.0, 1.0);
+            let intensity = (soft_disc * outer_fade).clamp(0.0, 1.0);
             mask[y * SPRITE_SIZE + x] = (intensity * 255.0).round() as u8;
         }
     }
@@ -765,9 +745,9 @@ fn build_twin_barbed_star() -> SpriteMask {
     let center = 16.0f32;
     let max_r = 14.6f32;
     let barbs = [
-        (4.2f32, 0.0f32, 6.8f32, 3.1f32, 0.48f32),
-        (7.4f32, 0.0f32, 10.2f32, 3.0f32, 0.44f32),
-        (10.5f32, 0.0f32, 12.3f32, 1.8f32, 0.36f32),
+        (4.2f32, 0.0f32, 6.8f32, 3.1f32, 0.36f32),
+        (7.4f32, 0.0f32, 10.2f32, 3.0f32, 0.34f32),
+        (10.5f32, 0.0f32, 12.3f32, 1.8f32, 0.28f32),
     ];
 
     for y in 0..SPRITE_SIZE {
@@ -781,20 +761,20 @@ fn build_twin_barbed_star() -> SpriteMask {
 
             let tip_fade = ((max_r - r) / 1.1).clamp(0.0, 1.0);
             let (arm_d, arm_t) = segment_dist(u, v, 0.0, 0.0, 14.1, 0.0);
-            let arm_hw = 0.72 - 0.24 * arm_t;
-            let arm = aa_coverage(arm_d, arm_hw, 0.60);
+            let arm_hw = 0.52 - 0.18 * arm_t;
+            let arm = aa_coverage(arm_d, arm_hw, 0.55);
 
             let mut barb_cov = 0.0f32;
             for &(ax, ay, bx, by, hw) in &barbs {
                 let (d, t) = segment_dist(u, v, ax, ay, bx, by);
-                let c = aa_coverage(d, hw, 0.60) * (1.0 - 0.20 * t);
+                let c = aa_coverage(d, hw, 0.55) * (1.0 - 0.20 * t);
                 barb_cov = barb_cov.max(c);
             }
 
             // Faceted hexagonal center crystal ring.
             let ring_d = (u - 2.9).abs();
             let ring_arm = if u <= 3.3 {
-                aa_coverage(ring_d, 0.46, 0.55) * 0.92
+                aa_coverage(ring_d, 0.36, 0.52) * 0.90
             } else {
                 0.0
             };
@@ -804,9 +784,9 @@ fn build_twin_barbed_star() -> SpriteMask {
             let inter_u = r * inter_a.cos();
             let inter_v = r * inter_a.sin();
             let (inter_d, inter_t) = segment_dist(inter_u, inter_v, 0.0, 0.0, 5.4, 0.0);
-            let inter = aa_coverage(inter_d, 0.42 * (1.0 - 0.38 * inter_t), 0.58) * 0.88;
+            let inter = aa_coverage(inter_d, 0.34 * (1.0 - 0.38 * inter_t), 0.55) * 0.86;
 
-            let core = (1.0 - r / 2.4).clamp(0.0, 1.0);
+            let core = (1.0 - r / 2.1).clamp(0.0, 1.0);
             let intensity =
                 (arm.max(barb_cov).max(ring_arm).max(inter).max(core) * tip_fade).clamp(0.0, 1.0);
             mask[y * SPRITE_SIZE + x] = (intensity * 255.0).round() as u8;
@@ -837,9 +817,9 @@ fn build_hero_ice_star_128() -> Vec<u8> {
     let center = (HERO_SIZE as f32) * 0.5;
     let max_r = 59.0f32;
     let chevrons = [
-        (16.0f32, 0.0f32, 26.5f32, 11.0f32, 1.45f32),
-        (29.0f32, 0.0f32, 41.0f32, 12.2f32, 1.35f32),
-        (42.0f32, 0.0f32, 51.0f32, 8.6f32, 1.15f32),
+        (16.0f32, 0.0f32, 26.5f32, 11.0f32, 1.10f32),
+        (29.0f32, 0.0f32, 41.0f32, 12.2f32, 1.05f32),
+        (42.0f32, 0.0f32, 51.0f32, 8.6f32, 0.90f32),
     ];
 
     for y in 0..HERO_SIZE {
@@ -852,19 +832,19 @@ fn build_hero_ice_star_128() -> Vec<u8> {
             }
             let tip_fade = ((max_r - r) / 2.2).clamp(0.0, 1.0);
             let (arm_d, arm_t) = segment_dist(u, v, 0.0, 0.0, 56.5, 0.0);
-            let arm_hw = 2.0 - 0.8 * arm_t;
-            let arm = aa_coverage(arm_d, arm_hw, 1.2) * (1.0 - 0.08 * arm_t);
+            let arm_hw = 1.50 - 0.60 * arm_t;
+            let arm = aa_coverage(arm_d, arm_hw, 1.15) * (1.0 - 0.08 * arm_t);
 
             let mut chev_cov = 0.0f32;
             for &(ax, ay, bx, by, hw) in &chevrons {
                 let (d, t) = segment_dist(u, v, ax, ay, bx, by);
-                let c = aa_coverage(d, hw * (1.0 - 0.25 * t), 1.15);
+                let c = aa_coverage(d, hw * (1.0 - 0.25 * t), 1.10);
                 chev_cov = chev_cov.max(c);
             }
 
             let hex = faceted_hex_dist(dx, dy);
-            let inner_star = aa_coverage((hex - 7.8).abs(), 1.35, 1.1) * 0.92;
-            let center_gem = aa_coverage(hex, 4.2, 1.1) * 0.96;
+            let inner_star = aa_coverage((hex - 7.8).abs(), 1.05, 1.05) * 0.90;
+            let center_gem = aa_coverage(hex, 3.6, 1.05) * 0.95;
             let intensity =
                 (arm.max(chev_cov).max(inner_star).max(center_gem) * tip_fade).clamp(0.0, 1.0);
             mask[y * HERO_SIZE + x] = (intensity * 255.0).round() as u8;
@@ -878,11 +858,11 @@ fn build_hero_fern_dendrite_128() -> Vec<u8> {
     let center = (HERO_SIZE as f32) * 0.5;
     let max_r = 59.5f32;
     let fronds = [
-        (12.0f32, 0.0f32, 19.5f32, 7.8f32, 1.35f32),
-        (22.0f32, 0.0f32, 34.0f32, 13.0f32, 1.45f32),
-        (32.0f32, 0.0f32, 44.5f32, 13.5f32, 1.40f32),
-        (41.0f32, 0.0f32, 50.5f32, 10.2f32, 1.25f32),
-        (49.0f32, 0.0f32, 54.5f32, 6.0f32, 1.05f32),
+        (12.0f32, 0.0f32, 19.5f32, 7.8f32, 1.05f32),
+        (22.0f32, 0.0f32, 34.0f32, 13.0f32, 1.12f32),
+        (32.0f32, 0.0f32, 44.5f32, 13.5f32, 1.08f32),
+        (41.0f32, 0.0f32, 50.5f32, 10.2f32, 0.98f32),
+        (49.0f32, 0.0f32, 54.5f32, 6.0f32, 0.85f32),
     ];
 
     for y in 0..HERO_SIZE {
@@ -895,13 +875,13 @@ fn build_hero_fern_dendrite_128() -> Vec<u8> {
             }
             let tip_fade = ((max_r - r) / 2.0).clamp(0.0, 1.0);
             let (arm_d, arm_t) = segment_dist(u, v, 0.0, 0.0, 58.0, 0.0);
-            let arm_hw = 1.85 - 0.65 * arm_t;
-            let arm = aa_coverage(arm_d, arm_hw, 1.15);
+            let arm_hw = 1.42 - 0.50 * arm_t;
+            let arm = aa_coverage(arm_d, arm_hw, 1.10);
 
             let mut branch_cov = 0.0f32;
             for (idx, &(ax, ay, bx, by, hw)) in fronds.iter().enumerate() {
                 let (d, t) = segment_dist(u, v, ax, ay, bx, by);
-                let c = aa_coverage(d, hw * (1.0 - 0.22 * t), 1.1);
+                let c = aa_coverage(d, hw * (1.0 - 0.22 * t), 1.05);
                 branch_cov = branch_cov.max(c);
 
                 // Delicate secondary side-twiglets off the two longest mid-arm fronds.
@@ -921,7 +901,7 @@ fn build_hero_fern_dendrite_128() -> Vec<u8> {
                             let tx = ox + (dir_x * 0.72 + perp_x * side * 0.69) * twig_len;
                             let ty = oy + (dir_y * 0.72 + perp_y * side * 0.69) * twig_len;
                             let (td, tt) = segment_dist(u, v, ox, oy, tx, ty);
-                            let tc = aa_coverage(td, 0.85 * (1.0 - 0.35 * tt), 1.0) * 0.90;
+                            let tc = aa_coverage(td, 0.72 * (1.0 - 0.35 * tt), 1.0) * 0.88;
                             branch_cov = branch_cov.max(tc);
                         }
                     }
@@ -930,8 +910,8 @@ fn build_hero_fern_dendrite_128() -> Vec<u8> {
 
             // Faceted hexagonal center filigree ring with open negative space.
             let hex = faceted_hex_dist(dx, dy);
-            let hex_ring = aa_coverage((hex - 7.4).abs(), 1.35, 1.0) * 0.94;
-            let inner_hub = aa_coverage(hex, 3.0, 1.0) * 0.92;
+            let hex_ring = aa_coverage((hex - 7.4).abs(), 1.05, 1.0) * 0.92;
+            let inner_hub = aa_coverage(hex, 2.6, 1.0) * 0.90;
             let intensity =
                 (arm.max(branch_cov).max(hex_ring).max(inner_hub) * tip_fade).clamp(0.0, 1.0);
             mask[y * HERO_SIZE + x] = (intensity * 255.0).round() as u8;
@@ -990,10 +970,10 @@ fn build_hero_ornate_star_128() -> Vec<u8> {
     let center = (HERO_SIZE as f32) * 0.5;
     let max_r = 59.5f32;
     let barbs = [
-        (16.0f32, 0.0f32, 26.0f32, 11.8f32, 1.55f32),
-        (28.0f32, 0.0f32, 39.5f32, 13.5f32, 1.45f32),
-        (39.0f32, 0.0f32, 49.0f32, 10.0f32, 1.30f32),
-        (49.0f32, 0.0f32, 54.5f32, 5.8f32, 1.10f32),
+        (16.0f32, 0.0f32, 26.0f32, 11.8f32, 1.18f32),
+        (28.0f32, 0.0f32, 39.5f32, 13.5f32, 1.12f32),
+        (39.0f32, 0.0f32, 49.0f32, 10.0f32, 1.00f32),
+        (49.0f32, 0.0f32, 54.5f32, 5.8f32, 0.85f32),
     ];
 
     for y in 0..HERO_SIZE {
@@ -1006,27 +986,27 @@ fn build_hero_ornate_star_128() -> Vec<u8> {
             }
             let tip_fade = ((max_r - r) / 2.0).clamp(0.0, 1.0);
             let (arm_d, arm_t) = segment_dist(u, v, 0.0, 0.0, 58.0, 0.0);
-            let arm = aa_coverage(arm_d, 2.05 - 0.72 * arm_t, 1.15);
+            let arm = aa_coverage(arm_d, 1.55 - 0.52 * arm_t, 1.10);
 
             let mut barb_cov = 0.0f32;
             for &(ax, ay, bx, by, hw) in &barbs {
                 let (d, t) = segment_dist(u, v, ax, ay, bx, by);
-                let c = aa_coverage(d, hw * (1.0 - 0.25 * t), 1.1);
+                let c = aa_coverage(d, hw * (1.0 - 0.25 * t), 1.05);
                 barb_cov = barb_cov.max(c);
             }
 
             // Crisp double-rimmed hexagonal core.
             let hex = faceted_hex_dist(dx, dy);
-            let ring_outer = aa_coverage((hex - 14.5).abs(), 1.25, 1.0) * 0.94;
-            let ring_inner = aa_coverage((hex - 9.0).abs(), 1.1, 1.0) * 0.90;
-            let hub = aa_coverage(hex, 3.6, 1.0) * 0.96;
+            let ring_outer = aa_coverage((hex - 14.5).abs(), 0.98, 1.0) * 0.92;
+            let ring_inner = aa_coverage((hex - 9.0).abs(), 0.88, 1.0) * 0.88;
+            let hub = aa_coverage(hex, 3.0, 1.0) * 0.95;
 
             // Faceted inter-arm ice spears midway between main arms.
             let inter_a = (FRAC_PI_6 - a).abs();
             let inter_u = r * inter_a.cos();
             let inter_v = r * inter_a.sin();
             let (inter_d, inter_t) = segment_dist(inter_u, inter_v, 9.0, 0.0, 24.0, 0.0);
-            let inter = aa_coverage(inter_d, 1.55 * (1.0 - 0.55 * inter_t), 1.1) * 0.90;
+            let inter = aa_coverage(inter_d, 1.18 * (1.0 - 0.55 * inter_t), 1.05) * 0.88;
 
             let intensity = (arm
                 .max(barb_cov)

@@ -358,8 +358,9 @@ pub fn sculpted_drift_crest_height(heights: &[u8], col_idx: usize) -> f32 {
     }
     if heights.len() >= 16 {
         let last_col = heights.len() - 1;
+        let max_shoulder = ((heights.len() / 4) as f32).clamp(5.0, 24.0);
         if heights[0] >= 4 {
-            let shoulder_w = (f32::from(heights[0]) * 0.65).clamp(4.0, 12.0);
+            let shoulder_w = (f32::from(heights[0]) * 0.85).clamp(5.0, max_shoulder);
             let dist_left = col_idx as f32;
             if dist_left < shoulder_w {
                 let frac = ((dist_left + 0.5) / shoulder_w).clamp(0.0, 1.0);
@@ -367,7 +368,7 @@ pub fn sculpted_drift_crest_height(heights: &[u8], col_idx: usize) -> f32 {
             }
         }
         if heights[last_col] >= 4 {
-            let shoulder_w = (f32::from(heights[last_col]) * 0.65).clamp(4.0, 12.0);
+            let shoulder_w = (f32::from(heights[last_col]) * 0.85).clamp(5.0, max_shoulder);
             let dist_right = (last_col - col_idx) as f32;
             if dist_right < shoulder_w {
                 let frac = ((dist_right + 0.5) / shoulder_w).clamp(0.0, 1.0);
