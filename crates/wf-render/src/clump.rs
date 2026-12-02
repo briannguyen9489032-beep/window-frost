@@ -6,8 +6,8 @@ use wf_core::{BgraTarget, CascadeClump};
 
 const COLOR_CENTER: [f64; 3] = [255.0, 255.0, 255.0];
 const COLOR_UPPER_ICE: [f64; 3] = [246.0, 250.0, 255.0];
-const COLOR_UNDERSIDE_ICE: [f64; 3] = [170.0, 204.0, 238.0];
-const COLOR_OUTER_SHADOW: [f64; 3] = [96.0, 134.0, 186.0];
+const COLOR_UNDERSIDE_ICE: [f64; 3] = [154.0, 194.0, 236.0];
+const COLOR_OUTER_SHADOW: [f64; 3] = [78.0, 122.0, 182.0];
 
 #[inline]
 fn clump_grid_hash(seed: u64, gx: i64, gy: i64) -> f64 {
@@ -143,31 +143,26 @@ pub fn draw_cascade_clump(clump: &CascadeClump, target: &mut BgraTarget<'_>) {
             let radial_lobe = 1.0 - (1.0 - lobe_mask) * d2.sqrt().clamp(0.0, 1.0);
             let sprite_a = sample_sprite_bilinear(sprite, u as f32, v as f32);
             let sprite_f = f64::from(sprite_a) / 255.0;
-            let radial_puff = (1.0 - d2).powf(1.25);
-            let edge_feather = (1.0 - d2 * d2).clamp(0.0, 1.0).powf(1.15);
+            let core_body = (1.0 - d2 * 0.88).max(0.0).powf(0.68);
+            let edge_feather = (1.0 - d2 * d2).clamp(0.0, 1.0).powf(1.20);
             let mask_f =
-                ((sprite_f * 0.58 + radial_puff * 0.62).min(1.0) * edge_feather * radial_lobe)
+                ((sprite_f * 0.45 + core_body * 0.72).min(1.0) * edge_feather * radial_lobe)
                     .clamp(0.0, 1.0);
 
-            let d = d2.sqrt().clamp(0.0, 1.0);
-            let rim_band = (1.0 - ((d - 0.80).abs() / 0.20).clamp(0.0, 1.0))
-                * (0.12 + 0.48 * underside)
-                * radial_lobe;
-            let combined_f = mask_f.max(rim_band).clamp(0.0, 1.0);
-
-            let src_a = (combined_f * clump_alpha).round().clamp(0.0, 255.0) as u8;
+            let src_a = (mask_f * clump_alpha).round().clamp(0.0, 255.0) as u8;
             if src_a == 0 {
                 continue;
             }
 
+            let d = d2.sqrt().clamp(0.0, 1.0);
             let fluff = clump_value_noise(
                 0xC10B ^ u64::from(clump.sprite),
                 nx * 4.5 + 8.0,
                 ny * 4.5 + 8.0,
             );
-            let rim_t = (d * d * (3.0 - 2.0 * d)) * (0.76 + 0.24 * underside);
+            let rim_t = (d * d * (3.0 - 2.0 * d)) * (0.72 + 0.28 * underside);
             let rim_rgb = lerp_rgb(COLOR_UPPER_ICE, COLOR_UNDERSIDE_ICE, underside);
-            let outer_t = ((d - 0.56) / 0.36).clamp(0.0, 1.0) * (0.08 + 0.92 * underside);
+            let outer_t = ((d - 0.40) / 0.46).clamp(0.0, 1.0) * (0.06 + 0.94 * underside);
             let edge_rgb = lerp_rgb(rim_rgb, COLOR_OUTER_SHADOW, outer_t);
             let mut rgb = lerp_rgb(COLOR_CENTER, edge_rgb, rim_t);
             let fluff_amp = 9.0 * (1.0 - d * 0.6);
