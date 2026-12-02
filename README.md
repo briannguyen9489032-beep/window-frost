@@ -15,9 +15,7 @@
   <img src="docs/media/snowfall-preview.gif" alt="A snow-covered window shakes, then closes. Its snow falls onto the window below.">
 </picture>
 
-[Replay the GIF](docs/media/snowfall-preview.gif?raw=true)
-
-[Download the full 12-second demo (MP4)](docs/media/window-frost-demo.mp4?raw=true). Snow settles on two windows, follows a gentle drag, breaks loose when shaken, and cascades when the upper window closes.
+Snow settles on two windows, follows a gentle drag, breaks loose when shaken, and cascades when the upper window closes.
 
 The demo and gallery were rendered by Window Frost’s own renderer from the [v0.8.0 source build](https://github.com/briannguyen9489032-beep/window-frost/tree/bd647fc1ff28d96cfae413987f79ec4ab8cf1f7a) on simulated desktops. The download points to the [latest published release](https://github.com/briannguyen9489032-beep/window-frost/releases/latest). To try the version shown here, [build it from source](#build-and-verify).
 

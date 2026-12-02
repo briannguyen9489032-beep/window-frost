@@ -4,7 +4,7 @@ All notable changes to Window Frost are documented in this file.
 
 The format follows Keep a Changelog conventions, and Window Frost uses Semantic Versioning.
 
-## [0.9.0] - 2026-11-30
+## [0.9.0] - 2026-12-02
 
 > **Status:** Passes 17 and 18 release (`Cargo.toml` bumped to `0.9.0`; **347** unit tests across 6 crates: `wf-core` 17, `wf-sim` 146, `wf-render` 93, `wf-win32` 50, `wf-app` 30, `wf-cli` 11, plus **18/18** PE/manifest verifier assertions with `winhttp.dll` sanctioned for HTTPS release update checks and all other network/dynamic-CRT DLLs blocked; independent sequential 4K `3840x2160` 120-frame headless CPU raster benchmarks on `41ad179`—software timings only, not live Windows 11 frame deadlines: `gentle_snow 1.0x` `cold=120.474ms`, `dirty p50=3.013ms / p95=4.389ms / max=6.851ms` vs `full 6.422/8.786ms`; `blizzard 1.0x` `cold=110.368ms`, `dirty p50=4.701ms / p95=6.364ms / max=7.441ms` vs `full 8.608/11.916ms`; `gentle_snow 2.0x` `cold=139.659ms`, `dirty p50=8.364ms / p95=10.875ms / max=12.855ms` vs `full 11.860/16.329ms`; `blizzard 2.0x` `cold=165.750ms`, `dirty p50=12.610ms / p95=15.764ms / max=20.888ms` vs `full 15.636/21.629ms`). Live interactive Windows 11 desktop verification remains tracked as `PENDING` in [docs/verification-m1.md](docs/verification-m1.md).
 
@@ -15,6 +15,7 @@ The format follows Keep a Changelog conventions, and Window Frost uses Semantic 
 
 ### Changed
 - **4K `200%` raster optimizations & Win11 Light contrast (`wf-render`, `wf-sim`, `wf-cli`):** Parallelized cold 4K corner-frost tile bakes, added const-generic `sample_pow2_bilinear_fp16` with `64×64` hero mid mip and tight UV bounds, split rotated/unrotated `draw_flake` scanlines with hoisted domain bounds, added `BODY_CURVE_LUT` and `ColumnSnowGrain` alongside velvety pillowy snowbanks/landing puffs/spindrift, added a fast interior contour path in `draw_shaded_snowball` and tightened snowman dirty bounds + `as_chunks::<4>()` chunk blits, tuned optical glass icicles (with per-row `freeze_ring` hoist) and ethereal foreground hero dendrites for Win11 Light contrast, fixed diagonal crest strike sweep collision, exercised a real `y = 1800` baseline in the 4K drift parity witness, and added symmetric cold-frame timing in `wf-cli bench`.
+- The README demo GIF now loops automatically.
 
 ## [0.8.0] - 2026-11-29
 
