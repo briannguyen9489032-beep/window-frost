@@ -902,14 +902,7 @@ pub fn draw_snowman_scaled_with_wind(
     // Twig arms behind/flanking torso once grown, then torso snowball and coal buttons.
     let torso_dressed = snowman.pose != SnowmanPose::Stacking || snowman.tier_radii[1] >= 6.4;
     if torso_dressed {
-        draw_twig_arms(
-            &mut canvas,
-            &torso,
-            wave_phase,
-            wave_strength,
-            lean_rad,
-            squash,
-        );
+        draw_twig_arms(&mut canvas, &torso, wave_phase, wave_strength, lean_rad);
     }
     draw_shaded_snowball(
         &mut canvas,
@@ -1323,7 +1316,6 @@ fn draw_twig_arms(
     wave_phase: f64,
     wave_strength: f64,
     lean_rad: f64,
-    squash: f64,
 ) {
     let arm_a = (255.0 * torso.alpha_scale).clamp(0.0, 255.0).round() as u8;
     let arm_r = (0.11 * torso.rx).clamp(0.55 * torso.scale, 1.4 * torso.scale);
@@ -1339,7 +1331,7 @@ fn draw_twig_arms(
     for side in [-1.0_f64, 1.0_f64] {
         let sx = torso.cx + side * torso.rx * 0.85;
         let sy = torso.cy - torso.ry * 0.12;
-        let tilt = side * lean_rad * 0.35 - squash * 0.45;
+        let tilt = side * lean_rad * 0.16;
         let (ex, ey) = if side * torso.dir > 0.0 && wave_strength > 0.001 {
             let wave_angle = base_angle - wave_strength * (0.48 + 0.42 * wave_phase.sin()) + tilt;
             (
@@ -1487,7 +1479,7 @@ fn draw_snowman_scarf(
     let tail_ax = head.cx + tail_dir * head.rx * 0.68;
     let tail_ay = neck_y + band_r * 0.4;
     let tail_bx = head.cx + tail_dir * head.rx * (1.15 + wind_mag * 0.85) + flutter_x
-        - lean_rad * head.rx * 0.95;
+        - lean_rad * head.rx * 0.30;
     let tail_by =
         neck_y + head.ry * (1.35 - 0.55 * wind_mag) + flutter_y - lean_rad.abs() * head.ry * 0.18;
     let shadow_a = (78.0 * head.alpha_scale).clamp(0.0, 255.0).round() as u8;
@@ -1702,8 +1694,8 @@ fn draw_snowman_hat(
     lean_rad: f64,
 ) {
     let hat_head = SnowballGeom {
-        cx: head.cx + lean_rad * head.rx * 0.30,
-        cy: head.cy + lean_rad.abs() * head.ry * 0.06,
+        cx: head.cx + lean_rad * head.rx * 0.06,
+        cy: head.cy + lean_rad.abs() * head.ry * 0.02,
         ..*head
     };
     let head = &hat_head;

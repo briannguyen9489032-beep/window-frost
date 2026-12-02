@@ -125,9 +125,9 @@ pub(crate) fn flake_shade_bgr(theme: WinterTheme, depth: DepthLayer) -> (u8, u8,
     match theme {
         WinterTheme::ClassicFrost | WinterTheme::MoonlitSilver | WinterTheme::HolidaySparkle => {
             match depth {
-                DepthLayer::Near => (238, 206, 174),
-                DepthLayer::Mid => (232, 198, 164),
-                DepthLayer::Far => (228, 194, 160),
+                DepthLayer::Near => (242, 224, 206),
+                DepthLayer::Mid => (244, 226, 208),
+                DepthLayer::Far => (242, 224, 206),
             }
         }
         WinterTheme::ArcticAurora => (226, 224, 168),
@@ -142,7 +142,7 @@ pub(crate) fn flake_halo_bgr(theme: WinterTheme, depth: DepthLayer) -> (u8, u8, 
         WinterTheme::ClassicFrost | WinterTheme::MoonlitSilver | WinterTheme::HolidaySparkle => {
             match depth {
                 DepthLayer::Near => (172, 130, 92),
-                DepthLayer::Mid => (164, 122, 86),
+                DepthLayer::Mid => (166, 126, 90),
                 DepthLayer::Far => (166, 124, 88),
             }
         }

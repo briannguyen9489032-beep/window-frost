@@ -702,10 +702,14 @@ impl ToysEngine {
                     let hit_r = (snowman.tier_radii[idx] + CURSOR_KNOCK_PADDING_PX) * scale;
                     segment_intersects_circle(ax, ay, bx, by, cx, cy, hit_r)
                 });
-                if touched {
-                    let nudge = ((cur.x - prev.x) as f32 / (18.0 * scale)).clamp(-1.2, 1.2);
+                let move_dist = ((cur.x - prev.x) as f32).hypot((cur.y - prev.y) as f32);
+                if touched && move_dist >= 1.0 {
+                    let nudge = ((cur.x - prev.x) as f32 / (22.0 * scale)).clamp(-0.9, 0.9);
                     snowman.lean_vel = (snowman.lean_vel + nudge).clamp(-8.0, 8.0);
-                    snowman.squash_vel = (snowman.squash_vel + 0.65).clamp(-3.5, 3.5);
+                    if snowman.squash.abs() < 0.06 && snowman.squash_vel.abs() < 0.45 {
+                        let tap = (0.45 * (move_dist / (6.0 * scale)).clamp(0.75, 1.25)).min(0.65);
+                        snowman.squash_vel = (snowman.squash_vel + tap).clamp(-2.0, 2.0);
+                    }
                     snowman.wave_timer = snowman.wave_timer.max(1.1);
                 }
             }
@@ -3844,5 +3848,54 @@ mod tests {
             "expected gentle petting to extend wave timer, got {}",
             engine.snowmen[0].wave_timer
         );
+    }
+
+    #[test]
+    fn stationary_cursor_hover_over_snowman_does_not_stack_squash_jitter() {
+        let mut engine = ToysEngine::new();
+        let mut rng = SplitMix64::new(0x40FE_4004);
+        let s = span(84, 0, 800, 1032);
+        let mut spray = Vec::new();
+        engine.trigger_snowman_across_spans(&[s], &mut rng);
+        for _ in 0..80 {
+            engine.step_toys(0.05, &[s], &[0], |_, _, _| 0, &mut rng, &mut spray);
+        }
+
+        let sm_x = engine.snowmen[0].x.round() as i32;
+        let torso_y = (engine.snowmen[0].baseline_y - 26.0).round() as i32;
+        let hover = Some(CursorSample {
+            x: sm_x,
+            y: torso_y,
+            active: true,
+        });
+        for _ in 0..30 {
+            assert!(engine.apply_cursor_proximity(hover, hover));
+            engine.step_toys(1.0 / 60.0, &[s], &[0], |_, _, _| 0, &mut rng, &mut spray);
+        }
+        assert!(
+            engine.snowmen[0].squash.abs() < 0.02,
+            "expected stationary hover not to squash snowman, got {}",
+            engine.snowmen[0].squash
+        );
+        assert!(
+            engine.snowmen[0].squash_vel.abs() < 0.05,
+            "expected stationary hover not to stack squash_vel, got {}",
+            engine.snowmen[0].squash_vel
+        );
+
+        // Gentle cursor motion across torso triggers a single soft bounded bounce.
+        let prev = Some(CursorSample {
+            x: sm_x - 3,
+            y: torso_y,
+            active: true,
+        });
+        let next = Some(CursorSample {
+            x: sm_x + 3,
+            y: torso_y,
+            active: true,
+        });
+        assert!(engine.apply_cursor_proximity(next, prev));
+        engine.step_toys(1.0 / 60.0, &[s], &[0], |_, _, _| 0, &mut rng, &mut spray);
+        assert!(engine.snowmen[0].squash.abs() < 0.14);
     }
 }

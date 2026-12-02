@@ -48,8 +48,8 @@ pub const fn profile_for_layer(layer: DepthLayer) -> DepthProfile {
     match layer {
         DepthLayer::Far => DepthProfile {
             speed_scale: 0.65,
-            radius_min: 0.9,
-            radius_max: 1.9,
+            radius_min: 0.85,
+            radius_max: 1.75,
             alpha_min: 140,
             alpha_max: 225,
             wind_sensitivity: 0.65,
@@ -57,8 +57,8 @@ pub const fn profile_for_layer(layer: DepthLayer) -> DepthProfile {
         },
         DepthLayer::Mid => DepthProfile {
             speed_scale: 1.00,
-            radius_min: 2.4,
-            radius_max: 4.2,
+            radius_min: 1.8,
+            radius_max: 3.2,
             alpha_min: 185,
             alpha_max: 245,
             wind_sensitivity: 1.00,
@@ -66,8 +66,8 @@ pub const fn profile_for_layer(layer: DepthLayer) -> DepthProfile {
         },
         DepthLayer::Near => DepthProfile {
             speed_scale: 1.40,
-            radius_min: 3.8,
-            radius_max: 6.4,
+            radius_min: 3.0,
+            radius_max: 4.8,
             alpha_min: 215,
             alpha_max: 255,
             wind_sensitivity: 1.38,

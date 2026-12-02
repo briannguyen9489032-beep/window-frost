@@ -530,21 +530,29 @@ impl CascadeEngine {
         let mut consumed_mass = 0u32;
         let mut weighted_x = 0.0_f32;
 
+        let cells_len = cells.len();
         let flush = |engine: &mut Self, mass: &mut u32, wx: &mut f32, rng: &mut SplitMix64| {
             if *mass > 0 && engine.clumps.len() < MAX_CLUMPS {
                 let center_x = left_x as f32 + (*wx / *mass as f32) + 0.5;
                 let mass_factor = (*mass as f32 / CLOSED_CLUMP_MASS as f32).clamp(0.4, 2.0);
-                let spawn_x = center_x + rng.range_f32(-5.0, 5.0) * s;
-                let spawn_y = top_y as f32 + rng.range_f32(-12.0, 5.0) * s;
-                let vy =
-                    (10.0 + mass_factor * 26.0 + rng.range_f32(-16.0, 82.0)).clamp(-6.0, 145.0) * s;
-                engine.push_clump_scaled(
-                    (spawn_x, spawn_y),
-                    *mass,
-                    (rng.range_f32(-58.0, 58.0) * s, vy),
-                    s,
-                    rng,
-                );
+                let (spawn_x, spawn_y, vx, vy) = if cells_len >= 12 {
+                    let sx = center_x + rng.range_f32(-9.0, 9.0) * s;
+                    let sy = top_y as f32 + rng.range_f32(-10.0, 4.0) * s;
+                    let svx = rng.range_f32(-72.0, 72.0) * s;
+                    let svy = (14.0 + mass_factor * 32.0 + rng.range_f32(-18.0, 115.0))
+                        .clamp(-4.0, 190.0)
+                        * s;
+                    (sx, sy, svx, svy)
+                } else {
+                    let sx = center_x + rng.range_f32(-5.0, 5.0) * s;
+                    let sy = top_y as f32 + rng.range_f32(-12.0, 5.0) * s;
+                    let svx = rng.range_f32(-58.0, 58.0) * s;
+                    let svy = (10.0 + mass_factor * 26.0 + rng.range_f32(-16.0, 82.0))
+                        .clamp(-6.0, 145.0)
+                        * s;
+                    (sx, sy, svx, svy)
+                };
+                engine.push_clump_scaled((spawn_x, spawn_y), *mass, (vx, vy), s, rng);
             }
             *mass = 0;
             *wx = 0.0;
@@ -796,38 +804,136 @@ impl CascadeEngine {
             spawned += 1;
         }
 
-        if spawned > 0 && cells.len() >= 2 {
-            // Smooth carved shoulders immediately while keeping zero columns strictly untouched.
-            for _ in 0..2 {
-                for idx in 0..(cells.len() - 1) {
-                    let a = cells[idx];
-                    let b = cells[idx + 1];
-                    if a == 0 || b == 0 {
-                        continue;
-                    }
-                    if a > b.saturating_add(1) {
-                        cells[idx] = a - 1;
-                        cells[idx + 1] = b + 1;
-                    } else if b > a.saturating_add(1) {
-                        cells[idx + 1] = b - 1;
-                        cells[idx] = a + 1;
-                    }
-                }
-                for idx in (0..(cells.len() - 1)).rev() {
-                    let a = cells[idx];
-                    let b = cells[idx + 1];
-                    if a == 0 || b == 0 {
-                        continue;
-                    }
-                    if a > b.saturating_add(1) {
-                        cells[idx] = a - 1;
-                        cells[idx + 1] = b + 1;
-                    } else if b > a.saturating_add(1) {
-                        cells[idx + 1] = b - 1;
-                        cells[idx] = a + 1;
-                    }
+        if spawned > 0 {
+            smooth_nonzero_shoulders(cells, 2);
+        }
+
+        spawned
+    }
+
+    /// Peels small individual snow pellets (`mass = 2..=8`) from `cells` during fast drags
+    /// without punching 0-height holes or breaking the rounded snowbank silhouette.
+    pub fn spawn_drag_particles_scaled(
+        &mut self,
+        origin: (i32, i32),
+        cells: &mut [u8],
+        intensity: f32,
+        velocity: (f32, f32),
+        scale: f32,
+        rng: &mut SplitMix64,
+    ) -> usize {
+        let (top_y, left_x) = origin;
+        if !intensity.is_finite() || intensity <= 0.02 || cells.is_empty() {
+            return 0;
+        }
+        let remaining_cap = MAX_CLUMPS.saturating_sub(self.clumps.len());
+        if remaining_cap == 0 {
+            return 0;
+        }
+        let s = if scale.is_finite() {
+            scale.clamp(0.75, 2.5)
+        } else {
+            1.0
+        };
+        let (vx, vy) = velocity;
+        let safe_vx = if vx.is_finite() {
+            vx.clamp(-1200.0, 1200.0)
+        } else {
+            0.0
+        };
+        let safe_vy = if vy.is_finite() {
+            vy.clamp(-800.0, 800.0)
+        } else {
+            0.0
+        };
+
+        let count = ((1.5 + intensity * 4.5).round() as usize)
+            .clamp(1, 6)
+            .min(remaining_cap);
+        let len = cells.len();
+        let third = (len / 3).max(1);
+        let mut spawned = 0usize;
+
+        for _ in 0..count {
+            if self.clumps.len() >= MAX_CLUMPS {
+                break;
+            }
+            let (win_start, win_end) = if safe_vx > 40.0 && len >= 6 {
+                // Moving right: peel preferentially from trailing left third.
+                (0, third)
+            } else if safe_vx < -40.0 && len >= 6 {
+                // Moving left: peel preferentially from trailing right third.
+                (len - third, len)
+            } else {
+                (0, len)
+            };
+
+            let mut chosen: Option<usize> = None;
+            for attempt in 0..10 {
+                let idx = if attempt < 7 && win_end > win_start {
+                    win_start + rng.range_usize(win_end - win_start)
+                } else {
+                    rng.range_usize(len)
+                };
+                if cells[idx] >= 4 {
+                    chosen = Some(idx);
+                    break;
                 }
             }
+            let Some(center_idx) = chosen else {
+                continue;
+            };
+
+            let half_w = 1 + rng.range_usize(2); // 3..=5px rounded neighborhood
+            let n_start = center_idx.saturating_sub(half_w);
+            let n_end = (center_idx + half_w + 1).min(len);
+            let mut pellet_mass = 0u32;
+            let mut weighted_x = 0.0_f32;
+            let target_mass = 2 + rng.range_usize(7) as u32; // 2..=8
+
+            for (offset, slot) in cells[n_start..n_end].iter_mut().enumerate() {
+                if pellet_mass >= target_mass {
+                    break;
+                }
+                let h = *slot;
+                if h < 4 {
+                    continue;
+                }
+                let avail = h.saturating_sub(2);
+                if avail == 0 {
+                    continue;
+                }
+                let want = (1 + rng.range_usize(3) as u8).min(avail);
+                let rem_need = (target_mass - pellet_mass).min(u32::from(u8::MAX)) as u8;
+                let cut = want.min(rem_need);
+                if cut > 0 {
+                    *slot = h - cut;
+                    let c_u32 = u32::from(cut);
+                    pellet_mass += c_u32;
+                    weighted_x += ((n_start + offset) as f32) * (c_u32 as f32);
+                }
+            }
+
+            if pellet_mass == 0 {
+                continue;
+            }
+
+            let center_x = left_x as f32 + (weighted_x / pellet_mass as f32) + 0.5;
+            let spawn_y = top_y as f32 + rng.range_f32(1.0, 3.5) * s;
+            let pellet_vx = -safe_vx * rng.range_f32(0.14, 0.28) + rng.range_f32(-38.0, 38.0) * s;
+            let pellet_vy = (safe_vy * 0.12 + rng.range_f32(10.0, 56.0) * s).max(8.0 * s);
+            self.push_clump_scaled(
+                (center_x, spawn_y),
+                pellet_mass,
+                (pellet_vx, pellet_vy),
+                s,
+                rng,
+            );
+            spawned += 1;
+        }
+
+        if spawned > 0 {
+            smooth_nonzero_shoulders(cells, 1);
         }
 
         spawned
@@ -985,18 +1091,18 @@ impl CascadeEngine {
         if self.clumps.len() >= MAX_CLUMPS || mass == 0 {
             return;
         }
-        const CLUMP_SPRITES: [u8; 4] = [0, 2, 5, 6];
+        const CLUMP_SPRITES: [u8; 2] = [0, 6];
         let s = if scale.is_finite() {
             scale.clamp(0.75, 2.5)
         } else {
             1.0
         };
         let visual_mass = mass.min(u32::from(u8::MAX)) as f32;
-        let base_radius = (2.4 + visual_mass.sqrt() * 0.78).clamp(2.4, 9.8);
-        let radius = (base_radius * rng.range_f32(0.88, 1.15)).clamp(2.2, 10.6) * s;
+        let base_radius = (1.8 + visual_mass.sqrt() * 0.45).clamp(1.8, 6.8);
+        let radius = (base_radius * rng.range_f32(0.84, 1.14)).clamp(1.8, 7.6) * s;
         let angle_rad = rng.range_f32(0.0, std::f32::consts::TAU);
         let spin_rate = rng.range_f32(-5.5, 5.5);
-        let stretch = rng.range_f32(0.88, 1.45);
+        let stretch = rng.range_f32(0.92, 1.24);
         let alpha = (205.0 + rng.range_f32(0.0, 45.0)).round() as u8;
         let sprite = CLUMP_SPRITES[rng.range_usize(CLUMP_SPRITES.len())];
         let trail_remaining = if mass >= 12 { 0.48 } else { 0.0 };
@@ -1054,6 +1160,43 @@ fn find_earliest_ledge_hit(
     }
 
     best_hit
+}
+
+/// Smooths adjacent non-zero snow columns while leaving zero columns untouched.
+fn smooth_nonzero_shoulders(cells: &mut [u8], passes: usize) {
+    if cells.len() < 2 {
+        return;
+    }
+    for _ in 0..passes {
+        for idx in 0..(cells.len() - 1) {
+            let a = cells[idx];
+            let b = cells[idx + 1];
+            if a == 0 || b == 0 {
+                continue;
+            }
+            if a > b.saturating_add(1) {
+                cells[idx] = a - 1;
+                cells[idx + 1] = b + 1;
+            } else if b > a.saturating_add(1) {
+                cells[idx + 1] = b - 1;
+                cells[idx] = a + 1;
+            }
+        }
+        for idx in (0..(cells.len() - 1)).rev() {
+            let a = cells[idx];
+            let b = cells[idx + 1];
+            if a == 0 || b == 0 {
+                continue;
+            }
+            if a > b.saturating_add(1) {
+                cells[idx] = a - 1;
+                cells[idx + 1] = b + 1;
+            } else if b > a.saturating_add(1) {
+                cells[idx + 1] = b - 1;
+                cells[idx] = a + 1;
+            }
+        }
+    }
 }
 
 fn is_clump_within_monitors(x: f32, y: f32, monitors: &[Rect]) -> bool {

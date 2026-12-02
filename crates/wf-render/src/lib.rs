@@ -163,8 +163,8 @@ impl SoftwareRasterizer {
         let local_cy = f64::from(flake.y) - f64::from(target.screen.top);
         let r = f64::from(flake.radius).max(0.5);
         let use_halo_shadow = r < 2.0;
-        let shadow_dx = (r * 0.22).clamp(0.55, 0.95);
-        let shadow_dy = (r * 0.28).clamp(0.65, 1.0);
+        let shadow_dx = (r * 0.20).clamp(0.55, 0.85);
+        let shadow_dy = (r * 0.26).clamp(0.65, 0.95);
         let r_outer = r + 1.0;
 
         let (bx0, by0, bx1, by1) = if use_halo_shadow {
@@ -219,8 +219,8 @@ impl SoftwareRasterizer {
             92
         } else {
             match flake.depth {
-                DepthLayer::Near => 124,
-                DepthLayer::Mid => 136,
+                DepthLayer::Near => 154,
+                DepthLayer::Mid => 142,
                 DepthLayer::Far => 168,
             }
         };

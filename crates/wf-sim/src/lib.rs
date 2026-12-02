@@ -966,11 +966,11 @@ impl Simulation {
                         } else if self.config.auto_spawn
                             && motion.kind == MotionKind::GentleDrag
                             && dist <= 180.0 * mon_scale
-                            && inst_speed <= 850.0 * mon_scale
+                            && inst_speed <= 1950.0 * mon_scale
                         {
-                            // Rate-independent gentle drag: carry owner-local columns in place and
-                            // shed a time-budgeted amount of soft edge powder puffs.
-                            if same_size {
+                            // Rate-independent gentle/fast drag: carry owner-local columns in place
+                            // and progressively shed fluttering flakes & small snow pellets.
+                            if same_size && (inst_speed / mon_scale) < 950.0 {
                                 self.scratch_gentle_dragged.push(surface.id);
                             }
                             let old_width = owner.cells.len();
@@ -998,17 +998,31 @@ impl Simulation {
                                 let norm_speed = inst_speed / mon_scale;
                                 let norm_accel = motion.ax.hypot(motion.ay) / mon_scale;
                                 let is_slow_smooth = norm_speed < 180.0 && norm_accel < 600.0;
-                                let speed_factor = (norm_speed / 400.0).clamp(0.25, 2.0);
+                                let is_medium_drag = norm_speed < 480.0 && norm_accel < 900.0;
+                                let fast_intensity = if is_slow_smooth || is_medium_drag {
+                                    0.0
+                                } else {
+                                    (((norm_speed - 450.0) / 1450.0).max(0.0)
+                                        + ((norm_accel - 850.0) / 3200.0).max(0.0))
+                                    .clamp(0.15, 1.0)
+                                };
+                                let speed_factor = (norm_speed / 400.0).clamp(0.45, 1.35);
                                 let shed_budget = if is_slow_smooth {
                                     1
-                                } else {
-                                    ((dt * 18.0 * speed_factor).round() as usize)
+                                } else if is_medium_drag {
+                                    ((dt * 22.0 * speed_factor).round() as usize)
                                         .clamp(1, MAX_GENTLE_SHED_COLS)
+                                } else {
+                                    ((dt * (34.0 + 68.0 * fast_intensity)).round() as usize)
+                                        .clamp(2, 10)
                                 };
                                 let shed_prob = if is_slow_smooth {
                                     (0.008 * (dt * 30.0).clamp(0.5, 2.0)).min(0.03)
+                                } else if is_medium_drag {
+                                    (0.020 * (dt * 30.0).clamp(0.5, 3.0)).min(0.08)
                                 } else {
-                                    (0.018 * (dt * 30.0).clamp(0.5, 3.0)).min(0.08)
+                                    ((0.06 + 0.14 * fast_intensity) * (dt * 30.0).clamp(0.5, 2.5))
+                                        .min(0.35)
                                 };
                                 // Bias shedding slightly toward the trailing edge opposite window velocity.
                                 let rand_start = self.rng.range_usize(cell_len);
@@ -1023,7 +1037,7 @@ impl Simulation {
                                 let mut shed_cols = 0usize;
                                 let inertia_scale =
                                     (0.08 + (norm_accel / 4500.0).clamp(0.0, 0.14)).min(0.22);
-                                let opp_vx = (-(dx as f32 / dt) * inertia_scale).clamp(-70.0, 70.0);
+                                let opp_vx = (-(dx as f32 / dt) * inertia_scale).clamp(-95.0, 95.0);
                                 let opp_vy = (-(dy as f32 / dt) * 0.05).clamp(-30.0, 30.0);
                                 let ttl = self.config.detach_ttl_secs;
                                 let max_ttl = ttl.max(0.05);
@@ -1045,15 +1059,23 @@ impl Simulation {
                                         };
                                         let radius = if is_slow_smooth {
                                             self.rng.range_f32(2.2, 3.0) * mon_scale
+                                        } else if is_medium_drag {
+                                            self.rng.range_f32(2.2, 3.4) * mon_scale
                                         } else {
-                                            self.rng.range_f32(2.4, 3.8) * mon_scale
+                                            self.rng.range_f32(2.2, 3.6) * mon_scale
                                         };
-                                        let alpha = if is_slow_smooth { 180 } else { 215 };
+                                        let alpha = if is_slow_smooth {
+                                            180
+                                        } else if is_medium_drag {
+                                            205
+                                        } else {
+                                            220
+                                        };
                                         self.detached.push(DetachedFlake {
                                             x: surface.rect.left as f32 + idx as f32,
                                             y: surface.rect.top as f32
                                                 - self.rng.range_f32(0.0, 2.5),
-                                            vx: opp_vx + self.rng.range_f32(-14.0, 14.0),
+                                            vx: opp_vx + self.rng.range_f32(-18.0, 18.0),
                                             vy,
                                             radius,
                                             sprite,
@@ -1063,12 +1085,12 @@ impl Simulation {
                                         });
                                     }
                                 }
-                                if norm_speed >= 500.0 && norm_accel >= 900.0 {
-                                    let _ = self.cascade.spawn_from_shake_scaled(
+                                if fast_intensity > 0.0 {
+                                    let _ = self.cascade.spawn_drag_particles_scaled(
                                         (surface.rect.top, surface.rect.left),
                                         &mut owner.cells,
-                                        0.10,
-                                        (motion.vx * 0.45, motion.vy * 0.2),
+                                        fast_intensity * (dt * 30.0).clamp(0.4, 1.5),
+                                        (motion.vx, motion.vy),
                                         surf_scale,
                                         &mut self.rng,
                                     );
@@ -1083,7 +1105,7 @@ impl Simulation {
                         } else if self.config.auto_spawn
                             && motion.kind == MotionKind::VigorousShake
                             && dist <= 200.0 * mon_scale
-                            && inst_speed <= 1850.0 * mon_scale
+                            && inst_speed <= 2150.0 * mon_scale
                         {
                             // Reversal-gated vigorous shake: shed 2..=4 cohesive chunks only on
                             // cooldown-gated reversals while carrying and rounding the remnant.
@@ -1153,8 +1175,8 @@ impl Simulation {
                                         }
                                     }
                                     if !self.paused {
-                                        let puff_count = shed_count.min(6);
-                                        let ttl = (self.config.detach_ttl_secs * 0.65).max(0.28);
+                                        let puff_count = shed_count.clamp(4, 10);
+                                        let ttl = (self.config.detach_ttl_secs * 0.85).max(0.35);
                                         for p_idx in 0..puff_count {
                                             let col = self.rng.range_usize(owner.cells.len());
                                             self.detached.push(DetachedFlake {
@@ -1164,9 +1186,9 @@ impl Simulation {
                                                 vx: motion.vx.clamp(-400.0, 400.0) * 0.30
                                                     + self.rng.range_f32(-28.0, 28.0),
                                                 vy: self.rng.range_f32(8.0, 32.0),
-                                                radius: self.rng.range_f32(2.0, 3.6) * mon_scale,
+                                                radius: self.rng.range_f32(2.2, 3.5) * mon_scale,
                                                 sprite: if p_idx.is_multiple_of(2) { 0 } else { 6 },
-                                                alpha: 195,
+                                                alpha: 205,
                                                 ttl,
                                                 max_ttl: ttl,
                                             });
@@ -1249,6 +1271,23 @@ impl Simulation {
                                 2,
                                 true,
                             );
+                            let puff_count = shed_count.clamp(4, 8);
+                            let ttl = (self.config.detach_ttl_secs * 0.85).max(0.35);
+                            let forward_vx = motion.vx.clamp(-320.0, 320.0) * 0.32;
+                            for p_idx in 0..puff_count {
+                                let col = self.rng.range_usize(owner.cells.len());
+                                self.detached.push(DetachedFlake {
+                                    x: surface.rect.left as f32 + col as f32,
+                                    y: surface.rect.top as f32 + self.rng.range_f32(-3.0, 2.0),
+                                    vx: forward_vx + self.rng.range_f32(-24.0, 24.0),
+                                    vy: self.rng.range_f32(8.0, 30.0),
+                                    radius: self.rng.range_f32(2.2, 3.4) * mon_scale,
+                                    sprite: if p_idx.is_multiple_of(2) { 0 } else { 6 },
+                                    alpha: 205,
+                                    ttl,
+                                    max_ttl: ttl,
+                                });
+                            }
                         }
                     }
                 }
@@ -1805,11 +1844,19 @@ impl Simulation {
             let mon_scale =
                 resolve_scale_for_point(monitor_scales, default_scale, flake.x, flake.y);
             if auto_spawn {
-                let target_vx =
-                    wind_field.sample_vx(sim_time, flake.x, flake.y, DepthLayer::Mid) * mon_scale;
-                flake.vx += (target_vx - flake.vx) * (2.6 * dt).min(1.0);
+                let norm_r = (flake.radius / mon_scale).clamp(1.2, 4.5);
+                let terminal_vy = (65.0 + norm_r * 34.0) * mon_scale;
+                let phase =
+                    flake.max_ttl * 17.3 + f32::from(flake.sprite) * 2.1 + flake.radius * 5.7;
+                let flutter = (sim_time * 3.8 + phase).sin() * (22.0 / norm_r) * mon_scale;
+                let target_vx = wind_field.sample_vx(sim_time, flake.x, flake.y, DepthLayer::Mid)
+                    * mon_scale
+                    + flutter;
+                flake.vx += (target_vx - flake.vx) * (2.8 * dt).min(1.0);
+                flake.vy = (flake.vy + gravity * 0.65 * mon_scale * dt).min(terminal_vy);
+            } else {
+                flake.vy += gravity * mon_scale * dt;
             }
-            flake.vy += gravity * mon_scale * dt;
             flake.x += flake.vx * dt;
             flake.y += flake.vy * dt;
             flake.ttl -= dt;
@@ -1825,7 +1872,12 @@ impl Simulation {
                 return false;
             }
             let frac = (flake.ttl / flake.max_ttl).clamp(0.0, 1.0);
-            flake.alpha = (230.0 * frac).round() as u8;
+            let fade = if auto_spawn {
+                (frac / 0.35).clamp(0.0, 1.0)
+            } else {
+                frac
+            };
+            flake.alpha = (230.0 * fade).round() as u8;
             true
         });
     }
@@ -2238,18 +2290,13 @@ impl Simulation {
         let mut rot_speed = self.rng.range_f32(-0.9, 0.9);
         let flutter_phase = self.rng.range_f32(0.0, std::f32::consts::TAU);
         if depth == DepthLayer::Mid && matches!(sprite, 4 | 7) && ((sprite_roll >> 4) & 3) == 0 {
-            let hero_scale = 2.80 + (((sprite_roll >> 7) & 7) as f32) * 0.22;
+            let hero_scale = 3.35 + (((sprite_roll >> 7) & 7) as f32) * 0.25;
             base_radius *= hero_scale;
             radius *= hero_scale;
             vy *= 0.58;
             alpha = alpha.clamp(112, 154);
             pass_through = true;
             rot_speed *= 0.45;
-        } else if depth == DepthLayer::Near && sprite == 5 && ((sprite_roll >> 3) & 3) == 0 {
-            base_radius *= 1.45;
-            radius *= 1.45;
-            vy *= 0.85;
-            alpha = alpha.clamp(174, 198);
         }
 
         Some(AmbientFlake {

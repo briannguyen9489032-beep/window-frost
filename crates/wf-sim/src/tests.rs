@@ -5057,3 +5057,296 @@ fn slow_drag_sheds_less_snow_than_fast_accelerated_drag() {
         "expected fast accelerated flick to drop falling snow clumps"
     );
 }
+
+#[test]
+fn multi_way_window_drag_shake_drop_brake_close_and_cursor_interactions() {
+    use wf_core::CursorSample;
+
+    let monitor = monitor_1080p();
+    let base_rect = Rect::new(200, 180, 620, 420);
+
+    let new_sim = |seed: u64, with_lower: bool| -> Simulation {
+        let mut sim = Simulation::with_config(
+            seed,
+            SimConfig {
+                auto_spawn: true,
+                flakes_per_megapixel: 0.0,
+                min_flakes: 0,
+                max_flakes: 0,
+                enable_monitor_bottom_fallback: false,
+                ..SimConfig::default()
+            },
+        );
+        sim.set_runtime_density_scale(0.0);
+        let mut surfaces = vec![WindowSurface::app(WindowId(1), base_rect, true)];
+        if with_lower {
+            surfaces.push(WindowSurface::app(
+                WindowId(2),
+                Rect::new(160, 480, 680, 740),
+                true,
+            ));
+        }
+        sim.apply_scene_with_dt(
+            Scene {
+                monitors: vec![monitor],
+                surfaces,
+                cursor: None,
+            },
+            1.0 / 60.0,
+        );
+        if let Some(owner) = sim.owners.get_mut(&WindowId(1)) {
+            owner.cells.fill(16);
+            owner.caps.fill(24);
+        }
+        sim
+    };
+
+    // 1. Slow smooth horizontal drag retains >= 90% mass and keeps icicles attached.
+    let mut slow_sim = new_sim(0x7001, false);
+    for _ in 0..180 {
+        slow_sim.step(1.0 / 30.0);
+    }
+    if let Some(owner) = slow_sim.owners.get_mut(&WindowId(1)) {
+        owner.cells.fill(16);
+        owner.caps.fill(24);
+    }
+    let slow_init = slow_sim.owner_drift_mass(WindowId(1));
+    let slow_icicles_init = slow_sim.icicle_count();
+    assert!(slow_icicles_init > 0);
+    for step in 1..=60 {
+        let rect = Rect::new(
+            base_rect.left + step * 2,
+            base_rect.top,
+            base_rect.right + step * 2,
+            base_rect.bottom,
+        );
+        slow_sim.apply_scene_with_dt(
+            Scene {
+                monitors: vec![monitor],
+                surfaces: vec![WindowSurface::app(WindowId(1), rect, true)],
+                cursor: None,
+            },
+            1.0 / 30.0,
+        );
+        slow_sim.step(1.0 / 30.0);
+    }
+    let slow_rem = slow_sim.owner_drift_mass(WindowId(1));
+    assert!(
+        slow_rem * 100 >= slow_init * 90,
+        "expected slow smooth drag to retain >= 90% mass: init={slow_init}, rem={slow_rem}"
+    );
+    assert_eq!(slow_sim.icicle_count(), slow_icicles_init);
+
+    // 2. Fast accelerated diagonal flick sheds more snow than slow drag and spawns clumps.
+    let mut flick_sim = new_sim(0x7001, false);
+    let mut flick_clumps = 0usize;
+    for step in 1..=10 {
+        let rect = Rect::new(
+            base_rect.left + step * 24,
+            base_rect.top + step * 10,
+            base_rect.right + step * 24,
+            base_rect.bottom + step * 10,
+        );
+        flick_sim.apply_scene_with_dt(
+            Scene {
+                monitors: vec![monitor],
+                surfaces: vec![WindowSurface::app(WindowId(1), rect, true)],
+                cursor: None,
+            },
+            1.0 / 60.0,
+        );
+        flick_clumps = flick_clumps.max(flick_sim.clump_count());
+        flick_sim.step(1.0 / 60.0);
+    }
+    assert!(flick_sim.owner_drift_mass(WindowId(1)) < slow_rem);
+    assert!(flick_clumps > 0);
+
+    // 3. Rapid downward pull sheds snow via downward inertia.
+    let mut drop_sim = new_sim(0x7002, false);
+    let drop_init = drop_sim.owner_drift_mass(WindowId(1));
+    let mut drop_clumps = 0usize;
+    for step in 1..=8 {
+        let rect = Rect::new(
+            base_rect.left,
+            base_rect.top + step * 22,
+            base_rect.right,
+            base_rect.bottom + step * 22,
+        );
+        drop_sim.apply_scene_with_dt(
+            Scene {
+                monitors: vec![monitor],
+                surfaces: vec![WindowSurface::app(WindowId(1), rect, true)],
+                cursor: None,
+            },
+            1.0 / 60.0,
+        );
+        drop_clumps = drop_clumps.max(drop_sim.clump_count());
+        drop_sim.step(1.0 / 60.0);
+    }
+    assert!(drop_sim.owner_drift_mass(WindowId(1)) < drop_init);
+    assert!(drop_clumps > 0);
+
+    // 4. Brisk horizontal drag followed by sudden stop triggers braking inertial shed.
+    let mut brake_sim = new_sim(0x7003, false);
+    let mut drag_rect = base_rect;
+    for _ in 0..8 {
+        drag_rect = Rect::new(
+            drag_rect.left + 12,
+            drag_rect.top,
+            drag_rect.right + 12,
+            drag_rect.bottom,
+        );
+        brake_sim.apply_scene_with_dt(
+            Scene {
+                monitors: vec![monitor],
+                surfaces: vec![WindowSurface::app(WindowId(1), drag_rect, true)],
+                cursor: None,
+            },
+            1.0 / 60.0,
+        );
+        brake_sim.step(1.0 / 60.0);
+    }
+    for _ in 0..16 {
+        drag_rect = Rect::new(
+            drag_rect.left + 8,
+            drag_rect.top,
+            drag_rect.right + 8,
+            drag_rect.bottom,
+        );
+        brake_sim.apply_scene_with_dt(
+            Scene {
+                monitors: vec![monitor],
+                surfaces: vec![WindowSurface::app(WindowId(1), drag_rect, true)],
+                cursor: None,
+            },
+            1.0 / 60.0,
+        );
+        brake_sim.step(1.0 / 60.0);
+    }
+    let pre_stop_mass = brake_sim.owner_drift_mass(WindowId(1));
+    let pre_stop_clumps = brake_sim.clump_count();
+    brake_sim.apply_scene_with_dt(
+        Scene {
+            monitors: vec![monitor],
+            surfaces: vec![WindowSurface::app(WindowId(1), drag_rect, true)],
+            cursor: None,
+        },
+        1.0 / 60.0,
+    );
+    let post_stop_mass = brake_sim.owner_drift_mass(WindowId(1));
+    assert!(
+        post_stop_mass < pre_stop_mass || brake_sim.clump_count() > pre_stop_clumps,
+        "expected sudden stop after brisk drag to shed snow: pre={pre_stop_mass}, post={post_stop_mass}"
+    );
+
+    // 5. Vigorous shake sheds snow progressively and snaps icicles into shards.
+    let mut shake_sim = new_sim(0x7004, false);
+    for _ in 0..180 {
+        shake_sim.step(1.0 / 30.0);
+    }
+    if let Some(owner) = shake_sim.owners.get_mut(&WindowId(1)) {
+        owner.cells.fill(16);
+        owner.caps.fill(24);
+    }
+    assert!(shake_sim.icicle_count() > 0);
+    let shake_init = shake_sim.owner_drift_mass(WindowId(1));
+    let mut shake_shards = false;
+    for step in 1..=36 {
+        let dx = if step % 2 == 0 { 42 } else { -42 };
+        let rect = Rect::new(
+            base_rect.left + dx,
+            base_rect.top,
+            base_rect.right + dx,
+            base_rect.bottom,
+        );
+        shake_sim.apply_scene_with_dt(
+            Scene {
+                monitors: vec![monitor],
+                surfaces: vec![WindowSurface::app(WindowId(1), rect, true)],
+                cursor: None,
+            },
+            1.0 / 30.0,
+        );
+        shake_shards |= !shake_sim.frame().shards.is_empty();
+        shake_sim.step(1.0 / 30.0);
+    }
+    assert!(shake_sim.owner_drift_mass(WindowId(1)) < shake_init);
+    assert!(shake_shards);
+
+    // 6. Closing upper snow-laden window showers clumps onto the lower window.
+    let mut close_sim = new_sim(0x7005, true);
+    let lower_before = close_sim.owner_drift_mass(WindowId(2));
+    close_sim.apply_scene_with_dt(
+        Scene {
+            monitors: vec![monitor],
+            surfaces: vec![WindowSurface::app(
+                WindowId(2),
+                Rect::new(160, 480, 680, 740),
+                true,
+            )],
+            cursor: None,
+        },
+        1.0 / 30.0,
+    );
+    assert!(close_sim.clump_count() > 0);
+    for _ in 0..90 {
+        close_sim.step(1.0 / 30.0);
+    }
+    assert!(close_sim.owner_drift_mass(WindowId(2)) > lower_before);
+
+    // 7. Brisk cursor brush sweeps snow off the window drift and emits spray.
+    let mut cursor_sim = new_sim(0x7006, false);
+    let cursor_init = cursor_sim.owner_drift_mass(WindowId(1));
+    let mut brush_spray = 0usize;
+    for step in 0..10 {
+        cursor_sim.apply_cursor(
+            Some(CursorSample {
+                x: 240 + step * 28,
+                y: 174,
+                active: true,
+            }),
+            1.0 / 60.0,
+        );
+        brush_spray = brush_spray.max(cursor_sim.detached_count());
+        cursor_sim.step(1.0 / 60.0);
+    }
+    assert!(cursor_sim.owner_drift_mass(WindowId(1)) < cursor_init);
+    assert!(brush_spray > 0);
+
+    // 8. Fast everyday drag (~1440 px/s) sheds fluttering flakes and pellets without wiping out the snowbank.
+    let mut fast_drag_sim = new_sim(0x7007, false);
+    let mut fast_detached_seen = 0usize;
+    let mut fast_clumps_seen = 0usize;
+    for step in 1..=15 {
+        let rect = Rect::new(
+            base_rect.left + step * 24,
+            base_rect.top,
+            base_rect.right + step * 24,
+            base_rect.bottom,
+        );
+        fast_drag_sim.apply_scene_with_dt(
+            Scene {
+                monitors: vec![monitor],
+                surfaces: vec![WindowSurface::app(WindowId(1), rect, true)],
+                cursor: None,
+            },
+            1.0 / 60.0,
+        );
+        fast_detached_seen = fast_detached_seen.max(fast_drag_sim.detached_count());
+        fast_clumps_seen = fast_clumps_seen.max(fast_drag_sim.clump_count());
+        fast_drag_sim.step(1.0 / 60.0);
+    }
+    let fast_rem = fast_drag_sim.owner_drift_mass(WindowId(1));
+    assert!(
+        fast_rem > 0,
+        "expected fast everyday drag (~1440 px/s) to preserve remaining snowbank instead of wiping out"
+    );
+    assert!(
+        fast_rem < slow_rem,
+        "expected fast everyday drag to shed more snow than slow smooth drag: fast_rem={fast_rem}, slow_rem={slow_rem}"
+    );
+    assert!(
+        fast_detached_seen > 0 && fast_clumps_seen > 0,
+        "expected both fluttering detached flakes and falling pellets during fast drag: detached={fast_detached_seen}, clumps={fast_clumps_seen}"
+    );
+}
