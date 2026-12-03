@@ -5350,3 +5350,66 @@ fn multi_way_window_drag_shake_drop_brake_close_and_cursor_interactions() {
         "expected both fluttering detached flakes and falling pellets during fast drag: detached={fast_detached_seen}, clumps={fast_clumps_seen}"
     );
 }
+
+#[test]
+fn organic_column_cap_has_full_phase_precision_and_pillow_overflow_spreads_laterally() {
+    let mut caps = Vec::new();
+    let owner = WindowId(0xDEAD_BEEF_CAFE_BABE);
+    for col in 0..160 {
+        caps.push(organic_column_cap(
+            owner,
+            SurfaceKind::AppWindow,
+            col,
+            320,
+            24,
+            1.0,
+            0.2,
+        ));
+    }
+    let min_cap = caps.iter().copied().min().unwrap_or(0);
+    let max_cap = caps.iter().copied().max().unwrap_or(0);
+    assert!(min_cap >= 19, "expected plush cushion floor, got {min_cap}");
+    assert!(
+        max_cap > min_cap,
+        "expected smooth wave variation across window width"
+    );
+
+    // Full center columns redistribute overflow laterally into neighboring open columns.
+    let mut pile = OwnerPile {
+        kind: SurfaceKind::AppWindow,
+        rect: Rect::new(100, 100, 300, 300),
+        anchor_left: 100,
+        anchor_top: 100,
+        moving: false,
+        cells: vec![0; 200],
+        caps: vec![24; 200],
+        jitter_stash: Vec::new(),
+    };
+    for (offset, cell) in pile.cells[90..=110].iter_mut().enumerate() {
+        let idx = 90 + offset;
+        *cell = organic_column_cap(WindowId(7), SurfaceKind::AppWindow, idx, 200, 24, 1.0, 0.0);
+    }
+    let outer_before = pile.cells[72..88]
+        .iter()
+        .map(|&h| u32::from(h))
+        .sum::<u32>()
+        + pile.cells[113..129]
+            .iter()
+            .map(|&h| u32::from(h))
+            .sum::<u32>();
+    assert_eq!(outer_before, 0);
+
+    deposit_live_snow_pillow_scaled(&mut pile, WindowId(7), 200, 1.0, 0.0);
+    let outer_after = pile.cells[72..88]
+        .iter()
+        .map(|&h| u32::from(h))
+        .sum::<u32>()
+        + pile.cells[113..129]
+            .iter()
+            .map(|&h| u32::from(h))
+            .sum::<u32>();
+    assert!(
+        outer_after > 0,
+        "expected overflow from full center footprint to spread laterally into adjacent room"
+    );
+}

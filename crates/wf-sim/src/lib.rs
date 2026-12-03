@@ -2425,6 +2425,8 @@ impl Simulation {
     }
 
     fn relax_active_drifts(&mut self) {
+        let monitor_scales = &self.monitor_scales;
+        let default_scale = self.display_scale;
         for owner in self.owners.values_mut() {
             let width = owner.cells.len();
             if owner.moving || width < 2 || owner.caps.len() != width {
@@ -2433,6 +2435,12 @@ impl Simulation {
             if owner.cells.iter().all(|&h| h == 0) {
                 continue;
             }
+            let s = resolve_scale_for_point(
+                monitor_scales,
+                default_scale,
+                owner.rect.left as f32,
+                owner.rect.top as f32,
+            );
             let mut idx = 0usize;
             while idx < width {
                 if owner.caps[idx] == 0 {
@@ -2463,17 +2471,22 @@ impl Simulation {
                     }
                 }
 
-                // Soft rounded-corner edge taper at AppWindow (6..12px) and DesktopIcon (4px) corners.
+                // Soft DPI-scaled rounded-corner edge taper at AppWindow and DesktopIcon corners.
                 let edge_taper = if owner.kind == SurfaceKind::AppWindow && width >= 32 {
-                    Some((12usize, 13u16))
+                    let len = (10.0 * s).round().clamp(6.0, 24.0) as usize;
+                    Some((len, len as u16 + 1))
                 } else if owner.kind == SurfaceKind::AppWindow && width >= 16 {
-                    Some((6usize, 7u16))
+                    let len = (5.0 * s).round().clamp(4.0, 12.0) as usize;
+                    Some((len, len as u16 + 1))
                 } else if owner.kind == SurfaceKind::DesktopIcon && width >= 12 {
-                    Some((4usize, 5u16))
+                    let len = (4.0 * s).round().clamp(3.0, 10.0) as usize;
+                    Some((len, len as u16 + 1))
                 } else {
                     None
                 };
-                if let Some((taper_len, denom)) = edge_taper {
+                if let Some((taper_len, denom)) = edge_taper
+                    && taper_len * 2 < width
+                {
                     for pos in run_start..run_end {
                         let dist_from_edge = pos.min(width - 1 - pos);
                         if dist_from_edge >= taper_len {
@@ -3155,26 +3168,118 @@ fn organic_column_cap(
     let wind = wind_bias.clamp(-1.0, 1.0);
     if kind == SurfaceKind::DesktopIcon {
         let dome =
-            0.80 + 0.20 * (std::f32::consts::PI * frac).sin() + 0.03 * wind * (2.0 * frac - 1.0);
-        return (f32::from(hard_cap) * dome.clamp(0.70, 1.0))
+            0.84 + 0.16 * (std::f32::consts::PI * frac).sin() + 0.02 * wind * (2.0 * frac - 1.0);
+        return (f32::from(hard_cap) * dome.clamp(0.78, 1.0))
             .round()
             .clamp(1.0, f32::from(hard_cap)) as u8;
     }
-    let phase = ((owner_id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as f32) * 0.001;
+    let phase = ((owner_id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as f32)
+        * (std::f32::consts::TAU / 16_777_216.0);
     let u = (col_idx as f32) / scale.clamp(0.75, 2.5);
     let wave = 0.50
         + 0.28 * (u * 0.032 + phase).sin()
         + 0.14 * (u * 0.070 - phase * 1.7).cos()
         + 0.08 * (u * 0.140 + phase * 2.3).sin();
     let wind_tilt = if kind == SurfaceKind::AppWindow {
-        0.04 * wind * (2.0 * frac - 1.0)
+        0.025 * wind * (2.0 * frac - 1.0)
     } else {
         0.0
     };
-    let env = (0.78 + 0.22 * wave + wind_tilt).clamp(0.76, 1.0);
+    let env = (0.84 + 0.16 * wave + wind_tilt).clamp(0.82, 1.0);
     (f32::from(hard_cap) * env)
         .round()
         .clamp(1.0, f32::from(hard_cap)) as u8
+}
+
+fn add_column_with_overflow(
+    owner: &mut OwnerPile,
+    owner_id: WindowId,
+    idx: usize,
+    amount: u8,
+    scale: f32,
+    wind_bias: f32,
+) -> u32 {
+    let width = owner.cells.len();
+    let cap = organic_column_cap(
+        owner_id,
+        owner.kind,
+        idx,
+        width,
+        owner.caps[idx],
+        scale,
+        wind_bias,
+    );
+    let cur = owner.cells[idx];
+    let room = cap.saturating_sub(cur);
+    let add = amount.min(room);
+    owner.cells[idx] = cur.saturating_add(add);
+    u32::from(amount - add)
+}
+
+fn redistribute_pillow_overflow(
+    owner: &mut OwnerPile,
+    owner_id: WindowId,
+    center: usize,
+    run_bounds: (usize, usize),
+    scale: f32,
+    wind_bias: f32,
+    mut overflow: u32,
+) {
+    if overflow == 0 {
+        return;
+    }
+    let (run_start, run_end) = run_bounds;
+    let width = owner.cells.len();
+    let max_spread = (24.0 * scale).round().clamp(16.0, 60.0) as usize;
+    for _pass in 0..3 {
+        let mut progressed = false;
+        for delta in 1..=max_spread {
+            if overflow == 0 {
+                break;
+            }
+            if let Some(left) = center.checked_sub(delta)
+                && left >= run_start
+            {
+                let cap = organic_column_cap(
+                    owner_id,
+                    owner.kind,
+                    left,
+                    width,
+                    owner.caps[left],
+                    scale,
+                    wind_bias,
+                );
+                if owner.cells[left] < cap {
+                    owner.cells[left] += 1;
+                    overflow -= 1;
+                    progressed = true;
+                }
+            }
+            if overflow == 0 {
+                break;
+            }
+            let right = center + delta;
+            if right < run_end {
+                let cap = organic_column_cap(
+                    owner_id,
+                    owner.kind,
+                    right,
+                    width,
+                    owner.caps[right],
+                    scale,
+                    wind_bias,
+                );
+                if owner.cells[right] < cap {
+                    owner.cells[right] += 1;
+                    overflow -= 1;
+                    progressed = true;
+                }
+            }
+        }
+        if !progressed || overflow == 0 {
+            break;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3194,31 +3299,34 @@ fn deposit_live_snow_pillow_scaled(
     } else {
         1.0
     };
-    let width = owner.cells.len();
     if (s - 1.0).abs() <= 0.05 {
         let Some((center, run_start, run_end)) = find_contiguous_exposed_run(owner, hit_x, 44)
         else {
             return;
         };
+        let mut overflow = 0u32;
         for &(offset, amount) in &PILLOW_PUFF {
             let pos = center as isize + offset;
             if pos >= run_start as isize && pos < run_end as isize {
-                let idx = pos as usize;
-                let cap = organic_column_cap(
+                overflow = overflow.saturating_add(add_column_with_overflow(
+                    owner,
                     owner_id,
-                    owner.kind,
-                    idx,
-                    width,
-                    owner.caps[idx],
+                    pos as usize,
+                    amount,
                     s,
                     wind_bias,
-                );
-                let cur = owner.cells[idx];
-                if cur < cap {
-                    owner.cells[idx] = cur.saturating_add(amount).min(cap);
-                }
+                ));
             }
         }
+        redistribute_pillow_overflow(
+            owner,
+            owner_id,
+            center,
+            (run_start, run_end),
+            s,
+            wind_bias,
+            overflow,
+        );
         relax_exposed_window(owner, center, run_start, run_end, 44, 11, true);
         return;
     }
@@ -3231,6 +3339,7 @@ fn deposit_live_snow_pillow_scaled(
     };
 
     let half_w = (18.0 * s).round().clamp(12.0, 44.0) as isize;
+    let mut overflow = 0u32;
     for offset in -half_w..=half_w {
         let pos = center as isize + offset;
         if pos >= run_start as isize && pos < run_end as isize {
@@ -3243,22 +3352,25 @@ fn deposit_live_snow_pillow_scaled(
             if amount == 0 {
                 continue;
             }
-            let idx = pos as usize;
-            let cap = organic_column_cap(
+            overflow = overflow.saturating_add(add_column_with_overflow(
+                owner,
                 owner_id,
-                owner.kind,
-                idx,
-                width,
-                owner.caps[idx],
+                pos as usize,
+                amount,
                 s,
                 wind_bias,
-            );
-            let cur = owner.cells[idx];
-            if cur < cap {
-                owner.cells[idx] = cur.saturating_add(amount).min(cap);
-            }
+            ));
         }
     }
+    redistribute_pillow_overflow(
+        owner,
+        owner_id,
+        center,
+        (run_start, run_end),
+        s,
+        wind_bias,
+        overflow,
+    );
 
     relax_exposed_window(owner, center, run_start, run_end, relax_radius, 11, true);
 }
