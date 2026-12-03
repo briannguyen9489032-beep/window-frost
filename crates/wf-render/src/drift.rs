@@ -12,7 +12,7 @@ const COLOR_BASE: [f64; 3] = [152.0, 182.0, 218.0]; // #98B6DA
 const COLOR_RIM: [f64; 3] = [184.0, 208.0, 236.0]; // #B8D0EC
 
 /// Minimum drift segment width in columns required to render a bezel overhang lip.
-pub const OVERHANG_MIN_SEGMENT_LEN: usize = 20;
+pub const OVERHANG_MIN_SEGMENT_LEN: usize = 14;
 /// Minimum crest column height in pixels required to render a bezel overhang lip.
 pub const OVERHANG_MIN_HEIGHT: u8 = 8;
 /// Maximum vertical drop in pixels rendered below `drift.y` by [`draw_drift_bezel_overhang_with_theme`].
@@ -454,7 +454,7 @@ pub(crate) fn draw_sculpted_drift_with_scratch(
                 rgb = lerp_rgb_f32(rgb, rim, rim_strength);
             }
 
-            let contact_weight = if dist_from_base == 1 {
+            let raw_contact = if dist_from_base == 1 {
                 contact1_base
             } else if dist_from_base == 2 {
                 contact2_base
@@ -463,6 +463,8 @@ pub(crate) fn draw_sculpted_drift_with_scratch(
             } else {
                 0.0
             };
+            let thickness_fade = ((smooth_h - 1.5) / 5.5).clamp(0.35, 1.0);
+            let contact_weight = raw_contact * thickness_fade;
             if slope_lit > 0.0 {
                 rgb = lerp_rgb_f32(rgb, crest, slope_lit * 0.22 * (1.0 - contact_weight * 0.7));
             } else if slope_lit < 0.0 {
@@ -607,7 +609,7 @@ pub fn draw_drift_bezel_overhang_clamped(
         let scallop = 0.58
             + 0.25 * (x_f * 0.055 + owner_phase).sin()
             + 0.17 * (x_f * 0.105 - owner_phase * 1.7).cos();
-        let height_factor = ((f64::from(raw_h) - 7.0) / 8.0).clamp(0.0, 1.0);
+        let height_factor = ((f64::from(raw_h) - 6.0) / 8.0).clamp(0.0, 1.0);
         let drop_f = ((1.0 + 2.4 * scallop) * height_factor * edge_fade).clamp(0.0, max_drop_f);
         if drop_f <= 0.0 {
             continue;
