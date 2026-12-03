@@ -1938,8 +1938,10 @@ impl Simulation {
             let next_y = prev_y + (eff_vy + wake_vy) * dt;
             flake.rotation_rad =
                 (flake.rotation_rad + flake.rot_speed * dt).rem_euclid(std::f32::consts::TAU);
+            let flutter_rate =
+                1.6 + f32::from(flake.sprite) * 0.22 + (flake.sway_phase * 0.15).sin().abs() * 0.75;
             flake.flutter_phase =
-                (flake.flutter_phase + dt * 2.2).rem_euclid(std::f32::consts::TAU);
+                (flake.flutter_phase + dt * flutter_rate).rem_euclid(std::f32::consts::TAU);
 
             let mut best_hit: Option<(f32, usize, usize, i32)> = None;
             if !flake.pass_through && next_y > prev_y {
@@ -2158,7 +2160,9 @@ impl Simulation {
         let profile = profile_for_layer(depth);
         let speed_jitter = self.rng.range_f32(0.85, 1.15);
         let mut vy = self.config.gravity_px_per_sec * profile.speed_scale * speed_jitter;
-        let mut base_radius = profile.sample_radius(self.rng.next_f32());
+        let r_u = self.rng.next_f32();
+        let r_t = 0.35 * r_u + 0.65 * r_u * r_u;
+        let mut base_radius = profile.sample_radius(r_t);
 
         let (x, y, mut radius) = if random_y {
             let mut total_logical_area = 0.0f64;
@@ -2271,9 +2275,9 @@ impl Simulation {
         let vx = self.rng.range_f32(-10.0, 10.0);
         let sway_phase = self.rng.range_f32(0.0, std::f32::consts::TAU);
         let sway_amp = self.rng.range_f32(6.0, 18.0) * profile.wind_sensitivity;
-        const NEAR_SPRITES: [u8; 8] = [0, 0, 0, 6, 0, 0, 6, 5];
-        const MID_SPRITES: [u8; 16] = [0, 0, 6, 3, 0, 0, 6, 3, 0, 6, 0, 3, 0, 4, 7, 1];
-        const FAR_SPRITES: [u8; 4] = [0, 3, 0, 6];
+        const NEAR_SPRITES: [u8; 8] = [6, 0, 6, 0, 6, 0, 6, 5];
+        const MID_SPRITES: [u8; 16] = [3, 6, 0, 3, 6, 3, 0, 6, 3, 0, 6, 3, 1, 4, 7, 3];
+        const FAR_SPRITES: [u8; 4] = [3, 3, 0, 6];
         let sprite_roll = self.rng.next_u64();
         let sprite = match depth {
             DepthLayer::Near => NEAR_SPRITES[(sprite_roll & 7) as usize],
@@ -2290,9 +2294,14 @@ impl Simulation {
         let mut rot_speed = self.rng.range_f32(-0.9, 0.9);
         let flutter_phase = self.rng.range_f32(0.0, std::f32::consts::TAU);
         if depth == DepthLayer::Mid && matches!(sprite, 4 | 7) && ((sprite_roll >> 4) & 3) == 0 {
-            let hero_scale = 3.35 + (((sprite_roll >> 7) & 7) as f32) * 0.25;
+            let hero_scale = 3.60 + (((sprite_roll >> 7) & 7) as f32) * 0.28;
             base_radius *= hero_scale;
             radius *= hero_scale;
+            if base_radius < 7.4 {
+                let lift = 7.4 / base_radius;
+                base_radius = 7.4;
+                radius *= lift;
+            }
             vy *= 0.58;
             alpha = alpha.clamp(112, 154);
             pass_through = true;

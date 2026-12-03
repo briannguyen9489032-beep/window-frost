@@ -219,8 +219,8 @@ impl SoftwareRasterizer {
             92
         } else {
             match flake.depth {
-                DepthLayer::Near => 154,
-                DepthLayer::Mid => 142,
+                DepthLayer::Near => 162,
+                DepthLayer::Mid => 158,
                 DepthLayer::Far => 168,
             }
         };

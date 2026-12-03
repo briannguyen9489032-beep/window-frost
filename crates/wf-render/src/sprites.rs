@@ -538,7 +538,7 @@ fn build_soft_bokeh_orb() -> SpriteMask {
                 0.0
             } else {
                 let s = 1.0 - d * d;
-                s.powf(1.85) * 255.0
+                s.powf(1.35) * 255.0
             };
             mask[y * SPRITE_SIZE + x] = alpha.round() as u8;
         }
@@ -610,7 +610,7 @@ fn build_hex_frost_crystal() -> SpriteMask {
 fn build_ice_sparkle_mote() -> SpriteMask {
     let mut mask = [0u8; SPRITE_SIZE * SPRITE_SIZE];
     let center = 16.0f32;
-    let max_r = 10.8f32;
+    let max_r = 9.2f32;
     for y in 0..SPRITE_SIZE {
         for x in 0..SPRITE_SIZE {
             let dx = x as f32 + 0.5 - center;
@@ -620,8 +620,8 @@ fn build_ice_sparkle_mote() -> SpriteMask {
                 continue;
             }
             let d = (r / max_r).clamp(0.0, 1.0);
-            let core = (1.0 - r / 4.2).clamp(0.0, 1.0).powf(1.3);
-            let halo = (1.0 - d * d).powf(3.2) * 0.68;
+            let core = (1.0 - r / 5.0).clamp(0.0, 1.0).powf(1.15);
+            let halo = (1.0 - d * d).powf(2.6) * 0.55;
             let intensity = core.max(halo).clamp(0.0, 1.0);
             mask[y * SPRITE_SIZE + x] = (intensity * 255.0).round() as u8;
         }

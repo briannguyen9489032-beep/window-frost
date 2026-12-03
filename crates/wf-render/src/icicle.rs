@@ -179,7 +179,7 @@ pub fn draw_icicle_with_theme(icicle: &Icicle, theme: WinterTheme, target: &mut 
         let row_x1 = (local_cx + row_half)
             .ceil()
             .clamp(f64::from(x0), f64::from(x1)) as i32;
-        let base_glass_opacity = 0.42 + 0.18 * (1.0 - t);
+        let base_glass_opacity = 0.34 + 0.16 * (1.0 - t);
         let ring_wave = 0.5 + 0.5 * (t * std::f64::consts::PI * 7.0 + ring_phase).sin();
         let freeze_ring = ring_wave * ring_wave * ring_wave * 0.18 * (1.0 - t);
 
@@ -230,8 +230,9 @@ pub fn draw_icicle_with_theme(icicle: &Icicle, theme: WinterTheme, target: &mut 
 
             // Crystal-clear optical glass interior + bright freeze rings + crisp Fresnel specular edges.
             let body_opacity = (base_glass_opacity
-                + left_ridge * 0.56
-                + (left_rim + right_refract + edge_refract) * 0.34
+                + left_ridge * 0.62
+                + (left_rim + right_refract + edge_refract) * 0.56
+                + shadow_t * 0.08
                 + root_frost * 0.45
                 + freeze_ring)
                 .clamp(0.0, 0.98);

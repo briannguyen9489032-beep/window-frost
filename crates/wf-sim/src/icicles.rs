@@ -16,12 +16,12 @@ const MAX_SHARDS: usize = 240;
 const EDGE_INSET_PX: i32 = 6;
 const MIN_SPAN_WIDTH_PX: i32 = 14;
 const MIN_CLEARANCE_PX: u16 = 6;
-const CLUSTER_MIN_SPACING_PX: f32 = 12.0;
-const CLUSTER_MAX_SPACING_PX: f32 = 22.0;
-const CLUSTER_LINK_DISTANCE_PX: f32 = 28.0;
-const BREATHING_GAP_MIN_PX: f32 = 45.0;
-const BREATHING_GAP_MAX_PX: f32 = 70.0;
-const SPAWN_RATE_PER_SEC: f32 = 10.5;
+const CLUSTER_MIN_SPACING_PX: f32 = 10.4;
+const CLUSTER_MAX_SPACING_PX: f32 = 16.0;
+const CLUSTER_LINK_DISTANCE_PX: f32 = 21.0;
+const BREATHING_GAP_MIN_PX: f32 = 22.0;
+const BREATHING_GAP_MAX_PX: f32 = 38.0;
+const SPAWN_RATE_PER_SEC: f32 = 18.0;
 const MELT_RATE_PX_PER_SEC: f32 = 10.0;
 const SHARD_GRAVITY_PX_PER_SEC2: f32 = 340.0;
 const SHARD_TTL_SECS: f32 = 1.4;
@@ -1044,7 +1044,7 @@ impl IcicleEngine {
             let w = (edge.x1 - edge.x0).max(0) as f32;
             exposed_width += w / edge.ui_scale();
         }
-        ((exposed_width / 44.0) as usize).clamp(2, 12)
+        ((exposed_width / 18.0) as usize).clamp(2, 28)
     }
 
     fn seed_new_icicles(&mut self, dt: f32, rng: &mut SplitMix64) {
@@ -1139,7 +1139,7 @@ impl IcicleEngine {
                 }
                 let bits = c_min.to_bits();
                 let target_size =
-                    2 + (((bits ^ (bits >> 16)).wrapping_mul(0x9E37_79B1) >> 24) & 1) as usize;
+                    3 + (((bits ^ (bits >> 16)).wrapping_mul(0x9E37_79B1) >> 24) & 3) as usize;
                 if count < target_size {
                     extendable_clusters.push((c_min, c_max));
                 }
@@ -1204,16 +1204,20 @@ impl IcicleEngine {
             };
 
             let max_len = f32::from(edge.max_length);
-            let min_target = (6.0 * s).min(max_len);
-            let max_target = (44.0 * s).min(max_len).max(min_target);
+            let min_target = (3.5 * s).min(max_len);
+            let max_target = (42.0 * s).min(max_len).max(min_target);
             let len_u = rng.next_f32();
-            let len_t = (0.35 * len_u + 0.65 * len_u * len_u).clamp(0.0, 1.0);
-            let target_length = (min_target + (max_target - min_target) * len_t).max(min_target);
-            let length_frac = ((target_length / s - 6.0) / 38.0).clamp(0.0, 1.0);
-            let width_lo = (2.1 + 1.3 * length_frac) * s;
-            let width_hi = (3.4 + 2.8 * length_frac) * s;
+            let (raw_len, width_lo, width_hi) = if len_u < 0.55 {
+                (rng.range_f32(3.5, 11.0) * s, 1.6 * s, 3.2 * s)
+            } else if len_u < 0.87 {
+                (rng.range_f32(11.0, 23.0) * s, 2.2 * s, 4.8 * s)
+            } else {
+                (rng.range_f32(23.0, 42.0) * s, 3.0 * s, 6.8 * s)
+            };
+            let target_length = raw_len.clamp(min_target, max_target);
             let root_width = rng
                 .range_f32(width_lo, width_hi)
+                .min(8.0 * s)
                 .min((max_len * 0.45).max(3.5 * s));
 
             self.slots.push(IcicleSlot {
@@ -1586,7 +1590,11 @@ mod tests {
 
     #[test]
     fn icicles_respect_owner_cap_form_clusters_with_breathing_gaps_and_grow_on_narrow_spans() {
-        // Wide 1000px window: capped at (1000 / 44).clamp(2, 12) = 12 icicles in small clusters.
+        use super::{
+            BREATHING_GAP_MIN_PX, CLUSTER_LINK_DISTANCE_PX, CLUSTER_MAX_SPACING_PX,
+            CLUSTER_MIN_SPACING_PX,
+        };
+        // Wide 1000px window: capped at (1000 / 18).clamp(2, 28) = 28 icicles in organic fringe clusters.
         let wide_scene = make_scene(vec![WindowSurface::app(
             WindowId(30),
             Rect::new(100, 100, 1100, 380),
@@ -1603,8 +1611,8 @@ mod tests {
         let mut shards = Vec::new();
         engine.fill_frame(&mut icicles, &mut shards);
         assert!(
-            icicles.len() >= 4 && icicles.len() <= 12,
-            "expected 4..=12 icicles on 1000px window, got {}",
+            icicles.len() >= 10 && icicles.len() <= 28,
+            "expected 10..=28 icicles on 1000px window, got {}",
             icicles.len()
         );
 
@@ -1614,11 +1622,14 @@ mod tests {
         let mut breathing_gaps = Vec::new();
         for pair in icicles.windows(2) {
             let gap = pair[1].x - pair[0].x;
-            assert!(gap >= 12.0 - 1e-3, "within-cluster gap too tight: {gap}");
-            if gap <= 28.0 {
+            assert!(
+                gap >= CLUSTER_MIN_SPACING_PX - 1e-3,
+                "within-cluster gap too tight: {gap}"
+            );
+            if gap <= CLUSTER_LINK_DISTANCE_PX {
                 assert!(
-                    gap <= 22.0 + 1e-3,
-                    "cluster spacing exceeded 22px without forming a breathing gap: {gap}"
+                    gap <= CLUSTER_MAX_SPACING_PX + 1e-3,
+                    "cluster spacing exceeded {CLUSTER_MAX_SPACING_PX}px without forming a breathing gap: {gap}"
                 );
                 current_cluster += 1;
             } else {
@@ -1630,16 +1641,23 @@ mod tests {
         cluster_sizes.push(current_cluster);
 
         assert!(
-            cluster_sizes.iter().all(|&sz| sz <= 3),
-            "cluster exceeded max 3 icicles: {cluster_sizes:?}"
+            cluster_sizes.iter().all(|&sz| sz <= 6),
+            "cluster exceeded max 6 icicles: {cluster_sizes:?}"
         );
         assert!(
-            breathing_gaps.iter().all(|&g| g >= 45.0 - 1e-3),
-            "breathing gap smaller than 45px: {breathing_gaps:?}"
+            breathing_gaps
+                .iter()
+                .all(|&g| g >= BREATHING_GAP_MIN_PX - 1e-3),
+            "breathing gap smaller than {BREATHING_GAP_MIN_PX}px: {breathing_gaps:?}"
         );
         assert!(
             !breathing_gaps.is_empty(),
             "expected breathing gaps separating clusters: {icicles:?}"
+        );
+        assert!(
+            icicles.iter().any(|ic| ic.length <= 12.0) && icicles.iter().any(|ic| ic.length > 12.0),
+            "expected varied roof-eave mix of short stubs and longer icicles: {:?}",
+            icicles.iter().map(|ic| ic.length).collect::<Vec<_>>()
         );
 
         // Narrow 36px span still allows 1..=2 icicles.
