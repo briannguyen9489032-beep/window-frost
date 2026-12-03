@@ -1049,20 +1049,23 @@ impl Simulation {
                                     let h = owner.cells[idx];
                                     if h >= 4 && self.rng.next_f32() < shed_prob {
                                         owner.cells[idx] = h - 1;
-                                        let sprite =
-                                            if shed_cols.is_multiple_of(2) { 0 } else { 6 };
+                                        let sprite = if norm_speed < 480.0 {
+                                            if shed_cols.is_multiple_of(2) { 0 } else { 6 }
+                                        } else {
+                                            [3, 0, 6][shed_cols % 3]
+                                        };
                                         shed_cols += 1;
                                         let vy = if dy > 0 {
                                             (opp_vy + self.rng.range_f32(2.0, 16.0)).max(0.5)
                                         } else {
                                             (opp_vy + self.rng.range_f32(8.0, 26.0)).max(2.0)
                                         };
-                                        let radius = if is_slow_smooth {
+                                        let radius = if norm_speed < 180.0 {
                                             self.rng.range_f32(2.2, 3.0) * mon_scale
-                                        } else if is_medium_drag {
+                                        } else if norm_speed < 480.0 {
                                             self.rng.range_f32(2.2, 3.4) * mon_scale
                                         } else {
-                                            self.rng.range_f32(2.2, 3.6) * mon_scale
+                                            self.rng.range_f32(1.4, 2.6) * mon_scale
                                         };
                                         let alpha = if is_slow_smooth {
                                             180
@@ -1074,7 +1077,8 @@ impl Simulation {
                                         self.detached.push(DetachedFlake {
                                             x: surface.rect.left as f32 + idx as f32,
                                             y: surface.rect.top as f32
-                                                - self.rng.range_f32(0.0, 2.5),
+                                                - f32::from(h) * 0.65
+                                                - self.rng.range_f32(0.0, 1.5),
                                             vx: opp_vx + self.rng.range_f32(-18.0, 18.0),
                                             vy,
                                             radius,
@@ -1182,12 +1186,13 @@ impl Simulation {
                                             self.detached.push(DetachedFlake {
                                                 x: surface.rect.left as f32 + col as f32,
                                                 y: surface.rect.top as f32
-                                                    + self.rng.range_f32(-3.0, 2.0),
+                                                    - f32::from(owner.cells[col]) * 0.65
+                                                    - self.rng.range_f32(0.0, 1.5),
                                                 vx: motion.vx.clamp(-400.0, 400.0) * 0.30
                                                     + self.rng.range_f32(-28.0, 28.0),
                                                 vy: self.rng.range_f32(8.0, 32.0),
-                                                radius: self.rng.range_f32(2.2, 3.5) * mon_scale,
-                                                sprite: if p_idx.is_multiple_of(2) { 0 } else { 6 },
+                                                radius: self.rng.range_f32(1.4, 2.6) * mon_scale,
+                                                sprite: [3, 0, 6][p_idx % 3],
                                                 alpha: 205,
                                                 ttl,
                                                 max_ttl: ttl,
@@ -1278,11 +1283,13 @@ impl Simulation {
                                 let col = self.rng.range_usize(owner.cells.len());
                                 self.detached.push(DetachedFlake {
                                     x: surface.rect.left as f32 + col as f32,
-                                    y: surface.rect.top as f32 + self.rng.range_f32(-3.0, 2.0),
+                                    y: surface.rect.top as f32
+                                        - f32::from(owner.cells[col]) * 0.65
+                                        - self.rng.range_f32(0.0, 1.5),
                                     vx: forward_vx + self.rng.range_f32(-24.0, 24.0),
                                     vy: self.rng.range_f32(8.0, 30.0),
-                                    radius: self.rng.range_f32(2.2, 3.4) * mon_scale,
-                                    sprite: if p_idx.is_multiple_of(2) { 0 } else { 6 },
+                                    radius: self.rng.range_f32(1.4, 2.6) * mon_scale,
+                                    sprite: [3, 0, 6][p_idx % 3],
                                     alpha: 205,
                                     ttl,
                                     max_ttl: ttl,
@@ -1852,7 +1859,7 @@ impl Simulation {
                 let target_vx = wind_field.sample_vx(sim_time, flake.x, flake.y, DepthLayer::Mid)
                     * mon_scale
                     + flutter;
-                flake.vx += (target_vx - flake.vx) * (2.8 * dt).min(1.0);
+                flake.vx += (target_vx - flake.vx) * (1.0 - (-2.8 * dt).exp());
                 flake.vy = (flake.vy + gravity * 0.65 * mon_scale * dt).min(terminal_vy);
             } else {
                 flake.vy += gravity * mon_scale * dt;

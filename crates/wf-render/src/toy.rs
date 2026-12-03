@@ -837,7 +837,7 @@ pub fn draw_snowman_scaled_with_wind(
         anchor_y,
         rx0 * 1.15 * shadow_prox.sqrt(),
         2.0 * scale,
-        68.0 * alpha_scale * shadow_prox,
+        42.0 * alpha_scale * shadow_prox,
     );
     let dress_seed = (u64::from(snowman.scarf_color) << 8)
         | u64::from(snowman.hat_style)
@@ -859,8 +859,8 @@ pub fn draw_snowman_scaled_with_wind(
         &mut canvas,
         cx0,
         anchor_y,
-        rx0 * (1.04 + 0.08 * shadow_prox),
-        3.4 * scale * shadow_prox,
+        rx0 * (1.10 + 0.08 * shadow_prox),
+        4.6 * scale * shadow_prox,
         alpha_scale * shadow_prox,
     );
 
