@@ -243,7 +243,7 @@ impl CursorBrushEngine {
         rng: &mut SplitMix64,
         out_spray: &mut Vec<BrushedParticle>,
     ) -> u32 {
-        const SPRAY_SPRITES: [u8; 4] = [0, 2, 5, 6];
+        const SPRAY_SPRITES: [u8; 4] = [3, 0, 6, 3];
         if !self.active || !self.has_sweep || self.speed <= 0.0 || cells.is_empty() {
             return 0;
         }
@@ -325,13 +325,16 @@ impl CursorBrushEngine {
                 let max_ttl = rng.range_f32(0.35, 0.85);
                 let px_y = owner_top as f32 - f32::from(old_h) * rng.range_f32(0.2, 0.9);
                 let vx = self.vx * rng.range_f32(0.18, 0.45) + rng.range_f32(-45.0, 45.0) * scale;
-                let vy = self.vy * rng.range_f32(0.10, 0.25) - rng.range_f32(25.0, 95.0) * scale;
+                let loft_min = 12.0 + 16.0 * speed_norm;
+                let loft_max = 48.0 + 40.0 * speed_norm;
+                let vy =
+                    self.vy * rng.range_f32(0.10, 0.25) - rng.range_f32(loft_min, loft_max) * scale;
                 out_spray.push(BrushedParticle {
                     x: col_x,
                     y: px_y,
                     vx,
                     vy,
-                    radius: rng.range_f32(1.5, 3.6) * scale,
+                    radius: rng.range_f32(1.2, 2.7) * scale,
                     sprite: SPRAY_SPRITES[(rng.next_u64() & 3) as usize],
                     alpha: rng.range_f32(180.0, 240.0).round() as u8,
                     ttl: max_ttl,

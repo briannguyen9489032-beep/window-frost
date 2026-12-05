@@ -6,17 +6,17 @@ use crate::blend_premul_bgra;
 use wf_core::{BgraTarget, DriftSegment, WinterTheme};
 
 const COLOR_CREST: [f64; 3] = [255.0, 255.0, 255.0]; // #FFFFFF
-const COLOR_UPPER: [f64; 3] = [254.0, 255.0, 255.0]; // #FEFFFF
-const COLOR_LOWER: [f64; 3] = [198.0, 222.0, 246.0]; // #C6DEF6
-const COLOR_BASE: [f64; 3] = [152.0, 182.0, 218.0]; // #98B6DA
-const COLOR_RIM: [f64; 3] = [184.0, 208.0, 236.0]; // #B8D0EC
+const COLOR_UPPER: [f64; 3] = [253.0, 254.0, 255.0]; // #FDFEFFF
+const COLOR_LOWER: [f64; 3] = [194.0, 212.0, 232.0]; // #C2D4E8
+const COLOR_BASE: [f64; 3] = [146.0, 166.0, 192.0]; // #92A6C0
+const COLOR_RIM: [f64; 3] = [184.0, 202.0, 220.0]; // #B8CADC
 
 /// Minimum drift segment width in columns required to render a bezel overhang lip.
 pub const OVERHANG_MIN_SEGMENT_LEN: usize = 14;
 /// Minimum crest column height in pixels required to render a bezel overhang lip.
 pub const OVERHANG_MIN_HEIGHT: u8 = 8;
 /// Maximum vertical drop in pixels rendered below `drift.y` by [`draw_drift_bezel_overhang_with_theme`].
-pub const OVERHANG_MAX_DROP: i64 = 4;
+pub const OVERHANG_MAX_DROP: i64 = 6;
 
 struct DriftPalette {
     crest: [f64; 3],
@@ -370,6 +370,11 @@ pub(crate) fn draw_sculpted_drift_with_scratch(
     let rim = to_f32_rgb(palette.rim);
     let sparkle_a_rgb = to_f32_rgb(palette.sparkle_a);
     let sparkle_b_rgb = to_f32_rgb(palette.sparkle_b);
+    let owner_phase = ((drift.owner.0.wrapping_mul(2_654_435_761) & 0xFFFF) as f32) * 0.01;
+    // Upper-left-front skylight vector for 2.5D snow pillow normal shading.
+    const LIGHT_X: f32 = -0.34;
+    const LIGHT_Y: f32 = -0.78;
+    const LIGHT_Z: f32 = 0.525;
 
     for lx in local_x0..local_x1 {
         let world_x = i64::from(lx) + screen_left;
@@ -388,6 +393,8 @@ pub(crate) fn draw_sculpted_drift_with_scratch(
         let s_right = smooth_scratch[(s_idx + 3).min(scratch_len - 1)];
         let slope = (s_right - s_left) * (1.0 / 6.0);
         let slope_lit = (slope / 1.1).clamp(-1.0, 1.0);
+        let mound_nx = 0.07 * ((col_idx as f32) * 0.065 + owner_phase).cos();
+        let nx_macro = (-slope * 0.58 + mound_nx).clamp(-0.68, 0.68);
 
         let min_allowed_y = base_y - i64::from(raw_h);
         let first_y = (base_y - (smooth_h.ceil() as i64)).max(min_allowed_y);
@@ -400,6 +407,7 @@ pub(crate) fn draw_sculpted_drift_with_scratch(
         let col_x_byte = (lx as usize) * 4;
         let body_span = (smooth_h - 2.0).max(1.0);
         let inv_body_span = 1.0 / body_span;
+        let inv_smooth_h = 1.0 / smooth_h.max(1.0);
         let contact1_base = if smooth_h >= 3.0 {
             1.0
         } else {
@@ -422,19 +430,40 @@ pub(crate) fn draw_sculpted_drift_with_scratch(
             }
 
             let depth_from_crest = (smooth_h - (row_bot_rel + 0.5)).max(0.0);
+            let v = (depth_from_crest * inv_smooth_h).clamp(0.0, 1.0);
+            let ny_macro = -0.78 * (1.0 - v * 1.15) + 0.48 * v;
+
             if depth_from_crest >= 1.95 && dist_from_base >= 4 && cov >= 0.999 {
                 let raw_body_t = ((depth_from_crest - 1.5) * inv_body_span).clamp(0.0, 1.0);
                 let body_t = body_curve_smoothstep(raw_body_t);
-                let mut rgb = lerp_rgb_f32(upper, lower, body_t);
-                if slope_lit > 0.0 {
-                    rgb = lerp_rgb_f32(rgb, crest, slope_lit * 0.22);
-                } else if slope_lit < 0.0 {
-                    rgb = lerp_rgb_f32(rgb, lower, (-slope_lit) * 0.22);
+                let (grain_fade, g_cur, dg_dy) = if raw_h >= 6 && depth_from_crest < 8.4 {
+                    let g0 = col_grain.sample(dist_from_base as u64);
+                    let g1 = col_grain.sample(dist_from_base as u64 + 1);
+                    let gf = 1.0 - smoothstep_f32((depth_from_crest - 1.2) / 7.2);
+                    (gf, g0, (g0 - g1) * 0.36 * gf)
+                } else {
+                    (0.0, 0.0, 0.0)
+                };
+                let nx = nx_macro + g_cur * 0.14 * grain_fade;
+                let ny = ny_macro + dg_dy;
+                let nz = (1.0 - nx * nx - ny * ny).max(0.16).sqrt();
+                let raw_ndotl = nx * LIGHT_X + ny * LIGHT_Y + nz * LIGHT_Z;
+                let ndotl = raw_ndotl.clamp(0.0, 1.0);
+                let sss = ((raw_ndotl + 0.52) / 1.52).clamp(0.0, 1.0);
+                let shade_t = (body_t * 0.74 + (1.0 - sss) * 0.34).clamp(0.0, 1.0);
+
+                let mut rgb = lerp_rgb_f32(upper, lower, shade_t);
+                let lit_lift = (ndotl - 0.52).max(0.0) * 0.36;
+                if lit_lift > 0.0 {
+                    rgb = lerp_rgb_f32(rgb, crest, lit_lift);
                 }
-                if raw_h >= 6 && depth_from_crest < 8.4 {
-                    let g = col_grain.sample(dist_from_base as u64);
-                    let grain_fade = 1.0 - smoothstep_f32((depth_from_crest - 1.2) / 7.2);
-                    rgb = apply_snow_grain(rgb, g, 9.5 * grain_fade);
+                if slope_lit > 0.0 {
+                    rgb = lerp_rgb_f32(rgb, crest, slope_lit * 0.14);
+                } else if slope_lit < 0.0 {
+                    rgb = lerp_rgb_f32(rgb, lower, (-slope_lit) * 0.16);
+                }
+                if grain_fade > 0.0 {
+                    rgb = apply_snow_grain(rgb, g_cur, 7.5 * grain_fade);
                 }
                 let r = rgb[0].round().clamp(0.0, 255.0) as u8;
                 let g = rgb[1].round().clamp(0.0, 255.0) as u8;
@@ -447,7 +476,28 @@ pub(crate) fn draw_sculpted_drift_with_scratch(
             let crest_t = smoothstep_f32((depth_from_crest - 0.5) / 1.4);
             let raw_body_t = ((depth_from_crest - 1.5) * inv_body_span).clamp(0.0, 1.0);
             let body_t = body_curve_smoothstep(raw_body_t);
-            let body_rgb = lerp_rgb_f32(upper, lower, body_t);
+            let has_grain = raw_h >= 6 && (depth_from_crest < 8.4 || dist_from_base <= 3);
+            let (grain_fade, g_cur, dg_dy) = if has_grain {
+                let g0 = col_grain.sample(dist_from_base as u64);
+                let g1 = col_grain.sample(dist_from_base as u64 + 1);
+                let gf = if depth_from_crest < 8.4 {
+                    1.0 - smoothstep_f32((depth_from_crest - 1.2) / 7.2)
+                } else {
+                    0.45
+                };
+                (gf, g0, (g0 - g1) * 0.36 * gf)
+            } else {
+                (0.0, 0.0, 0.0)
+            };
+            let nx = nx_macro + g_cur * 0.14 * grain_fade;
+            let ny = ny_macro + dg_dy;
+            let nz = (1.0 - nx * nx - ny * ny).max(0.16).sqrt();
+            let raw_ndotl = nx * LIGHT_X + ny * LIGHT_Y + nz * LIGHT_Z;
+            let ndotl = raw_ndotl.clamp(0.0, 1.0);
+            let sss = ((raw_ndotl + 0.52) / 1.52).clamp(0.0, 1.0);
+            let shade_t = (body_t * 0.74 + (1.0 - sss) * 0.34).clamp(0.0, 1.0);
+
+            let body_rgb = lerp_rgb_f32(upper, lower, shade_t);
             let mut rgb = lerp_rgb_f32(crest, body_rgb, crest_t);
             if depth_from_crest < 0.72 {
                 let rim_strength = (1.0 - depth_from_crest / 0.72).clamp(0.0, 1.0) * 0.72;
@@ -465,27 +515,30 @@ pub(crate) fn draw_sculpted_drift_with_scratch(
             };
             let thickness_fade = ((smooth_h - 1.5) / 5.5).clamp(0.35, 1.0);
             let contact_weight = raw_contact * thickness_fade;
+            let lit_lift = (ndotl - 0.52).max(0.0) * 0.32 * (1.0 - contact_weight * 0.7);
+            if lit_lift > 0.0 && depth_from_crest >= 0.72 {
+                rgb = lerp_rgb_f32(rgb, crest, lit_lift);
+            }
             if slope_lit > 0.0 {
-                rgb = lerp_rgb_f32(rgb, crest, slope_lit * 0.22 * (1.0 - contact_weight * 0.7));
+                rgb = lerp_rgb_f32(rgb, crest, slope_lit * 0.14 * (1.0 - contact_weight * 0.7));
             } else if slope_lit < 0.0 {
                 rgb = lerp_rgb_f32(
                     rgb,
                     lower,
-                    (-slope_lit) * 0.22 * (1.0 - contact_weight * 0.5),
+                    (-slope_lit) * 0.16 * (1.0 - contact_weight * 0.5),
                 );
             }
             if contact_weight > 0.0 {
                 rgb = lerp_rgb_f32(rgb, base, contact_weight);
             }
-            if raw_h >= 6 && (depth_from_crest < 8.4 || dist_from_base <= 3) {
-                let g = col_grain.sample(dist_from_base as u64);
+            if has_grain {
                 let crest_amp = if depth_from_crest < 8.4 {
-                    8.5 * (1.0 - smoothstep_f32((depth_from_crest - 1.2) / 7.2))
+                    7.0 * grain_fade
                 } else {
                     0.0
                 };
-                let base_amp = if dist_from_base <= 3 { 4.5 } else { 0.0 };
-                rgb = apply_snow_grain(rgb, g, crest_amp.max(base_amp));
+                let base_amp = if dist_from_base <= 3 { 4.2 } else { 0.0 };
+                rgb = apply_snow_grain(rgb, g_cur, crest_amp.max(base_amp));
             }
 
             let mut base_alpha = if depth_from_crest < 1.0 {
@@ -502,11 +555,13 @@ pub(crate) fn draw_sculpted_drift_with_scratch(
                 && let Some((sparkle_a, variant)) =
                     crystal_sparkle(drift.owner.0, col_idx as u64, dist_from_base as u64)
             {
-                rgb = if variant {
+                let glint_target = if variant {
                     sparkle_a_rgb
                 } else {
                     sparkle_b_rgb
                 };
+                let glint_strength = (0.55 + 0.45 * ndotl).clamp(0.45, 1.0);
+                rgb = lerp_rgb_f32(rgb, glint_target, glint_strength);
                 base_alpha = f32::from(sparkle_a);
             }
 
@@ -571,14 +626,22 @@ pub fn draw_drift_bezel_overhang_clamped(
     }
 
     let palette = drift_palette(theme);
-    let shadow_rgb = [
-        palette.base[0] * 0.36,
-        palette.base[1] * 0.36,
-        palette.base[2] * 0.36,
-    ];
+    let shadow_rgb = if matches!(theme, WinterTheme::ClassicFrost) {
+        [34.0, 40.0, 48.0]
+    } else {
+        let base_lum =
+            0.2126 * palette.base[0] + 0.7152 * palette.base[1] + 0.0722 * palette.base[2];
+        let scaled = [
+            palette.base[0] * 0.28,
+            palette.base[1] * 0.28,
+            palette.base[2] * 0.28,
+        ];
+        let gray = base_lum * 0.24;
+        lerp_rgb(scaled, [gray, gray, gray], 0.65)
+    };
     let owner_phase = (drift.owner.0.wrapping_mul(2_654_435_761) & 0xFFFF) as f64 * 0.01;
     let last_col = heights.len() - 1;
-    let max_drop_f = ((drop_limit as f64) - 0.6).clamp(0.0, 3.4);
+    let max_lip_drop = ((drop_limit as f64) - 2.2).clamp(0.4, 2.8);
 
     for lx in local_x0..local_x1 {
         let world_x = i64::from(lx) + screen_left;
@@ -606,12 +669,17 @@ pub fn draw_drift_bezel_overhang_clamped(
         }
 
         let x_f = col_idx as f64;
-        let scallop = 0.58
-            + 0.25 * (x_f * 0.055 + owner_phase).sin()
-            + 0.17 * (x_f * 0.105 - owner_phase * 1.7).cos();
-        let height_factor = ((f64::from(raw_h) - 6.0) / 8.0).clamp(0.0, 1.0);
-        let drop_f = ((1.0 + 2.4 * scallop) * height_factor * edge_fade).clamp(0.0, max_drop_f);
-        if drop_f <= 0.0 {
+        let scallop = (0.54
+            + 0.23 * (x_f * 0.055 + owner_phase).sin()
+            + 0.14 * (x_f * 0.105 - owner_phase * 1.7).cos()
+            + 0.09 * (x_f * 0.21 + owner_phase * 2.3).sin())
+        .clamp(0.05, 1.0);
+        let height_factor = ((f64::from(raw_h) - 6.0) / 10.0).clamp(0.0, 1.0);
+        let drop_f = ((0.65 + 2.15 * scallop) * height_factor * edge_fade).clamp(0.0, max_lip_drop);
+        let shadow_reach = (1.3 + 2.3 * height_factor)
+            .min((drop_limit as f64) - drop_f + 0.4)
+            .max(0.0);
+        if drop_f <= 0.0 && shadow_reach <= 0.0 {
             continue;
         }
 
@@ -628,16 +696,27 @@ pub fn draw_drift_bezel_overhang_clamped(
             // Precompose shadow and lip over transparent black before a single source-over
             // blend onto `target` so direct and cached overhang paths match bit-for-bit.
             let mut px = [0u8; 4];
-            if lip_cov < 1.0 && row_top < drop_f + 1.0 {
-                let shadow_cov = (1.0 - lip_cov) * (drop_f + 1.0 - row_top).clamp(0.0, 1.0);
-                let shadow_a = (108.0 * shadow_cov * height_factor * edge_fade)
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
-                if shadow_a > 0 {
-                    let sr = shadow_rgb[0].round().clamp(0.0, 255.0) as u8;
-                    let sg = shadow_rgb[1].round().clamp(0.0, 255.0) as u8;
-                    let sb = shadow_rgb[2].round().clamp(0.0, 255.0) as u8;
-                    blend_premul_bgra(&mut px, sb, sg, sr, shadow_a);
+            if lip_cov < 1.0 && shadow_reach > 0.0 {
+                let row_mid = row_top + 0.5;
+                let shadow_dist = (row_mid - drop_f).max(0.0);
+                if shadow_dist < shadow_reach {
+                    let norm = 1.0 - shadow_dist / shadow_reach;
+                    let penumbra = norm * norm;
+                    let crevice = if shadow_dist < 1.0 {
+                        0.32 * (1.0 - shadow_dist)
+                    } else {
+                        0.0
+                    };
+                    let shadow_cov = (1.0 - lip_cov) * (penumbra + crevice).min(1.0);
+                    let shadow_a = (88.0 * shadow_cov * height_factor * edge_fade)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    if shadow_a > 0 {
+                        let sr = shadow_rgb[0].round().clamp(0.0, 255.0) as u8;
+                        let sg = shadow_rgb[1].round().clamp(0.0, 255.0) as u8;
+                        let sb = shadow_rgb[2].round().clamp(0.0, 255.0) as u8;
+                        blend_premul_bgra(&mut px, sb, sg, sr, shadow_a);
+                    }
                 }
             }
 
@@ -1462,5 +1541,99 @@ mod tests {
                 "LUT mismatch at t={t}: got={got}, expected={expected}"
             );
         }
+    }
+
+    #[test]
+    fn thick_mound_casts_deeper_neutral_contact_shadow_than_thin_ledge_and_preserves_25d_normals() {
+        use super::{
+            OVERHANG_MAX_DROP, draw_drift_bezel_overhang_with_theme, draw_sculpted_drift_with_theme,
+        };
+        use wf_core::WinterTheme;
+
+        let screen = Rect::new(0, 0, 128, 64);
+        let stride = 128 * 4;
+
+        let mut thin_buf = vec![0u8; 64 * stride];
+        let mut thick_buf = vec![0u8; 64 * stride];
+        let thin_h = [8u8; 64];
+        let thick_h = [18u8; 64];
+        let drift = DriftSegment {
+            owner: WindowId(91),
+            x0: 32,
+            y: 36,
+            contour_start: 0,
+            contour_len: 64,
+        };
+
+        draw_drift_bezel_overhang_with_theme(
+            &drift,
+            &thin_h,
+            WinterTheme::ClassicFrost,
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut thin_buf,
+            },
+        );
+        draw_drift_bezel_overhang_with_theme(
+            &drift,
+            &thick_h,
+            WinterTheme::ClassicFrost,
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut thick_buf,
+            },
+        );
+        assert_premul_invariant(&thin_buf);
+        assert_premul_invariant(&thick_buf);
+
+        let shadow_alpha_sum = |buf: &[u8]| -> u32 {
+            (drift.y as usize..drift.y as usize + OVERHANG_MAX_DROP as usize)
+                .flat_map(|y| (48..80usize).map(move |x| u32::from(buf[y * stride + x * 4 + 3])))
+                .sum()
+        };
+        assert!(
+            shadow_alpha_sum(&thick_buf) > shadow_alpha_sum(&thin_buf),
+            "expected thick snowbank to cast a richer contact shadow than thin bank"
+        );
+        for x in 0..128 {
+            assert_eq!(
+                thick_buf[(drift.y as usize + OVERHANG_MAX_DROP as usize) * stride + x * 4 + 3],
+                0
+            );
+        }
+
+        // Mound with positive left-facing slope vs negative right-facing slope.
+        let mut slope_buf = vec![0u8; 64 * stride];
+        let mound: Vec<u8> = (0..64)
+            .map(|i| {
+                let d = (i as f32 - 31.5) / 24.0;
+                (18.0 - 8.0 * d * d).round().clamp(8.0, 18.0) as u8
+            })
+            .collect();
+        draw_sculpted_drift_with_theme(
+            &drift,
+            &mound,
+            WinterTheme::ClassicFrost,
+            &mut BgraTarget {
+                screen,
+                stride,
+                bytes: &mut slope_buf,
+            },
+        );
+        assert_premul_invariant(&slope_buf);
+        let luma_at = |x: usize, y: usize| -> f32 {
+            let off = y * stride + x * 4;
+            0.2126 * f32::from(slope_buf[off + 2])
+                + 0.7152 * f32::from(slope_buf[off + 1])
+                + 0.0722 * f32::from(slope_buf[off])
+        };
+        let left_lit = luma_at(44, (drift.y - 4) as usize);
+        let right_lit = luma_at(83, (drift.y - 4) as usize);
+        assert!(
+            left_lit > right_lit,
+            "expected upper-left skylight to brighten left slope ({left_lit}) more than right slope ({right_lit})"
+        );
     }
 }

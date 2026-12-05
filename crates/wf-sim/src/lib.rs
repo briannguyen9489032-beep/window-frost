@@ -2752,9 +2752,9 @@ fn segment_overhang_drop(
         return 0;
     }
     let mut max_drop = if owner_kind == SurfaceKind::DesktopIcon {
-        2u8
+        3u8
     } else {
-        4u8
+        6u8
     };
     if let Some(scene) = scene {
         let drop_limit = i64::from(max_drop);
